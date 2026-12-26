@@ -1,8 +1,12 @@
 /target
-
+/.worktrees/
+/.opencode/state/
+/site/
+node_modules/
+__pycache__/
+.cache/
 .idea/
 .vscode/
-
 *.swp
 *.un~
 .env

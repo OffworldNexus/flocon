@@ -1,0 +1,634 @@
+//! The filesystem, independent of how it is served.
+//!
+//! # Concurrency and durability
+//!
+//! Changes all go through one connection, the writer, inside a transaction that
+//! stays open for up to [`COMMIT_INTERVAL`]. Hundreds of operations then share
+//! the cost of one commit. A crash loses at most the open transaction, which is
+//! what a filesystem owes to those who did not call `fsync`, and an operation is
+//! never applied by half.
+//!
+//! `fsync` commits, then flushes the write-ahead log to the disk through its own
+//! file descriptor and without holding the writer. Concurrent calls share one
+//! flush.
+//!
+//! Readers have their own connections and only see what is committed. The inodes
+//! changed by the open transaction are therefore listed in [`Dirty`], and reads
+//! that involve one of them use the writer's connection instead.
+
+mod acl;
+pub mod check;
+mod data;
+mod dir;
+mod error;
+mod inode;
+mod schema;
+mod usage;
+mod vfs;
+mod xattr;
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::fs::{File, OpenOptions};
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use rusqlite::Connection;
+use tracing::{debug, error, info};
+
+pub use data::Seek;
+pub use dir::{DirItem, New, RenameMode};
+pub use error::{Error, Result, refuse};
+pub use inode::{Changes, Inode, now};
+pub use schema::create;
+pub use xattr::SetMode;
+
+/// Inode number.
+pub type Ino = u64;
+
+pub const ROOT: Ino = 1;
+/// Files are cut in chunks of this size, each a row of the database.
+pub const CHUNK: usize = 64 * 1024;
+/// Chunk ids hold the inode in 32 bits and the index of the chunk in 31.
+const CHUNK_BITS: u32 = 31;
+const MAX_INO: Ino = u32::MAX as Ino;
+pub const MAX_SIZE: u64 = (CHUNK as u64) << CHUNK_BITS;
+
+/// How long a change may wait before it is committed.
+const COMMIT_INTERVAL: Duration = Duration::from_secs(1);
+/// How much data one transaction may carry.
+const COMMIT_BYTES: u64 = 12 << 20;
+/// Size of the write-ahead log, in pages, from which it is copied back to the
+/// main file in the background.
+const WAL_SOFT: i32 = 16 << 10;
+/// Size from which writers wait for that copy, so that the log stops growing.
+const WAL_HARD: i32 = 64 << 10;
+/// Space left on the host's disk for the log and for deletions to go through.
+const RESERVE: i64 = 64 << 20;
+
+/// Resources the store may use.
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    /// Memory for database pages, all connections together.
+    pub cache_mib: usize,
+    /// Reads that can run at the same time.
+    pub readers: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            cache_mib: 48,
+            readers: 4,
+        }
+    }
+}
+
+/// A change in progress.
+struct Tx<'a> {
+    conn: &'a Connection,
+    touched: RefCell<Vec<Ino>>,
+}
+
+impl Tx<'_> {
+    /// Marks an inode as changed: until the commit, it is read through the writer.
+    fn touch(&self, ino: Ino) {
+        self.touched.borrow_mut().push(ino);
+    }
+}
+
+/// The only connection that writes, and its open transaction.
+struct Writer {
+    conn: Connection,
+    /// When the open transaction began, if there is one.
+    since: Option<Instant>,
+    /// Data written by the open transaction.
+    bytes: u64,
+}
+
+/// What readers cannot see yet.
+#[derive(Default)]
+struct Dirty {
+    inodes: HashSet<Ino>,
+    /// Number of transactions committed since the store was opened.
+    commits: u64,
+}
+
+#[derive(Default)]
+struct Signals {
+    closing: bool,
+    /// There is a transaction to commit in due time.
+    open: bool,
+    /// Files that nobody uses any more, to erase.
+    reap: Vec<Ino>,
+    /// The log is worth copying back.
+    checkpoint: bool,
+    /// Pages may have been freed.
+    shrink: bool,
+}
+
+/// A filesystem in an image: files, directories and attributes, by inode number.
+/// Both front ends share it, from any number of threads.
+pub struct Store {
+    path: PathBuf,
+    writer: Mutex<Writer>,
+    readers: Mutex<Vec<Connection>>,
+    reader_back: Condvar,
+    dirty: Mutex<Dirty>,
+    usage: Mutex<usage::Usage>,
+    /// Our own descriptor on the write-ahead log, to flush it.
+    wal: File,
+    /// The last commit known to be on the disk.
+    synced: Mutex<u64>,
+    wal_pages: Arc<AtomicI32>,
+    /// What can still be written before asking the host again for its free space.
+    space: AtomicI64,
+    failed: AtomicBool,
+    signals: Mutex<Signals>,
+    wake: Condvar,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+    /// Holds the lock on the image. SQLite's own locks vanish as soon as any
+    /// descriptor on the file is closed by this process, so this field comes
+    /// last, to be dropped after all the connections.
+    image: Mutex<Option<File>>,
+}
+
+/// A panic aborts the release build, and in tests the first one is the news.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn fdatasync(file: &File) -> Result<()> {
+    Ok(file.sync_data()?)
+}
+
+/// Opens an image and locks it. It is free again once the file is closed, or
+/// once every thread of a killed process is gone.
+fn take(path: &Path) -> Result<File> {
+    let image = OpenOptions::new().read(true).write(true).open(path)?;
+    if unsafe { libc::flock(image.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            Error::Image(format!("{} is already in use", path.display()))
+        } else {
+            e.into()
+        });
+    }
+    Ok(image)
+}
+
+impl Store {
+    /// Opens an image, for this process only.
+    pub fn open(path: &Path, options: Options) -> Result<Arc<Store>> {
+        let image = take(path)?;
+        let cache = options.cache_mib.max(4) * 1024;
+        let readers = options.readers.max(1);
+        let mut conn = schema::open(path, cache / 2)?;
+        let wal_pages = Arc::new(AtomicI32::new(0));
+        let counter = wal_pages.clone();
+        conn.wal_hook(Some(move |_: &mut rusqlite::hooks::Wal, pages| {
+            counter.store(pages, Ordering::Relaxed);
+            Ok(())
+        }))?;
+        let orphans: Vec<Ino> = conn
+            .prepare("select id from inode where nlink = 0")?
+            .query_map([], |r| r.get::<_, i64>(0))?
+            .map(|r| r.map(|i| i as Ino))
+            .collect::<rusqlite::Result<_>>()?;
+        if !orphans.is_empty() {
+            info!(
+                "erasing {} files deleted before the last stop",
+                orphans.len()
+            );
+        }
+        let pool = (0..readers)
+            .map(|_| schema::open(path, cache / 2 / readers))
+            .collect::<Result<Vec<_>>>()?;
+        let mut wal_path = path.as_os_str().to_owned();
+        wal_path.push("-wal");
+        let wal = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&wal_path)?;
+        // The log may have just been created: its name must survive too.
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        File::open(parent)?.sync_all()?;
+
+        let store = Arc::new(Store {
+            path: path.to_owned(),
+            writer: Mutex::new(Writer {
+                conn,
+                since: None,
+                bytes: 0,
+            }),
+            readers: Mutex::new(pool),
+            reader_back: Condvar::new(),
+            dirty: Mutex::default(),
+            usage: Mutex::new(usage::Usage::new(&orphans)),
+            wal,
+            // Whatever the last run left in the log was not necessarily flushed.
+            synced: Mutex::new(0),
+            wal_pages,
+            space: AtomicI64::new(0),
+            failed: AtomicBool::new(false),
+            signals: Mutex::new(Signals {
+                reap: orphans,
+                ..Signals::default()
+            }),
+            wake: Condvar::new(),
+            threads: Mutex::default(),
+            image: Mutex::new(Some(image)),
+        });
+        fdatasync(&store.wal)?;
+        let spawn = |name: &str, run: fn(&Store)| {
+            let store = store.clone();
+            std::thread::Builder::new()
+                .name(name.into())
+                .spawn(move || run(&store))
+        };
+        let threads = vec![
+            spawn("flocon-janitor", Store::janitor)?,
+            spawn("flocon-wal", Store::checkpointer)?,
+        ];
+        *lock(&store.threads) = threads;
+        Ok(store)
+    }
+
+    /// Commits, flushes and folds the log into the image, which is then a single
+    /// file again. Without this call the image is what a crash would leave.
+    pub fn close(&self) -> Result<()> {
+        lock(&self.signals).closing = true;
+        self.wake.notify_all();
+        for thread in std::mem::take(&mut *lock(&self.threads)) {
+            let _ = thread.join();
+        }
+        let mut w = self.writer()?;
+        self.commit(&mut w)?;
+        lock(&self.readers).clear();
+        w.conn.execute_batch("pragma synchronous = full;")?;
+        w.conn
+            .query_row("pragma wal_checkpoint(truncate)", [], |_| Ok(()))?;
+        self.failed.store(true, Ordering::Release);
+        // The last connection removes the log. Then only, others may come.
+        w.conn = Connection::open_in_memory()?;
+        lock(&self.image).take();
+        Ok(())
+    }
+
+    fn writer(&self) -> Result<MutexGuard<'_, Writer>> {
+        let w = lock(&self.writer);
+        if self.failed.load(Ordering::Acquire) {
+            return refuse(libc::EIO);
+        }
+        Ok(w)
+    }
+
+    /// Notes the errors after which nothing can be trusted any more. From then on
+    /// every operation is refused, as a disk that disappeared would do. The image
+    /// keeps its last committed state.
+    fn watch<T>(&self, r: Result<T>) -> Result<T> {
+        if let Err(e @ (Error::Sqlite(_) | Error::Io(_))) = &r
+            && !self.failed.swap(true, Ordering::AcqRel)
+        {
+            error!(
+                "the filesystem stops after an error on {}: {e}",
+                self.path.display()
+            );
+        }
+        r
+    }
+
+    /// Runs a query that involves `ino` and nothing else that can change.
+    fn view<T>(&self, ino: Ino, f: impl Fn(&Connection) -> Result<T>) -> Result<T> {
+        self.view_with(ino, f, |_, _| {})
+    }
+
+    /// Same, when the query also discovers other inodes. `found` lists them.
+    fn view_with<T>(
+        &self,
+        ino: Ino,
+        f: impl Fn(&Connection) -> Result<T>,
+        found: impl Fn(&T, &mut dyn FnMut(Ino)),
+    ) -> Result<T> {
+        if self.failed.load(Ordering::Acquire) {
+            return refuse(libc::EIO);
+        }
+        let commits = {
+            let dirty = lock(&self.dirty);
+            (!dirty.inodes.contains(&ino)).then_some(dirty.commits)
+        };
+        if let Some(commits) = commits {
+            let r = self.read(&f);
+            let Ok(value) = &r else {
+                return self.watch(r);
+            };
+            // An inode met on the way may have been dirty when the query began.
+            // The list is only conclusive if there was no commit in between.
+            let mut clean = true;
+            let dirty = lock(&self.dirty);
+            let mut any = false;
+            found(value, &mut |i| {
+                any = true;
+                clean &= !dirty.inodes.contains(&i);
+            });
+            if !any || (clean && dirty.commits == commits) {
+                return r;
+            }
+        }
+        let w = self.writer()?;
+        let r = f(&w.conn);
+        self.watch(r)
+    }
+
+    /// Reads committed data, on a connection of the pool. Waits for one if needed.
+    fn read<T>(&self, f: impl Fn(&Connection) -> Result<T>) -> Result<T> {
+        let conn = {
+            let mut pool = lock(&self.readers);
+            loop {
+                if let Some(conn) = pool.pop() {
+                    break conn;
+                }
+                if self.failed.load(Ordering::Acquire) {
+                    return refuse(libc::EIO);
+                }
+                pool = self
+                    .reader_back
+                    .wait(pool)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        // All the statements of one query must see the same commit.
+        let r = (|| {
+            conn.prepare_cached("begin")?.execute([])?;
+            let r = f(&conn);
+            conn.prepare_cached("commit")?.execute([])?;
+            r
+        })();
+        lock(&self.readers).push(conn);
+        self.reader_back.notify_one();
+        r
+    }
+
+    /// Applies a change. `f` must refuse before it modifies anything: nothing is
+    /// rolled back when it returns an errno. `bytes` is how much it will store.
+    fn mutate<T>(&self, bytes: u64, f: impl FnOnce(&Tx<'_>) -> Result<T>) -> Result<T> {
+        let mut w = self.writer()?;
+        if bytes > 0 {
+            self.reserve(bytes)?;
+        }
+        if w.since.is_none() {
+            let r = w
+                .conn
+                .prepare_cached("begin immediate")
+                .and_then(|mut s| s.execute([]));
+            self.watch(r.map_err(Error::from))?;
+            w.since = Some(Instant::now());
+            lock(&self.signals).open = true;
+            self.wake.notify_all();
+        }
+        let before = w.conn.total_changes();
+        let tx = Tx {
+            conn: &w.conn,
+            touched: RefCell::default(),
+        };
+        let r = f(&tx);
+        let touched = tx.touched.into_inner();
+        if matches!(r, Err(Error::Errno(_))) {
+            debug_assert_eq!(before, w.conn.total_changes(), "refused after a change");
+        }
+        lock(&self.dirty).inodes.extend(touched);
+        let r = self.watch(r)?;
+        w.bytes += bytes;
+        if w.bytes >= COMMIT_BYTES || w.since.is_some_and(|t| t.elapsed() >= COMMIT_INTERVAL) {
+            self.commit(&mut w)?;
+        }
+        Ok(r)
+    }
+
+    /// Commits the open transaction, if any. This makes it visible to readers and
+    /// safe from a crash of this process, not from a crash of the machine.
+    fn commit(&self, w: &mut Writer) -> Result<()> {
+        if w.since.take().is_none() {
+            return Ok(());
+        }
+        w.bytes = 0;
+        let r = w
+            .conn
+            .prepare_cached("commit")
+            .and_then(|mut s| s.execute([]));
+        self.watch(r.map_err(Error::from))?;
+        {
+            let mut dirty = lock(&self.dirty);
+            dirty.commits += 1;
+            // Keeps some capacity, not the peak of a large transaction.
+            dirty.inodes.clear();
+            dirty.inodes.shrink_to(1024);
+        }
+        self.space.store(0, Ordering::Relaxed);
+        if self.wal_pages.load(Ordering::Relaxed) >= WAL_HARD {
+            // The background copy lost the race against writers: finish it while
+            // they wait, and the log starts over from its beginning.
+            let r = w
+                .conn
+                .query_row("pragma wal_checkpoint(restart)", [], |_| Ok(()));
+            self.watch(r.map_err(Error::from))?;
+            self.wal_pages.store(0, Ordering::Relaxed);
+        }
+        let mut signals = lock(&self.signals);
+        signals.open = false;
+        signals.shrink = true;
+        if self.wal_pages.load(Ordering::Relaxed) >= WAL_SOFT {
+            signals.checkpoint = true;
+            self.wake.notify_all();
+        }
+        Ok(())
+    }
+
+    /// Makes everything done so far survive a crash of the machine.
+    pub fn sync(&self) -> Result<()> {
+        let mut w = self.writer()?;
+        self.commit(&mut w)?;
+        let target = lock(&self.dirty).commits;
+        drop(w);
+        self.flush(target)
+    }
+
+    /// Same, for one file. Others only follow if they share its transaction.
+    pub fn sync_inode(&self, ino: Ino) -> Result<()> {
+        let committed = {
+            let dirty = lock(&self.dirty);
+            (!dirty.inodes.contains(&ino)).then_some(dirty.commits)
+        };
+        match committed {
+            Some(_) if self.failed.load(Ordering::Acquire) => refuse(libc::EIO),
+            Some(target) => self.flush(target),
+            None => self.sync(),
+        }
+    }
+
+    /// Makes the commits up to `target` survive a power cut.
+    fn flush(&self, target: u64) -> Result<()> {
+        let mut synced = lock(&self.synced);
+        // Those who waited for the lock are often served by whoever held it.
+        if *synced >= target {
+            return Ok(());
+        }
+        let reached = lock(&self.dirty).commits;
+        // After a failed flush the kernel forgets what it could not write, so
+        // trying again would wrongly succeed.
+        self.watch(fdatasync(&self.wal))?;
+        *synced = reached;
+        Ok(())
+    }
+
+    /// Refuses with `ENOSPC` while there is still room for the log: once the disk
+    /// of the host is full, the open transaction is lost.
+    fn reserve(&self, bytes: u64) -> Result<()> {
+        // Data is written to the log, then to the image.
+        let need = 2 * bytes as i64 + (CHUNK as i64);
+        if self.space.fetch_sub(need, Ordering::Relaxed) >= need {
+            return Ok(());
+        }
+        let free = self.host_free()?;
+        self.space.store(free - need, Ordering::Relaxed);
+        if free < need {
+            refuse(libc::ENOSPC)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// What the disk of the host has left, minus the reserve.
+    fn host_free(&self) -> Result<i64> {
+        let mut st = unsafe { std::mem::zeroed::<libc::statvfs64>() };
+        if unsafe { libc::fstatvfs64(self.wal.as_raw_fd(), &mut st) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok((st.f_bavail * st.f_frsize) as i64 - RESERVE)
+    }
+
+    /// Bytes in use, and bytes that can still be written.
+    pub fn space(&self) -> Result<(u64, u64)> {
+        let (pages, free) = {
+            let w = self.writer()?;
+            let pragma = |name| {
+                w.conn
+                    .pragma_query_value(None, name, |r| r.get::<_, i64>(0))
+            };
+            (
+                pragma("page_count")? as u64,
+                pragma("freelist_count")? as u64,
+            )
+        };
+        let page = schema::PAGE_SIZE as u64;
+        let available = self.host_free()?.max(0) as u64 + free * page;
+        Ok(((pages - free) * page, available))
+    }
+
+    /// Background thread: commits what waited long enough, erases deleted files,
+    /// and gives space back to the host.
+    fn janitor(&self) {
+        // Refusals are for those who asked; the others are logged by `watch`.
+        while self.janitor_round().is_ok() {}
+        debug!("janitor stopped");
+    }
+
+    /// Waits for something to do, then does one round of the background work:
+    /// erase files, commit, shrink the image.
+    fn janitor_round(&self) -> Result<()> {
+        let batch = {
+            let mut s = lock(&self.signals);
+            while !s.closing && s.reap.is_empty() && !s.open && !s.shrink {
+                s = self.wake.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+            if s.reap.is_empty() && !s.closing {
+                s = self
+                    .wake
+                    .wait_timeout(s, COMMIT_INTERVAL / 4)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+            if s.closing {
+                return refuse(libc::ESHUTDOWN);
+            }
+            std::mem::take(&mut s.reap)
+        };
+        for ino in batch {
+            while !self.erase_some(ino)? {
+                if lock(&self.signals).closing {
+                    return refuse(libc::ESHUTDOWN);
+                }
+            }
+        }
+        let mut w = self.writer()?;
+        if w.since.is_some_and(|t| t.elapsed() >= COMMIT_INTERVAL) {
+            self.commit(&mut w)?;
+        }
+        // Only when nobody is writing: it takes the writer for a while.
+        if w.since.is_none() {
+            let more = self.shrink(&w)?;
+            lock(&self.signals).shrink = more;
+        }
+        Ok(())
+    }
+
+    /// Returns some free pages to the host when they make up a good part of the
+    /// image. The rest is kept: files to come will need it. Returns true if there
+    /// is more to do.
+    fn shrink(&self, w: &Writer) -> Result<bool> {
+        let pragma = |name| {
+            w.conn
+                .pragma_query_value(None, name, |r| r.get::<_, i64>(0))
+        };
+        let r = (|| {
+            let (pages, free) = (pragma("page_count")?, pragma("freelist_count")?);
+            let excess = free > 4096 && free > pages / 4;
+            if excess {
+                // Each step frees one page, so it must be run to its end.
+                let mut vacuum = w.conn.prepare_cached("pragma incremental_vacuum(2048)")?;
+                let mut steps = vacuum.query([])?;
+                while steps.next()?.is_some() {}
+            }
+            Ok(excess)
+        })();
+        self.watch(r)
+    }
+
+    /// Background thread: copies the log back to the image.
+    fn checkpointer(&self) {
+        let run = || -> Result<()> {
+            let conn = schema::open(&self.path, 1024)?;
+            loop {
+                {
+                    let mut s = lock(&self.signals);
+                    while !s.closing && !s.checkpoint {
+                        s = self.wake.wait(s).unwrap_or_else(|e| e.into_inner());
+                    }
+                    if s.closing {
+                        return Ok(());
+                    }
+                    s.checkpoint = false;
+                }
+                let start = Instant::now();
+                let (log, done): (i64, i64) =
+                    conn.query_row("pragma wal_checkpoint(passive)", [], |r| {
+                        Ok((r.get(1)?, r.get(2)?))
+                    })?;
+                debug!(
+                    "copied {done} of {log} pages of the log in {:?}",
+                    start.elapsed()
+                );
+            }
+        };
+        let _ = self.watch(run());
+    }
+}

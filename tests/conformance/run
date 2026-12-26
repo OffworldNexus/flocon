@@ -1,0 +1,14 @@
+#!/bin/bash
+# Runs the conformance tools against a build of Flocon, in a container.
+# Usage: tests/conformance/run [pjdfstest|fsx|stress|crash]...
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+binary="${FLOCON:-$here/../../target/release/flocon}"
+[ -x "$binary" ] || { echo "no binary at $binary: cargo build --release" >&2; exit 2; }
+docker image inspect flocon-conformance >/dev/null 2>&1 || docker build -q -t flocon-conformance "$here"
+cpus=$(nproc); [ "$cpus" -le 3 ] || cpus=3
+# FUSE needs the device and the right to mount. Nothing outside the container is touched.
+exec docker run --rm --init --name "flocon-conformance-$$" --memory 2g --cpus "$cpus" \
+    --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined \
+    -e SEED -v "$(realpath "$binary"):/usr/local/bin/flocon:ro" -v "$here/inside.sh:/inside.sh:ro" \
+    -v /scratch flocon-conformance bash /inside.sh "$@"

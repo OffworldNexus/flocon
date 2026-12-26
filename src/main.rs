@@ -1,113 +1,92 @@
-use anyhow::Result;
-use clap::{Parser, Subcommand, ValueEnum};
-use fuse_backend_rs::api::server::Server;
-use fuse_backend_rs::transport::FuseSession;
-use nix::mount::MsFlags;
+use std::io::{self, Read, Write};
+use std::os::fd::FromRawFd;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::mpsc::channel;
-use std::time::Duration;
-use std::{num::ParseIntError, path::PathBuf, thread};
-use tracing::{Level, error, info};
-use tracing_subscriber;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-mod filesystem;
-mod virtiofs;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use flocon::mount::Mount;
+use flocon::store::{self, Options, Store};
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
+use tracing::{Level, error, info, warn};
 
-use crate::filesystem::{FileSystemManager, Flocon, WinterFsHandler};
-use crate::virtiofs::run_virtiofs_daemon; // Import the daemon runner
-
+/// A filesystem in a single SQLite file
 #[derive(Parser)]
-#[command(author, version, about, color = clap::ColorChoice::Auto)]
+#[command(version, about)]
 struct Cli {
     #[command(subcommand)]
-    command: Commands,
+    command: Command,
+
+    /// How much to say
+    #[arg(long, value_enum, default_value_t = LogLevel::Info, global = true)]
+    log_level: LogLevel,
 }
 
 #[derive(Subcommand)]
-enum Commands {
-    /// Creates a new filesystem image
+enum Command {
+    /// Create an image
     Mkfs {
-        /// Image file path
-        #[arg(value_name = "IMAGE", value_parser = ensure_parent_exists)]
         image: PathBuf,
-
-        /// Root dir permissions (octal, e.g. 755)
+        /// Permissions of the root directory, in octal
         #[arg(long, value_parser = parse_octal, default_value = "755")]
         mode: u32,
-
-        /// Root dir owner UID
+        /// Owner of the root directory
         #[arg(long, default_value_t = 0)]
         uid: u32,
-
-        /// Root dir owner GID
+        /// Group of the root directory
         #[arg(long, default_value_t = 0)]
         gid: u32,
-
-        /// Verbosity for application logging.
-        #[arg(long, value_enum, default_value_t = LogLevel::Info)]
-        log_level: LogLevel,
     },
-
-    /// Mounts the specified DB into the specified location
+    /// Mount an image on this machine
     Mount {
-        /// Image file path
-        #[arg(value_name = "IMAGE", value_parser = parse_existing_file)]
         image: PathBuf,
-
-        /// Mount point directory
-        #[arg(value_name = "MOUNT_POINT", value_parser = parse_existing_dir)]
         mount_point: PathBuf,
-
-        /// Root dir permissions (octal, e.g. 755)
-        #[arg(long, value_parser = parse_octal, default_value = "755")]
-        mode: u32,
-
-        /// Root dir owner UID
-        #[arg(long, default_value_t = 0)]
-        uid: u32,
-
-        /// Root dir owner GID
-        #[arg(long, default_value_t = 0)]
-        gid: u32,
-
-        /// Verbosity for application logging.
-        #[arg(long, value_enum, default_value_t = LogLevel::Info)]
-        log_level: LogLevel,
-
-        /// Run in background.
-        #[arg(long, action, default_value_t = false)]
+        /// Return once the filesystem is mounted, and serve it in the background
+        #[arg(long)]
         daemonize: bool,
+        #[command(flatten)]
+        tuning: Tuning,
     },
-
-    /// Exposes the filesystem via virtio-fs vhost-user.
+    /// Serve an image to virtual machines, over virtio-fs
     Virtiofs {
-        /// Image file path
-        #[arg(value_name = "IMAGE", value_parser = parse_existing_file)]
         image: PathBuf,
-
-        /// vhost-user socket path
-        #[arg(value_name = "SOCKET")]
+        /// Unix socket for the hypervisor to connect to
         socket: PathBuf,
-
-        /// Root dir permissions (octal, e.g. 755)
-        #[arg(long, value_parser = parse_octal, default_value = "755")]
-        mode: u32,
-
-        /// Root dir owner UID
-        #[arg(long, default_value_t = 0)]
-        uid: u32,
-
-        /// Root dir owner GID
-        #[arg(long, default_value_t = 0)]
-        gid: u32,
-
-        /// Verbosity for application logging.
-        #[arg(long, value_enum, default_value_t = LogLevel::Info)]
-        log_level: LogLevel,
+        /// Request queues, usually one per virtual CPU
+        #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=63))]
+        queues: u8,
+        #[command(flatten)]
+        tuning: Tuning,
     },
+    /// Verify that an image is consistent
+    Check { image: PathBuf },
 }
 
-#[derive(ValueEnum, Clone, Debug)]
+#[derive(Args)]
+struct Tuning {
+    /// Memory for the pages of the image, in MiB
+    #[arg(long, default_value_t = Options::default().cache_mib)]
+    cache: usize,
+    /// Requests handled at the same time
+    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=64))]
+    threads: u8,
+}
+
+impl Tuning {
+    fn open(&self, image: &Path) -> store::Result<Arc<Store>> {
+        Store::open(
+            image,
+            Options {
+                cache_mib: self.cache,
+                readers: self.threads.into(),
+            },
+        )
+    }
+}
+
+#[derive(ValueEnum, Clone, Copy)]
 enum LogLevel {
     Trace,
     Debug,
@@ -116,239 +95,183 @@ enum LogLevel {
     Error,
 }
 
-impl From<LogLevel> for Level {
-    fn from(level: LogLevel) -> Self {
-        match level {
-            LogLevel::Trace => Level::TRACE,
-            LogLevel::Debug => Level::DEBUG,
-            LogLevel::Info => Level::INFO,
-            LogLevel::Warn => Level::WARN,
-            LogLevel::Error => Level::ERROR,
-        }
-    }
-}
-
 fn parse_octal(s: &str) -> Result<u32, String> {
-    u32::from_str_radix(s, 8)
-        .map_err(|_: ParseIntError| "MODE must be an octal number, e.g. 755".into())
+    match u32::from_str_radix(s, 8) {
+        Ok(mode) if mode <= 0o7777 => Ok(mode),
+        _ => Err("expected permissions in octal, such as 755".into()),
+    }
 }
 
-fn ensure_parent_exists(s: &str) -> Result<PathBuf, String> {
-    let p = PathBuf::from(s);
-    if let Some(parent) = p.parent() {
-        if parent.is_dir() || parent.as_os_str().is_empty() {
-            return Ok(p);
+type AnyResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+/// Tells the process that waits in the foreground how the start went.
+struct Foreground(Option<std::fs::File>);
+
+impl Foreground {
+    /// Lets the parent exit: the files are there.
+    fn ready(&mut self) {
+        if let Some(mut pipe) = self.0.take() {
+            let _ = pipe.write_all(b"1");
         }
     }
-    Err("parent directory of IMAGE does not exist".into())
 }
 
-fn parse_existing_file(s: &str) -> Result<PathBuf, String> {
-    let path = PathBuf::from(s);
-    if !path.exists() {
-        return Err(format!("Path does not exist: {}", s));
+/// Continues in a child process. The parent exits when the child is ready, with
+/// an error if it died before. Must be called before any thread is started.
+fn daemonize() -> io::Result<Foreground> {
+    let mut fds = [0; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
     }
-    if !path.is_file() {
-        return Err(format!("Path is not a file: {}", s));
-    }
-    Ok(path)
-}
-
-fn parse_existing_dir(s: &str) -> Result<PathBuf, String> {
-    let path = PathBuf::from(s);
-    if !path.exists() {
-        return Err(format!("Path does not exist: {}", s));
-    }
-    if !path.is_dir() {
-        return Err(format!("Path is not a directory: {}", s));
-    }
-    Ok(path)
-}
-
-/// Creates a file system image by creating a SQLite database initialized with
-/// the right schema.
-fn flocon_mkfs(image: PathBuf, mode: u32, uid: u32, gid: u32) -> Result<()> {
-    info!("Creating new filesystem image: {:?}", image);
-
-    FileSystemManager::new(&image, mode, uid, gid)?;
-
-    info!("Successfully created filesystem image");
-    Ok(())
-}
-
-/// Mounts a flocon filesystem using FUSE on the local system
-fn flocon_mount(
-    image: PathBuf,
-    mount_point: PathBuf,
-    mode: u32,
-    uid: u32,
-    gid: u32,
-    daemonize: bool,
-) -> Result<()> {
-    info!("Mounting image: {:?}", image);
-    info!("Mount point: {:?}", mount_point);
-    info!("Mode: {:o}, UID: {}, GID: {}", mode, uid, gid);
-    info!("Daemonize: {}", daemonize);
-
-    let fs_manager = FileSystemManager::new(&image, mode, uid, gid)?;
-    let fs = WinterFsHandler::new(Flocon::new(fs_manager, &image));
-    let fs_arc = Arc::new(fs);
-    let server = Server::new(fs_arc);
-
-    info!("Mounting filesystem at {:?}", mount_point);
-    let mut session = FuseSession::new(
-        mount_point.as_path(),
-        image.to_str().unwrap(),
-        "flocon",
-        false,
-    )?;
-    session.set_mount_flags(MsFlags::MS_NOATIME);
-    session.mount()?;
-
-    let (tx, rx) = channel();
-    ctrlc::set_handler(move || {
-        tx.send(()).expect("Could not send signal on channel.");
-    })?;
-
-    let mut channel = session.new_channel()?;
-
-    let fuse_handle = thread::spawn(move || {
-        info!("Starting FUSE server");
-        loop {
-            match channel.get_request() {
-                Ok(Some((reader, writer))) => {
-                    if let Err(e) = server.handle_message(reader, writer.into(), None, None) {
-                        error!("Error handling FUSE request: {:?}", e);
-                    }
-                }
-                Ok(None) => {
-                    info!("FUSE channel closed, exiting server loop");
-                    break;
-                }
-                Err(e) => {
-                    error!("Error reading FUSE request: {:?}", e);
-                    break;
-                }
-            }
-        }
-        info!("FUSE server stopped");
-    });
-
-    info!("Waiting for Ctrl-C to unmount...");
-    rx.recv()?;
-
-    info!("Shutdown requested, unmounting filesystem...");
-    session.umount()?;
-
-    match fuse_handle.join() {
-        Ok(_) => info!("FUSE server thread finished cleanly"),
-        Err(e) => error!("FUSE server thread panicked: {:?}", e),
-    }
-
-    info!("Filesystem unmounted");
-    Ok(())
-}
-
-fn flocon_virtiofs(image: PathBuf, socket: PathBuf, mode: u32, uid: u32, gid: u32) -> Result<()> {
-    info!("Exposing filesystem via virtiofs:");
-    info!("  Image: {:?}", image);
-    info!("  Socket: {:?}", socket);
-    info!("  Mode: {:o}, UID: {}, GID: {}", mode, uid, gid);
-
-    let fs_manager = FileSystemManager::new(&image, mode, uid, gid)?;
-    let fs = WinterFsHandler::new(Flocon::new(fs_manager, &image));
-    let fs_arc = Arc::new(fs);
-    let server = Arc::new(Server::new(fs_arc));
-
-    let (tx, rx) = channel();
-    ctrlc::set_handler(move || {
-        tx.send(()).expect("Could not send signal on channel.");
-    })?;
-
-    let virtiofs_handle = run_virtiofs_daemon(socket, server)?;
-
-    info!("Virtiofs daemon started. Waiting for Ctrl-C to stop...");
-    rx.recv()?;
-
-    info!("Shutdown requested, stopping virtiofs daemon...");
-    // The daemon thread will be terminated when the main process exits.
-    // For a more graceful shutdown, you might need to implement a mechanism
-    // to signal the daemon thread to stop, for example by using its kill_evt.
-    // For now, we'll just wait for it briefly.
-    // Note: A robust implementation would involve a more graceful shutdown mechanism.
-    if let Err(e) = virtiofs_handle.join_timeout(Duration::from_secs(1)) {
-        error!("Virtiofs daemon thread did not exit cleanly: {:?}", e);
-    }
-
-    info!("Virtiofs daemon stopped.");
-    Ok(())
-}
-
-// Extension trait to allow joining with a timeout.
-trait JoinTimeout {
-    fn join_timeout(self, timeout: Duration) -> std::result::Result<(), String>;
-}
-
-impl<T> JoinTimeout for thread::JoinHandle<T> {
-    fn join_timeout(self, timeout: Duration) -> std::result::Result<(), String> {
-        let _handle_thread = self.thread().clone();
-        let start = std::time::Instant::now();
-        while !self.is_finished() {
-            if start.elapsed() > timeout {
-                return Err("timed out".to_string());
-            }
-            thread::yield_now();
-            thread::sleep(Duration::from_millis(100));
-        }
-
-        self.join()
-            .map_err(|e| format!("thread panicked: {:?}", e))?;
-        Ok(())
-    }
-}
-
-fn main() {
-    let cli = Cli::parse();
-
-    let log_level = match &cli.command {
-        Commands::Mkfs { log_level, .. } => log_level.clone(),
-        Commands::Mount { log_level, .. } => log_level.clone(),
-        Commands::Virtiofs { log_level, .. } => log_level.clone(),
+    let (mut read, write) = unsafe {
+        (
+            std::fs::File::from_raw_fd(fds[0]),
+            std::fs::File::from_raw_fd(fds[1]),
+        )
     };
+    match unsafe { libc::fork() } {
+        -1 => Err(io::Error::last_os_error()),
+        0 => {
+            unsafe { libc::setsid() };
+            Ok(Foreground(Some(write)))
+        }
+        _ => {
+            drop(write);
+            let ready = read.read(&mut [0]).is_ok_and(|n| n == 1);
+            std::process::exit(if ready { 0 } else { 1 });
+        }
+    }
+}
 
-    let level: Level = log_level.into();
-    tracing_subscriber::fmt().with_max_level(level).init();
+/// Lets go of the terminal, once there is nothing left to say on it.
+fn leave_terminal() {
+    if let Ok(null) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/null")
+    {
+        use std::os::fd::AsRawFd;
+        for fd in 0..3 {
+            unsafe { libc::dup2(null.as_raw_fd(), fd) };
+        }
+    }
+}
 
-    let result = match cli.command {
-        Commands::Mkfs {
+fn mount(image: &Path, mount_point: &Path, background: bool, tuning: &Tuning) -> AnyResult<()> {
+    // Relative paths would otherwise be lost if the directory changes.
+    let image = image.canonicalize()?;
+    let mut foreground = if background {
+        daemonize()?
+    } else {
+        Foreground(None)
+    };
+    // Registered before the mount: a signal in between must not kill the process.
+    let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
+    let store = tuning.open(&image)?;
+    let mount = Arc::new(Mount::new(
+        store.clone(),
+        &image,
+        mount_point,
+        tuning.threads.into(),
+    )?);
+    info!("mounted {} on {}", image.display(), mount_point.display());
+    if background {
+        foreground.ready();
+        leave_terminal();
+    }
+    let stopping = AtomicBool::new(false);
+    let (detacher, stop, image_store) = (mount.clone(), stopping, store.clone());
+    std::thread::spawn(move || {
+        for _ in signals.forever() {
+            if stop.swap(true, Ordering::Relaxed) {
+                // Asked twice: programs still use the files, and lose them.
+                warn!("stopping without waiting for the programs that use the files");
+                std::process::exit(if image_store.close().is_ok() { 0 } else { 1 });
+            }
+            info!("unmounting");
+            if let Err(e) = detacher.detach() {
+                error!("could not unmount: {e}");
+                stop.store(false, Ordering::Relaxed);
+            }
+        }
+    });
+    mount.wait();
+    store.close()?;
+    info!("unmounted");
+    Ok(())
+}
+
+/// Serves virtual machines until a signal.
+fn virtiofs(image: &Path, socket: &Path, queues: u8, tuning: &Tuning) -> AnyResult<()> {
+    let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
+    let store = tuning.open(image)?;
+    let served = store.clone();
+    let path = socket.to_owned();
+    let threads = tuning.threads.into();
+    std::thread::spawn(move || {
+        if let Err(e) = flocon::virtiofs::serve(served, &path, queues.into(), threads) {
+            error!("{e}");
+            std::process::exit(1);
+        }
+    });
+    signals.forever().next();
+    info!("stopping");
+    store.close()?;
+    let _ = std::fs::remove_file(socket);
+    Ok(())
+}
+
+fn check(image: &Path) -> AnyResult<()> {
+    let problems = store::check::check(image)?;
+    for problem in &problems {
+        println!("{problem}");
+    }
+    match problems.len() {
+        0 => Ok(()),
+        n => Err(format!("{n} problems in {}", image.display()).into()),
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let level = match cli.log_level {
+        LogLevel::Trace => Level::TRACE,
+        LogLevel::Debug => Level::DEBUG,
+        LogLevel::Info => Level::INFO,
+        LogLevel::Warn => Level::WARN,
+        LogLevel::Error => Level::ERROR,
+    };
+    tracing_subscriber::fmt()
+        .with_max_level(level)
+        .with_target(false)
+        .with_writer(io::stderr)
+        .init();
+    let result = match &cli.command {
+        Command::Mkfs {
             image,
             mode,
             uid,
             gid,
-            ..
-        } => flocon_mkfs(image, mode, uid, gid),
-
-        Commands::Mount {
+        } => store::create(image, *mode, *uid, *gid).map_err(Into::into),
+        Command::Mount {
             image,
             mount_point,
-            mode,
-            uid,
-            gid,
             daemonize,
-            ..
-        } => flocon_mount(image, mount_point, mode, uid, gid, daemonize),
-        Commands::Virtiofs {
+            tuning,
+        } => mount(image, mount_point, *daemonize, tuning),
+        Command::Virtiofs {
             image,
             socket,
-            mode,
-            uid,
-            gid,
-            ..
-        } => flocon_virtiofs(image, socket, mode, uid, gid),
+            queues,
+            tuning,
+        } => virtiofs(image, socket, *queues, tuning),
+        Command::Check { image } => check(image),
     };
-
-    if let Err(e) = result {
-        error!("Operation failed: {:#}", e);
-        std::process::exit(1);
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            error!("{e}");
+            ExitCode::FAILURE
+        }
     }
 }

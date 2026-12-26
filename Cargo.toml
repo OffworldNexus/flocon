@@ -1,32 +1,48 @@
 [package]
 name = "flocon"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-license-file = "LICENSE"
-description = "A high-performance, SQLite-based filesystem designed specifically for containers and modern deployment workflows."
-repository = "https://github.com/Starkstonks/flocon"
-homepage = "https://github.com/Starkstonks/flocon"
+rust-version = "1.94"
+license = "WTFPL"
+description = "A filesystem in a single SQLite file, served over FUSE and virtio-fs"
+repository = "https://forge.offworld.nexus/OffworldNexus/flocon"
+homepage = "https://offworldnexus.github.io/flocon/"
+publish = false
 
 [dependencies]
-anyhow = "1.0"
-chrono = { version = "0.4", features = ["serde"] }
-clap = { version = "4.5", features = ["derive", "color"] }
-ctrlc = { version = "3.4", features = ["termination"] }
-fuse-backend-rs = { git = "https://github.com/Xowap/fuse-backend-rs.git", branch = "feature/mount-flags", features = ["fusedev", "virtiofs"] }
-nix = "0.24"
+clap = { version = "4.6", features = ["derive"] }
+# Pinned to upstream's main branch: 0.14.0 on crates.io has no FUSE_SYNCFS, so
+# `sync` in a guest would not reach the disk, nor FUSE_TMPFILE and mount flags.
+# Go back to crates.io at the next release.
+fuse-backend-rs = { git = "https://github.com/cloud-hypervisor/fuse-backend-rs", rev = "5ebeab0", default-features = false, features = ["fusedev", "virtiofs"] }
+libc = "0.2"
+nix = { version = "0.31", default-features = false, features = ["mount"] }
+rusqlite = { version = "0.44", features = ["blob", "bundled", "hooks"] }
+signal-hook = "0.4"
+thiserror = "2.0"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-libc = "0.2.174"
+tracing-subscriber = "0.3"
+# These four must agree with the versions fuse-backend-rs uses for guest memory.
+vhost = "0.16"
+vhost-user-backend = "0.22"
+virtio-queue = "0.17"
+vm-memory = { version = "=0.17.1", features = ["backend-mmap", "backend-atomic"] }
+vmm-sys-util = "0.15"
 
-r2d2               = "0.8"
-r2d2_sqlite        = "0.31.0"
-rusqlite           = { version = "0.37", features = ["blob"] }
-rusqlite_migration = "2.3.0"
+[dev-dependencies]
+proptest = { version = "1.11", default-features = false, features = ["std"] }
+tempfile = "3"
 
-thiserror = "1.0"
-vhost = "0.11.0"
-vhost-user-backend = "0.15.0"
-virtio-bindings = { version = "0.2.2", features = ["virtio-v5_0_0"] }
-virtio-queue = "0.12.0"
-vm-memory = { version = "0.14.1", features = ["backend-mmap", "backend-atomic"] }
-vmm-sys-util = "0.12.1"
+[profile.release]
+codegen-units = 1
+lto = "thin"
+# A worker that panics half-way through an operation must not leave the others
+# serving an inconsistent state: the process dies and SQLite recovers.
+panic = "abort"
+
+[profile.release-debug]
+inherits = "release"
+debug = "line-tables-only"
+
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
