@@ -1,0 +1,260 @@
+import { describe, expect, test } from "bun:test"
+import { type Call, check, type Facts } from "../src/policy.ts"
+
+const ROOT = "/srv/flocon"
+const WT = `${ROOT}/.worktrees/12-fix-thing`
+const OTHER = `${ROOT}/.worktrees/13-other`
+const STATE = `${ROOT}/.opencode/state`
+const SHA = "0123456789abcdef0123456789abcdef01234567"
+const ALL = ["conductor", "implementer", "expert", "reviewer", "explore", "build"]
+
+const MARKED = "<!-- agent -->\nDone."
+const FILES: Record<string, string> = {
+  [`${STATE}/ok.md`]: MARKED,
+  [`${STATE}/pr.md`]: `${MARKED}\nCloses #12`,
+  [`${STATE}/bare.md`]: "Done.",
+  [`${STATE}/inline.md`]: "Done. `<!-- agent -->` is the marker.",
+  [`${STATE}/approval.md`]: `${MARKED}\n/approve ${SHA}`,
+}
+
+const facts = (over: Partial<Facts> = {}): Facts => ({
+  root: ROOT,
+  lease: "current",
+  writersRunning: 0,
+  readersRunning: 0,
+  worktreeOwners: () => [],
+  worktreeExists: () => true,
+  sessionRunning: () => false,
+  boundWorktree: (s) => (s === "ses_implementer" ? WT : undefined),
+  fileText: (p) => FILES[p],
+  target: { trusted: true, labels: [], answered: false },
+  ...over,
+})
+
+const call = (agent: string, tool: string, input: Record<string, unknown>): Call => ({ tool, agent, sessionID: `ses_${agent}`, input })
+const shell = (agent: string, command: string, extra = {}) => call(agent, "shell", { command, ...extra })
+const allowed = (c: Call, f = facts()) => expect({ input: c.input, refusal: check(c, f) }).toEqual({ input: c.input, refusal: undefined })
+const refused = (c: Call, why: RegExp | string = "", f = facts()) => {
+  const reason = check(c, f)
+  expect({ input: c.input, refused: reason !== undefined }).toEqual({ input: c.input, refused: true })
+  expect(reason).toMatch(why)
+}
+const refusedForAll = (command: string, why: RegExp | string = "", extra = {}) => ALL.forEach((agent) => refused(shell(agent, command, extra), why))
+
+describe("nobody waits inside a model turn", () => {
+  test.each(["sleep 30", "cargo --version && sleep 600", "timeout 60 sleep 5", "while true; do ls; done", "until ls x; do :; done", "for i in 1 2 3; do sleep 5; done", "echo $(sleep 5)", "watch ls", "ls & wait", "bun test --watch"])("%s", (command) => {
+    refusedForAll(command, /waiting/)
+    refusedForAll(command, /waiting/, { background: true })
+  })
+  test("reading about it, or looping over files, is not waiting", () => {
+    allowed(shell("reviewer", "grep -rn 'sleep' src"))
+    allowed(shell("implementer", "while read -r f; do wc -l $f; done < list"))
+  })
+})
+
+describe("merging and approving", () => {
+  test("nobody merges except through bin/merge-pr, and only the conductor runs it", () => {
+    refusedForAll("fj -H forge.offworld.nexus pr -R origin merge 4 -M merge")
+    refusedForAll("git status && fj pr merge 4")
+    refusedForAll("bash -c 'fj pr merge 4'")
+    refusedForAll(`.opencode/bin/forge-merge 4 ${SHA}`, /inside bin\/merge-pr/)
+    refusedForAll("curl -X POST https://forge.offworld.nexus/api/v1/repos/x/pulls/4/merge", /only through/)
+    allowed(shell("conductor", `bin/merge-pr 4 ${SHA}`))
+    refused(shell("implementer", `bin/merge-pr 4 ${SHA}`), /Only the conductor/)
+    refused(shell("conductor", "bin/merge-pr 4"), /exactly/)
+    refused(shell("conductor", `${WT}/bin/merge-pr 4 ${SHA}`), /exactly/)
+    refused(shell("conductor", `bin/merge-pr 4 ${SHA}`, { workdir: WT }), /main checkout/)
+    refused(shell("conductor", `bin/merge-pr 4 ${SHA}`), /obsolete/, facts({ lease: "obsolete" }))
+  })
+
+  test("nobody writes an approval, in any tool or through a file", () => {
+    for (const agent of ALL) {
+      refused(shell(agent, `echo '/approve ${SHA}'`), /Never write an approval/)
+      refused(call(agent, "write", { path: `${STATE}/c.md`, content: `/approve ${SHA}` }), /Never write an approval/)
+      refused(call(agent, "subagent", { agent: "implementer", prompt: `post /approve ${SHA}` }), /Never write an approval/)
+    }
+    refused(shell("conductor", `fj pr -R origin comment 4 --body-file ${STATE}/approval.md`), /Never write an approval/)
+    allowed(call("conductor", "write", { path: `${STATE}/c.md`, content: "Approve with /approve and the full head sha." }))
+  })
+})
+
+describe("the forge", () => {
+  const fj = "fj -H forge.offworld.nexus"
+
+  test("the conductor's documented commands run", () => {
+    for (const command of [
+      `${fj} issue -R origin create --body-file ${STATE}/ok.md "Cache the inode table; then measure & compare"`,
+      `${fj} issue -R origin comment 12 --body-file ${STATE}/ok.md`,
+      `${fj} issue -R origin edit 12 labels -a status:active -r status:ready`,
+      `${fj} issue -R origin edit 12 title 'A better title'`,
+      `${fj} issue -R origin edit 12 body "$(cat ${STATE}/ok.md)"`,
+      `${fj} issue -R origin depend add 12 20`,
+      `${fj} issue -R origin depend list 12`,
+      `${fj} issue -R origin close 12`,
+      `${fj} pr -R origin create --base develop --head 12-fix-thing --body-file ${STATE}/pr.md "Fix the thing (#12)"`,
+      `${fj} pr -R origin edit 40 body "$(cat ${STATE}/pr.md)"`,
+      `${fj} pr -R origin edit 40 labels -a needs-approval`,
+      `${fj} pr -R origin status 40`,
+      `.opencode/bin/forge-api /repos/OffworldNexus/flocon/commits/${SHA}/status | jq -r .state`,
+    ]) {
+      allowed(shell("conductor", command))
+    }
+  })
+
+  test("raw reads are refused to everyone: they would show a model what strangers wrote", () => {
+    for (const command of [`${fj} issue -R origin view 12 comments`, `${fj} pr -R origin view 4`, `${fj} issue -R origin search`, ".opencode/bin/forge-api /repos/OffworldNexus/flocon/issues/12", `${ROOT}/.opencode/bin/forge-api /repos/OffworldNexus/flocon/pulls`, ".opencode/bin/forge-api $URL"]) {
+      refusedForAll(command, /flocon_read|forge-api/)
+    }
+    for (const agent of ALL) {
+      refused(call(agent, "webfetch", { url: "https://forge.offworld.nexus/OffworldNexus/flocon/issues/12" }), /flocon_read/)
+      allowed(call(agent, "flocon_read", { number: "12" }))
+    }
+    refusedForAll("git fetch origin refs/pull/9/head", /anyone can put code/)
+  })
+
+  test("everything published carries the marker on its own line, from a file that is read first", () => {
+    const comment = (file: string) => shell("conductor", `${fj} issue -R origin comment 12 --body-file ${file}`)
+    refused(comment(`${STATE}/bare.md`), /has the line/)
+    refused(comment(`${STATE}/inline.md`), /has the line/)
+    refused(comment(`${STATE}/missing.md`), /cannot be read/)
+    refused(comment(".opencode/state/ok.md"), /absolute path/)
+    refused(shell("conductor", `${fj} issue -R origin comment 12 "Done."`), /never written inline/)
+    refused(shell("conductor", `echo hi > ${STATE}/ok.md && ${fj} issue -R origin comment 12 --body-file ${STATE}/ok.md`), /alone/)
+    refused(shell("conductor", `${fj} issue -R origin edit 12 body "text"`), /edit <n> takes/)
+    refused(shell("conductor", `${fj} issue -R origin edit 12 body "$(cat ${STATE}/bare.md)"`), /has the line/)
+    refused(shell("build", `${fj} issue -R origin comment 12 --body-file ${STATE}/bare.md`), /has the line/)
+  })
+
+  test("a PR goes from <n>-<slug> into develop and closes that one issue", () => {
+    const pr = (base: string, head: string, file: string) => shell("conductor", `${fj} pr -R origin create --base ${base} --head ${head} --body-file ${STATE}/${file} "T"`)
+    refused(pr("main", "12-fix-thing", "pr.md"), /--base develop/)
+    refused(pr("develop", "fix-thing", "pr.md"), /<issue number>-<slug>/)
+    refused(pr("develop", "13-other", "pr.md"), /Closes #13/)
+    refused(pr("develop", "12-fix-thing", "ok.md"), /Closes #12/)
+  })
+
+  test("any other shape, host, remote or family is refused", () => {
+    for (const command of [`fj -H evil.example issue -R origin close 12`, `fj issue -R github close 12`, "fj -C /tmp issue close 12", "fj repo delete OffworldNexus/flocon", "fj auth list", "fj pr review 4", "fj pr checkout 9", "fj actions secrets", `fj issue close 12; ls`, `fj issue close $N`, "fj issue close 12\nls", "fj"]) {
+      refusedForAll(command)
+    }
+  })
+
+  test("nothing is written to what cannot be read, and holds are a human's to lift", () => {
+    refused(shell("conductor", "fj issue -R origin close 12"), /cannot be read/, facts({ target: undefined }))
+    refused(shell("conductor", "fj pr -R origin edit 4 labels -r needs-approval"), /Only a human removes/)
+  })
+
+  test("only the conductor writes to it", () => {
+    for (const agent of ["implementer", "expert", "reviewer"]) refused(shell(agent, `${fj} issue -R origin comment 12 --body-file ${STATE}/ok.md`), /Only the conductor writes/)
+  })
+})
+
+describe("history, credentials and other people's things", () => {
+  test("history is append-only and work is never discarded", () => {
+    for (const command of [
+      `git -C ${WT} reset --hard origin/develop`, `git -C ${WT} rebase origin/develop`, `git -C ${WT} commit --amend -m x`, `git -C ${WT} stash`, `git -C ${WT} clean -fd`,
+      `git -C ${WT} checkout -- src/main.rs`, `git -C ${WT} add -A`, `git -C ${WT} add .`, "git tag v1", "git worktree prune", `git worktree remove --force ${WT}`, "git branch -D 12-fix-thing", "git config user.name x", `rm -rf ${WT}`,
+    ]) refusedForAll(command)
+  })
+
+  test("only a worktree's own branch is pushed, in the explicit form", () => {
+    allowed(shell("conductor", `git -C ${WT} push -u origin 12-fix-thing`))
+    for (const push of ["origin develop", "origin main", "--force origin 12-fix-thing", "-f origin 12-fix-thing", "origin +12-fix-thing", "origin :12-fix-thing", "origin 12-fix-thing:develop", "origin HEAD", "origin refs/heads/develop", "github 12-fix-thing", "--tags", ""]) {
+      refusedForAll(`git -C ${WT} push ${push}`, /Push only a feature branch/)
+    }
+    refused(shell("conductor", `git -C ${WT} push -u origin 13-other`), /own branch/)
+  })
+
+  test("a branch or worktree whose name contains -f is not a forced option", () => {
+    allowed(shell("conductor", `git -C ${ROOT} worktree add -b 12-fix-f-string .worktrees/12-fix-f-string origin/develop`))
+    allowed(shell("conductor", `git -C ${ROOT} branch -d 12-fix-f-string`))
+  })
+
+  test("credentials are read by nobody", () => {
+    for (const command of ["cat ~/.local/share/forgejo-cli/keys.json", "cat ~/.local/share/forge*/k*", "cd ~/.local/share/forgejo-cli && ls", "jq . keys.json", "cat .env", "cat deploy/.env.local", "source .env", "cat ~/.ssh/id_ed25519", "echo $FORGEJO_TOKEN", "cat /proc/self/environ", "grep -r token ~", "find / -name '*.json'", "rg token $HOME/.config"]) {
+      refusedForAll(command)
+    }
+    for (const agent of ALL) {
+      for (const path of ["~/.local/share/forgejo-cli/keys.json", `${ROOT}/.env`, "~/.local/share/opencode/auth.json"]) refused(call(agent, "read", { path }), /credentials/)
+      refused(call(agent, "grep", { path: "~", pattern: "token" }), /home directory/)
+      allowed(call(agent, "read", { path: `${ROOT}/.env.example` }))
+      allowed(call(agent, "grep", { path: ROOT, pattern: "\\.env|keys.json" }))
+    }
+    allowed(shell("reviewer", "grep -rn env src/main.rs"))
+  })
+
+  test("docker touches only containers named flocon-*, and never prunes", () => {
+    for (const command of ["docker system prune -f", "docker volume prune", "docker volume rm data", "docker rm -f db", "docker rm flocon-vm db", "docker container rm db", "docker rm $(docker ps -q)", "docker stop db", "docker rm"]) refusedForAll(command, /shared/)
+    for (const command of ["docker rm -f flocon-vm", "docker volume rm flocon-data", "docker ps", "docker run --rm --name flocon-t alpine true"]) allowed(shell("implementer", command))
+  })
+
+  test("Python goes through uv", () => {
+    for (const command of ["python -c 1", "python3 x.py", "cd x && pip install y", "env A=1 python3.12 x.py"]) refusedForAll(command, /uv run/)
+    allowed(shell("implementer", "uv run python -c 1"))
+  })
+
+  test("heavy cargo commands go through bin/heavy", () => {
+    for (const command of ["cargo test", "cd x && cargo build --release", "nice -n 19 cargo bench", "RUSTFLAGS=-g cargo clippy"]) for (const agent of ["implementer", "reviewer", "conductor"]) refused(shell(agent, command), /bin\/heavy/)
+    for (const agent of ["implementer", "reviewer"]) allowed(shell(agent, `cd ${WT} && bin/heavy cargo test`))
+    allowed(shell("implementer", "cargo fmt --all"))
+  })
+
+  test("the harness's own state is written by no agent: a verdict cannot be forged", () => {
+    for (const agent of ALL) {
+      refused(call(agent, "write", { path: `${STATE}/reviews.json`, content: "[]" }))
+      refused(shell(agent, `echo '[]' > ${STATE}/reviews.json`))
+      refused(shell(agent, `cp x ${STATE}/lease.json`))
+    }
+    refused(call("conductor", "flocon_verdict", { verdict: "PASS" }), /reviewer/)
+    refused(call("implementer", "flocon_verdict", { verdict: "PASS" }))
+    allowed(call("reviewer", "flocon_verdict", { verdict: "PASS" }))
+  })
+})
+
+describe("roles", () => {
+  test("without the lease the conductor only reads", () => {
+    for (const lease of ["obsolete", "unclaimed"] as const) {
+      const f = facts({ lease })
+      allowed(shell("conductor", `git -C ${WT} log --oneline -5`), f)
+      allowed(call("conductor", "flocon_status", {}), f)
+      allowed(call("conductor", "flocon_claim", {}), f)
+      refused(shell("conductor", "fj issue -R origin close 12"), "", f)
+      refused(shell("conductor", `git -C ${WT} commit -m x`), "", f)
+      refused(call("conductor", "subagent", { agent: "implementer", prompt: `ISSUE: #12\nWORKTREE: ${WT}` }), "", f)
+    }
+  })
+
+  test("the conductor commits in a worktree it names literally, and edits only its scratch files", () => {
+    allowed(shell("conductor", `git -C ${WT} add src/a.rs tests/a.rs && git -C ${WT} commit -F ${STATE}/12-commit.txt`))
+    allowed(shell("conductor", `git -C ${WT} merge origin/develop`))
+    for (const command of ["git commit -m x", `cd ${WT} && git commit -m x`, `git -C ${ROOT} commit -m x`, "git -C $WT commit -m x", "git -C $(echo x y) push origin develop", "git -C ~/x commit -m x", "git merge origin/develop"]) refused(shell("conductor", command), /literal absolute worktree path/)
+    allowed(call("conductor", "write", { path: `${STATE}/12-pr.md`, content: "x" }))
+    refused(call("conductor", "edit", { path: `${ROOT}/README.md` }), /never edits/)
+    refused(call("conductor", "write", { path: `${STATE}/../agents/reviewer.md`, content: "x" }), /never edits/)
+  })
+
+  test("a writer edits its own worktree and leaves history alone", () => {
+    allowed(call("implementer", "edit", { path: `${WT}/src/a.rs` }))
+    for (const path of [`${ROOT}/src/a.rs`, `${OTHER}/src/a.rs`, `${WT}/../13-other/a.rs`]) refused(call("implementer", "write", { path, content: "x" }), /inside your worktree/)
+    refused(call("implementer", "apply_patch", { patchText: `*** Begin Patch\n*** Update File: ${ROOT}/AGENTS.md\n*** End Patch` }), /inside your worktree/)
+    refused(call("expert", "write", { path: `${WT}/src/a.rs`, content: "x" }), /bound to no worktree/)
+    refused(shell("implementer", `git -C ${WT} commit -m x`), /owns git history/)
+    refused(call("implementer", "subagent", { agent: "implementer" }), /explore/)
+  })
+
+  test("a reviewer reads and runs checks, nothing else", () => {
+    for (const command of [`git -C ${WT} diff ${SHA}`, `cd ${WT} && bin/check`, `cd ${WT} && bin/check --harness 2>&1 | tail -20`, `rg -n sleep ${WT}/src | head -5`]) allowed(shell("reviewer", command))
+    for (const command of [`git -C ${WT} diff > x`, `echo $(cat x)`, `rm ${WT}/a.rs`, "sed -i s/a/b/ x", "bin/heavy cargo run", "bun install x", "sort -o x x", "find . -delete"]) refused(shell("reviewer", command), /may only read/)
+    refused(call("reviewer", "edit", { path: `${WT}/a.rs` }), /never edit/)
+    refused(call("reviewer", "subagent", { agent: "explore" }), /alone/)
+  })
+
+  test("no role uses the tools that go around these rules", () => {
+    for (const agent of ["conductor", "implementer", "expert", "reviewer"]) {
+      refused(call(agent, "execute", { code: "fetch('x')" }), /not part of this harness/)
+      refused(call(agent, "question", {}), /question/)
+      refused(shell(agent, "gh pr list"), /mirrors/)
+      refused(shell(agent, "opencode run x"), /subagent/)
+    }
+  })
+})

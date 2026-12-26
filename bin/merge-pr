@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Merge one PR into develop, only when it is safe to do so unattended.
+# Usage: bin/merge-pr <pr number> <40-character head sha>   (the conductor, from the main checkout)
+# The decision is in .opencode/plugins/flocon/src/merge-pr.ts and verdict.ts.
+set -euo pipefail
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+exec bun "$root/.opencode/plugins/flocon/src/merge-pr.ts" "$@"

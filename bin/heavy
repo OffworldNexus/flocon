@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Run one heavy command (build, VM, benchmark) politely on the shared machine.
+# Usage: bin/heavy <command> [args...]
+#
+#  - One at a time: every worktree takes the same lock. A second caller blocks in the kernel until the first ends.
+#  - nice 19, idle IO, two build jobs, and one cargo target directory shared by all worktrees.
+#  - Refuses to start when disk or memory is short: a full disk breaks other people's work, not only ours.
+set -euo pipefail
+
+[[ $# -gt 0 ]] || { echo "usage: bin/heavy <command> [args...]" >&2; exit 2; }
+
+min_disk_gib=8
+min_mem_gib=6
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cache="$HOME/.cache/flocon"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$cache/target}"
+export CARGO_BUILD_JOBS=2
+
+# Started from inside a heavy command: the lock is already ours, and taking it again would never return.
+if [[ "${FLOCON_HEAVY_HELD:-}" == 1 ]]; then exec "$@"; fi
+
+mkdir -p "$cache" "$CARGO_TARGET_DIR"
+exec 9>>"$cache/heavy.lock"
+if ! flock --nonblock 9; then
+  echo "heavy: another heavy command is running; this one starts when it ends" >&2
+  flock 9
+fi
+
+gib=$((1024 * 1024 * 1024))
+# The repository and the build output may be on different disks.
+for dir in "$root" "$CARGO_TARGET_DIR"; do
+  free_disk=$(df --output=avail -B1 "$dir" | tail -n 1 | tr -d ' ')
+  if ((free_disk < min_disk_gib * gib)); then
+    echo "heavy: refused: $((free_disk / gib)) GiB free on the disk that holds $dir, $min_disk_gib GiB needed. Free some space first." >&2
+    exit 75
+  fi
+done
+free_mem=$(free -b | awk '$1 == "Mem:" { print $7 }')
+if ((free_mem < min_mem_gib * gib)); then
+  echo "heavy: refused: $((free_mem / gib)) GiB of memory available, $min_mem_gib GiB needed. Try again when the machine is quieter." >&2
+  exit 75
+fi
+
+# exec keeps the lock (fd 9) with the command: if this shell is killed, the lock lasts as long as the work does.
+export FLOCON_HEAVY_HELD=1
+exec nice -n 19 ionice -c 3 "$@"

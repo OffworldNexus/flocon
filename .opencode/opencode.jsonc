@@ -1,0 +1,28 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // Flocon's development harness: docs/development/harness.md.
+  // The tested guard is the plugin's policy (.opencode/plugins/flocon/src/policy.ts). The rules below repeat its most
+  // critical refusals, so that they still hold if the plugin did not load.
+  "default_agent": "conductor",
+  "compaction": { "auto": true },
+  "permissions": [
+    { "action": "read", "resource": "**/.env", "effect": "deny" },
+    { "action": "read", "resource": "**/forgejo-cli/**", "effect": "deny" },
+    { "action": "shell", "resource": "*forgejo-cli*", "effect": "deny" },
+    { "action": "shell", "resource": "*fj*pr*merge*", "effect": "deny" },
+    { "action": "shell", "resource": "*forge-merge*", "effect": "deny" },
+    { "action": "shell", "resource": "git push *--force*", "effect": "deny" },
+    { "action": "shell", "resource": "git -C * push *--force*", "effect": "deny" },
+    { "action": "shell", "resource": "git push * develop", "effect": "deny" },
+    { "action": "shell", "resource": "git -C * push * develop", "effect": "deny" },
+    { "action": "shell", "resource": "git push * main", "effect": "deny" },
+    { "action": "shell", "resource": "git -C * push * main", "effect": "deny" },
+    { "action": "shell", "resource": "git reset --hard*", "effect": "deny" },
+    { "action": "shell", "resource": "git -C * reset --hard*", "effect": "deny" },
+    { "action": "shell", "resource": "docker system prune*", "effect": "deny" },
+    { "action": "shell", "resource": "sleep *", "effect": "deny" }
+  ],
+  "watcher": {
+    "ignore": [".opencode/state/**", ".worktrees/**", "**/node_modules/**", "target/**"]
+  }
+}

@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Read-only access to this repository on the forge, as JSON (fj only prints text).
+#   .opencode/bin/forge-api /repos/OffworldNexus/flocon/pulls/12
+# GET only, one host, and only this repository's endpoints or /user. Prints the body. Exit 22 on HTTP 400 and above.
+set -euo pipefail
+forge_tool="forge-api"
+path="${1:-}"
+[[ $# -eq 1 && "$path" == /* ]] || { echo "usage: forge-api /repos/OffworldNexus/flocon/<endpoint>" >&2; exit 2; }
+[[ "$path" == /repos/OffworldNexus/flocon/* || "$path" == /user ]] ||
+  { echo "forge-api: only /repos/OffworldNexus/flocon/* and /user" >&2; exit 2; }
+# A dot segment would pass the prefix check and then resolve to another path.
+[[ "$path" != *..* && "$path" != *%2[eE]* ]] || { echo "forge-api: dot segments are refused" >&2; exit 2; }
+# shellcheck source=.opencode/bin/forge-request.sh
+source "$(dirname "${BASH_SOURCE[0]}")/forge-request.sh"
+
+forge_request GET "$path"
+printf '%s\n' "$body"
+if [[ "$status" -ge 400 ]]; then
+  echo "forge-api: HTTP $status" >&2
+  exit 22
+fi
