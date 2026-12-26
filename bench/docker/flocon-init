@@ -1,0 +1,28 @@
+#!/bin/bash
+# PID 1 of the benchmark VM: unpack the agent from its disk, run it, power off.
+# The agent travels on a read-only disk so that changing a workload does not
+# mean building the guest image again.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C.UTF-8 HOME=/root
+
+mountpoint -q /proc || mount -t proc proc /proc
+mountpoint -q /sys || mount -t sysfs sys /sys
+mountpoint -q /dev || mount -t devtmpfs dev /dev
+mountpoint -q /run || mount -t tmpfs tmpfs /run
+mkdir -p /dev/pts /dev/shm /run/agent
+mountpoint -q /dev/pts || mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /dev/shm
+mount -t tmpfs tmpfs /tmp
+[ -e /dev/fd ] || ln -s /proc/self/fd /dev/fd
+hostname flocon-guest
+
+for disk in /sys/block/vd*; do
+    if [ "$(cat "$disk/serial" 2>/dev/null)" = flocon-agent ]; then
+        tar -xf "/dev/${disk##*/}" -C /run/agent
+    fi
+done
+
+python3 /run/agent/floconbench/guest/agent.py
+echo "flocon-init: agent exited with status $?"
+sync
+python3 -c 'import ctypes; ctypes.CDLL(None).reboot(0x4321FEDC)'

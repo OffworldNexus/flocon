@@ -1,0 +1,221 @@
+# VM tests and benchmarks
+
+The suite in `bench/` answers two questions:
+
+-   **Is Flocon getting faster or slower?** `bench/run bench` runs real workloads
+    in a VM, on Flocon and on other storage solutions, and `bench/run compare`
+    tells a regression from noise.
+-   **Can a whole OS live on Flocon?** `bench/run os-test` boots a Debian whose
+    root is Flocon over virtio-fs, installs packages, loads PostgreSQL, kills the
+    VM, and checks that nothing acknowledged was lost.
+
+You need Docker, `uv`, and about 5 GB of disk. QEMU, virtiofsd and the rest live
+in Docker images. You also want `/dev/kvm`: without it the suite still works,
+but only [proves that things work](#without-kvm).
+
+## Quick start
+
+```bash
+# Once, and after a change in bench/docker/: about 10 minutes
+bench/run image
+
+# The binary to test. FLOCON_COMMIT is only written in the results.
+export FLOCON_BIN=$PWD/target/release/flocon
+export FLOCON_COMMIT=$(git rev-parse HEAD)
+
+# Does everything work?
+bench/run bench --backends flocon,virtiofsd-auto,blk-raw --profile smoke
+
+# Real numbers, on a quiet machine with KVM
+bench/run bench --backends all --profile standard --repeat 5 --out bench/results/today
+
+# Compare two sessions. Exit status: 0 fine, 1 worse, 2 refused.
+bench/run compare bench/results/before/results.json bench/results/today/results.json
+
+# Does a guest fsync really reach the host disk?
+bench/run durability --backends flocon
+
+# Debian on Flocon, killed under load
+bench/run os-test --backend flocon
+```
+
+Containers run without privileges, network or access to anything but the suite,
+the output and the scratch directories. Two cases need more: the `host-*`
+backends mount a file system, which takes `SYS_ADMIN` and no AppArmor profile,
+and `durability` traces a process, which takes `SYS_PTRACE`.
+
+The binary runs in a Debian trixie container: build it on trixie or older, or
+link it statically.
+
+A session writes in `--out` (by default a dated directory in `bench/results/`,
+which git ignores):
+
+| File                   | Content                                                 |
+| ---------------------- | ------------------------------------------------------- |
+| `results.json`         | Every run and the environment. Input of `compare`.      |
+| `report.md`            | The tables                                              |
+| `NNNN-*.json`          | One run, with its own environment                       |
+| `logs/NNNN-*`          | Guest console, daemon output, QEMU output               |
+| `suite/`               | The code that ran, so that you can edit during a session |
+
+## Options
+
+| Option                         | Default | Meaning                                              |
+| ------------------------------ | ------- | ---------------------------------------------------- |
+| `--cpus`, `--memory`           | 2, `3g` | Limits of the container: QEMU, daemon and page cache |
+| `--guest-cpus`, `--guest-memory` | 2, 1280 | Size of the VM, memory in MiB                      |
+| `--kernel generic`             | `auto`  | Boot the generic kernel for all backends             |
+| `--repeat`                     | 1       | A verdict needs at least 3                           |
+| `FLOCON_BENCH_HOME`            | `~/.cache/flocon/bench` | Guest image and scratch: **this is the disk you measure** |
+
+Profiles set the amount of work: `smoke` checks that all works, `standard` is
+the one to track over time, `full` exceeds the memory of the guest. They want 4,
+30 and 90 GiB free.
+
+## Backends
+
+| Name               | What it is                                      | Guest fsync reaches the host disk                    |
+| ------------------ | ----------------------------------------------- | ---------------------------------------------------- |
+| `flocon`           | Flocon over virtio-fs                           | Up to Flocon: measure it                             |
+| `virtiofsd-auto`   | virtiofsd, `--cache auto`                       | Yes, `fsync` on the host file                        |
+| `virtiofsd-always` | virtiofsd, `--cache always --writeback`         | Yes, after the guest has written back its dirty pages |
+| `9p`               | QEMU's 9p server, `cache=mmap`                  | Yes, `fsync` on the host file                        |
+| `blk-raw`          | ext4 on virtio-blk, raw file, `cache=none`      | Yes, a flush becomes `fdatasync` on the image        |
+| `blk-qcow2`        | Same on qcow2                                   | Yes, same                                            |
+| `host-flocon`      | Flocon over FUSE, no VM                         | Up to Flocon                                         |
+| `host-native`      | The host file system, no VM                     | Yes                                                  |
+
+A backend that cheats on fsync wins every database benchmark. The table is what
+the settings should do, `bench/run durability` measures it: it traces the storage
+process while the guest syncs 20 times, and fails when the host syncs less. Run
+it before you believe a commit rate. It counts system calls: it does not know
+whether the disk honours them.
+
+It also counts them for `syncfs`, which ends the timed writes of the other
+workloads. QEMU's 9p server does nothing on `syncfs`, so timed writes on `9p` end
+in the page cache of the host, and look better than they should.
+
+Debian's cloud kernel has no 9p, so `9p` boots the generic kernel of the same
+version. To compare 9p closely with the others, use `--kernel generic`.
+
+## Workloads
+
+| Name          | What it does                                                                         | How it checks                                          |
+| ------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------ |
+| `postgres`    | `initdb`, `pgbench -i`, TPC-B-like, checkpoint, `VACUUM FULL`, cold scan, read only  | TPC-B balances, history count, `pg_amcheck`, checksums |
+| `packages`    | Unpacks a Debian root, `dpkg -i` in it                                               | `dpkg --verify`, `dpkg --audit`                        |
+| `source-tree` | Untars a slice of Linux, `grep -r`, git, compiles Lua with `make -j4`, `rm -rf`      | SHA-256 of each file, `git status`, `git fsck`         |
+| `small-files` | Creates, reads, overwrites and deletes files of 0 to 16 kB                           | SHA-256 of all contents                                |
+| `sqlite`      | One transaction per row, then bulk, in WAL and rollback journal                      | Each row, `integrity_check`                            |
+| `fio`         | 1M sequential, 4k random at QD1 and QD32, 4k + `fdatasync`                           | A separate crc32c job                                  |
+| `big-copy`    | One large file, copied with and without `copy_file_range`                            | SHA-256 of source and copies                           |
+| `metadata`    | Create, stat, list, rename, link, unlink                                             | Modes, names, link counts                              |
+
+**A run that fails a check has no number.** It is listed at the top of the
+report, and the command exits with 1. `--sabotage` corrupts a file in
+`small-files` on purpose, to see that this works.
+
+Writes are timed up to `syncfs`. Before a `_cold` metric the guest drops its
+caches and the host evicts the storage files from its page cache. Memory that a
+daemon keeps for itself stays, as it would in real life. Host backends cannot
+drop the kernel's dentries and inodes from a container, so their `_cold`
+metadata numbers are not cold.
+
+## Reading the results
+
+**Memory.** Look at the peak anonymous RSS. A vhost-user daemon maps the memory
+of the guest and Flocon maps its database, so VmHWM and PSS count pages that are
+not the daemon's own. For 9p and virtio-blk the storage process is QEMU, whose
+emulator is in the figure: compare its growth, not its level.
+
+**CPU** is that of the storage process while the workload runs, without the
+virtual CPU threads of QEMU.
+
+**Verdicts.** `compare` calls a change real when all of this is true:
+
+1.  both sides have at least 3 good runs;
+2.  the medians differ by more than 5% (`--min-change`);
+3.  they differ by more than 3 standard errors, estimated from the spread;
+4.  the two sets of runs do not overlap.
+
+Otherwise the verdict is `same`, or `too noisy to tell` when only a change of
+more than 15% would have been visible. A workload that used to pass and now
+fails is `BROKEN`, and counts as worse. The last line gives the total: "No
+regression proven" means that some metrics were too noisy, or had too few runs,
+to be judged. It still exits with 0, so read it.
+
+`compare` refuses to mix KVM and emulated results, or two profiles. It warns
+when the machine, the kernel or the limits differ.
+
+The order of the backends rotates at each repeat, so that a machine that slows
+down does not always punish the same one. The report shows the load average: do
+not trust a session taken on a busy machine.
+
+## The full-OS test
+
+1.  A builder VM mounts the empty file system and extracts a Debian root into it,
+    then reads all of it back.
+2.  The VM boots from it, with `root=flocon-test rootfstype=virtiofs rw`.
+    systemd must reach `running`, with no failed unit.
+3.  `apt-get install` takes PostgreSQL, git and others from a local repository.
+4.  Four clients commit numbered records: three in PostgreSQL, one with the
+    write, fsync, rename, fsync-the-directory idiom. Each reports a record to the
+    host **after** the commit returned. pgbench loads the same database.
+5.  The host kills the daemon, then QEMU, with SIGKILL.
+6.  The VM boots again on what is left. Every reported record must be there and
+    intact. `pg_amcheck`, `pg_checksums`, `dpkg --verify` and `debsums` must be
+    clean, and the system must still install a package.
+7.  It powers off, and the storage is checked offline: SQLite's
+    `integrity_check` and `flocon check`, or `e2fsck`. The virtiofsd and 9p
+    backends have no such check, a plain directory has nothing to verify.
+
+SIGKILL is a crash of the processes, not a power cut: what the daemon wrote
+without syncing is still in the page cache of the host, and survives. A backend
+that never syncs can pass this test. `bench/run durability` covers that part.
+
+## Without KVM
+
+QEMU then emulates the CPU (TCG). The suite prints a banner, gives ten times more
+time to everything, and marks the results `accel: tcg`. Such a session finds
+bugs. Its speeds mean nothing, not even as ratios between backends.
+
+## In CI
+
+On each change, any runner with Docker will do:
+
+```bash
+uv run --no-project python -m unittest discover -s bench/tests
+bench/run image
+FLOCON_BIN=target/release/flocon bench/run durability --backends flocon
+FLOCON_BIN=target/release/flocon bench/run bench --backends flocon --profile smoke --out bench/results/ci
+FLOCON_BIN=target/release/flocon bench/run os-test --backend flocon --out bench/results/ci-os
+```
+
+Regularly, on one dedicated machine with KVM:
+
+```bash
+bench/run bench --backends flocon,virtiofsd-auto,virtiofsd-always,blk-raw \
+    --profile standard --repeat 5 --out bench/results/new
+bench/run compare bench/results/baseline/results.json bench/results/new/results.json
+```
+
+Keep `bench/results/*/logs` as an artifact when a job fails. Keep the baseline
+from the same machine, with the same Docker images: a rebuild may bring new
+versions of PostgreSQL or QEMU, and `compare` warns about it.
+
+## Changing the suite
+
+| Path                            | Runs in       | Content                              |
+| ------------------------------- | ------------- | ------------------------------------ |
+| `bench/run`, `floconbench/*.py` | The host      | Commands, sessions, reports          |
+| `floconbench/inner/`            | The container | Backends, QEMU, sampling, OS test    |
+| `floconbench/guest/`            | The VM        | Agent, workloads                     |
+| `bench/docker/`                 | -             | The images                           |
+
+Only `bench/docker/` needs a new `bench/run image`: the rest is mounted, or given
+to the VM on a small read-only disk.
+
+To add a workload, write a function that takes a `Context` in
+`floconbench/guest/workloads/`, register it in that package's `WORKLOADS` and in
+`config.py`. To add a backend, write a class in `inner/backends.py`, register it
+the same way, and run `durability` on it.
