@@ -1,0 +1,83 @@
+/*
+ * Flocon's palette: ice, night and a low sun. `primary` and `accent` are
+ * `custom` in `zensical.toml`, so these variables are the whole theme.
+ * docs/brand/mascot-artwork.md explains the colours.
+ */
+
+:root {
+    --flocon-primary: #17304d;
+    --flocon-accent: #8f4d0c;
+    --flocon-ink: #0e1b2e;
+    --flocon-paper: #f4f9fb;
+    --flocon-surface: #ffffff;
+    --flocon-muted: #475c6d;
+    --flocon-primary-ink: #eaf4f8;
+    --flocon-accent-ink: #ffffff;
+}
+
+[data-md-color-scheme="slate"] {
+    --flocon-primary: #12243a;
+    --flocon-accent: #f0a94f;
+    --flocon-ink: #eaf4f8;
+    --flocon-paper: #0b1522;
+    --flocon-surface: #15243a;
+    --flocon-muted: #9db4c2;
+    --flocon-primary-ink: #eaf4f8;
+    --flocon-accent-ink: #0b1522;
+}
+
+@media (prefers-color-scheme: dark) {
+    :root:not([data-md-color-scheme]) {
+        --flocon-primary: #12243a;
+        --flocon-accent: #f0a94f;
+        --flocon-ink: #eaf4f8;
+        --flocon-paper: #0b1522;
+        --flocon-surface: #15243a;
+        --flocon-muted: #9db4c2;
+        --flocon-primary-ink: #eaf4f8;
+        --flocon-accent-ink: #0b1522;
+    }
+}
+
+/* Theme mapping, in the variable names the theme reads. */
+[data-md-color-scheme="default"],
+[data-md-color-scheme="slate"] {
+    --md-primary-fg-color: var(--flocon-primary);
+    --md-primary-fg-color--light: var(--flocon-primary);
+    --md-primary-fg-color--dark: var(--flocon-primary);
+    --md-primary-bg-color: var(--flocon-primary-ink);
+
+    --md-accent-fg-color: var(--flocon-accent);
+    --md-accent-bg-color: var(--flocon-accent-ink);
+
+    --md-default-bg-color: var(--flocon-paper);
+    --md-default-fg-color: var(--flocon-ink);
+    --md-default-fg-color--light: var(--flocon-muted);
+    --md-code-bg-color: var(--flocon-surface);
+    --md-code-fg-color: var(--flocon-ink);
+    --md-typeset-color: var(--flocon-ink);
+    --md-typeset-a-color: var(--flocon-accent);
+    --md-footer-bg-color: var(--flocon-primary);
+    --md-footer-fg-color: var(--flocon-primary-ink);
+}
+
+/* On a phone a wide table is wider than the viewport; let it scroll in place
+   rather than stretching the whole page. */
+@media screen and (max-width: 44.9375em) {
+    .md-typeset__table {
+        display: block;
+        max-width: 100%;
+        overflow-x: auto;
+        padding-bottom: 0.2rem;
+    }
+
+    .md-typeset__table table:not([class]) {
+        min-width: max-content;
+    }
+}
+
+/* The bird is white, with a black back: it needs its own sky. */
+.md-content img[src$="mascot.svg"] {
+    background: #81aec1;
+    border-radius: 0.6rem;
+}

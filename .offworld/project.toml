@@ -1,0 +1,18 @@
+schema = 1
+slug = "flocon"
+name = "flocon"
+tagline = "One flake. A whole filesystem."
+description = "A complete Linux filesystem in a single SQLite file. Mount it through FUSE, or boot a virtual machine from it through virtio-fs. Always consistent, backed up by copying one file."
+category = "Infrastructure"
+status = "experimental"
+license = "WTFPL"
+
+[links]
+repository = "https://github.com/OffworldNexus/flocon"
+documentation = "https://offworldnexus.github.io/flocon/"
+
+[brand]
+logo = "docs/brand/favicon.svg"
+primary = "#17304d"
+accent = "#8f4d0c"
+background = "#f4f9fb"
