@@ -19,24 +19,25 @@ but only [proves that things work](#without-kvm).
 # Once, and after a change in bench/docker/: about 10 minutes
 bench/run image
 
-# The binary to test. FLOCON_COMMIT is only written in the results.
-export FLOCON_BIN=$PWD/target/release/flocon
+# bench/run runs under bin/heavy, which holds the machine's one lock. The binary under test is built under that same
+# lock, so build and run in one bin/heavy command: FLOCON_BIN is the release binary of this worktree's build.
+# FLOCON_COMMIT is only written in the results.
 export FLOCON_COMMIT=$(git rev-parse HEAD)
 
 # Does everything work?
-bench/run bench --backends flocon,virtiofsd-auto,blk-raw --profile smoke
+bin/heavy bash -c 'cargo build --release && FLOCON_BIN=$CARGO_TARGET_DIR/release/flocon bench/run bench --backends flocon,virtiofsd-auto,blk-raw --profile smoke'
 
 # Real numbers, on a quiet machine with KVM
-bench/run bench --backends all --profile standard --repeat 5 --out bench/results/today
+bin/heavy bash -c 'cargo build --release && FLOCON_BIN=$CARGO_TARGET_DIR/release/flocon bench/run bench --backends all --profile standard --repeat 5 --out bench/results/today'
 
 # Compare two sessions. Exit status: 0 fine, 1 worse, 2 refused.
 bench/run compare bench/results/before/results.json bench/results/today/results.json
 
 # Does a guest fsync really reach the host disk?
-bench/run durability --backends flocon
+bin/heavy bash -c 'cargo build --release && FLOCON_BIN=$CARGO_TARGET_DIR/release/flocon bench/run durability --backends flocon'
 
 # Debian on Flocon, killed under load
-bench/run os-test --backend flocon
+bin/heavy bash -c 'cargo build --release && FLOCON_BIN=$CARGO_TARGET_DIR/release/flocon bench/run os-test --backend flocon'
 ```
 
 Containers run without privileges, network or access to anything but the suite,
@@ -186,16 +187,15 @@ On each change, any runner with Docker will do:
 ```bash
 uv run --no-project python -m unittest discover -s bench/tests
 bench/run image
-FLOCON_BIN=target/release/flocon bench/run durability --backends flocon
-FLOCON_BIN=target/release/flocon bench/run bench --backends flocon --profile smoke --out bench/results/ci
-FLOCON_BIN=target/release/flocon bench/run os-test --backend flocon --out bench/results/ci-os
+bin/heavy bash -c 'cargo build --release && FLOCON_BIN=$CARGO_TARGET_DIR/release/flocon bench/run durability --backends flocon'
+bin/heavy bash -c 'cargo build --release && FLOCON_BIN=$CARGO_TARGET_DIR/release/flocon bench/run bench --backends flocon --profile smoke --out bench/results/ci'
+bin/heavy bash -c 'cargo build --release && FLOCON_BIN=$CARGO_TARGET_DIR/release/flocon bench/run os-test --backend flocon --out bench/results/ci-os'
 ```
 
 Regularly, on one dedicated machine with KVM:
 
 ```bash
-bench/run bench --backends flocon,virtiofsd-auto,virtiofsd-always,blk-raw \
-    --profile standard --repeat 5 --out bench/results/new
+bin/heavy bash -c 'cargo build --release && FLOCON_BIN=$CARGO_TARGET_DIR/release/flocon bench/run bench --backends flocon,virtiofsd-auto,virtiofsd-always,blk-raw --profile standard --repeat 5 --out bench/results/new'
 bench/run compare bench/results/baseline/results.json bench/results/new/results.json
 ```
 

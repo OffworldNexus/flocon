@@ -69,7 +69,12 @@ struct Tuning {
     /// Memory for the pages of the image, in MiB
     #[arg(long, default_value_t = Options::default().cache_mib)]
     cache: usize,
-    /// Requests handled at the same time
+    /// Threads that serve requests, and connections that read the image
+    ///
+    /// With `mount`, this many threads serve requests, one request each. With
+    /// `virtiofs`, they form a pool shared by the queues. Each queue thread also runs
+    /// requests itself, so more requests than this can run at once. This is also the
+    /// number of connections that read the image, besides the one that writes.
     #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=64))]
     threads: u8,
 }
