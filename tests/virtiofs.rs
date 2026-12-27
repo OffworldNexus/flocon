@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, symlink};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -10,6 +11,8 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use flocon::store::{Options, Store};
+use vhost::VhostBackend;
+use vhost::vhost_user::Frontend;
 
 const FLOCON: &str = env!("CARGO_BIN_EXE_flocon");
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -84,6 +87,10 @@ struct Run {
 
 impl Run {
     fn assert_refused(&self) {
+        self.assert_refused_because("not a socket");
+    }
+
+    fn assert_refused_because(&self, reason: &str) {
         let refused = self.status.is_some_and(|s| !s.success());
         assert!(
             refused,
@@ -91,7 +98,7 @@ impl Run {
             self.socket.display()
         );
         assert!(
-            self.stderr.contains("not a socket"),
+            self.stderr.contains(reason),
             "refused, but without saying why: {}",
             self.stderr
         );
@@ -155,6 +162,25 @@ fn wait_until_serving(serving: &mut Serving, socket: &Path) {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// A machine connects and gets an answer: the server serves, it is not only bound.
+/// The machine is returned, still connected. A test must keep it until its server
+/// has been stopped: dropping it at once lets the server leave the session while
+/// SIGTERM arrives, and a server that then syncs after its store closed exits with
+/// an error.
+fn assert_serves(socket: &Path) -> Frontend {
+    let path = socket.to_owned();
+    let (done, answered) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let answer =
+            Frontend::connect(&path, 1).and_then(|machine| machine.get_features().map(|_| machine));
+        let _ = done.send(answer);
+    });
+    let answer = answered
+        .recv_timeout(PATIENCE)
+        .expect("the server did not answer a machine");
+    answer.unwrap_or_else(|e| panic!("the server did not answer a machine: {e:?}"))
 }
 
 fn stop(serving: &mut Serving) {
@@ -240,6 +266,83 @@ fn replaces_a_stale_socket_left_by_an_earlier_run() {
     stale_socket(&socket);
     let mut serving = Serving(spawn(&image, &socket));
     wait_until_serving(&mut serving, &socket);
+    let _machine = assert_serves(&socket);
+    stop(&mut serving);
+}
+
+/// Another `flocon virtiofs` serves the socket. The second one is refused, the
+/// socket stays, and the first one still serves a machine: the probe that
+/// refused it was taken by the first one as a machine that left at once.
+#[test]
+fn refuses_a_socket_another_process_serves() {
+    let scratch = scratch();
+    let image = image_in(scratch.path());
+    let other = scratch.path().join("other");
+    fs::create_dir(&other).unwrap();
+    let other_image = image_in(&other);
+    let socket = scratch.path().join("flocon.sock");
+    let mut serving = Serving(spawn(&image, &socket));
+    wait_until_serving(&mut serving, &socket);
+    let refusal = run(&other_image, &socket);
+    assert!(
+        fs::symlink_metadata(&socket)
+            .unwrap()
+            .file_type()
+            .is_socket()
+    );
+    refusal.assert_refused_because("another process listens on");
+    assert!(
+        serving.0.try_wait().unwrap().is_none(),
+        "the first flocon virtiofs stopped"
+    );
+    let _machine = assert_serves(&socket);
+    stop(&mut serving);
+}
+
+/// A listener whose queue of pending connections is full: its server is busy, and
+/// a connect to it would wait. The queue holds one connection, which nobody accepts.
+/// The command must refuse, not wait for it.
+#[test]
+fn refuses_a_socket_whose_queue_is_full() {
+    let scratch = scratch();
+    let image = image_in(scratch.path());
+    let socket = scratch.path().join("busy.sock");
+    let listener = {
+        let _forking = forking();
+        UnixListener::bind(&socket).unwrap()
+    };
+    // SAFETY: the descriptor is that of a listening socket, open while `listener` lives.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+    let _queued = UnixStream::connect(&socket).unwrap();
+    let refusal = run(&image, &socket);
+    assert!(
+        fs::symlink_metadata(&socket)
+            .unwrap()
+            .file_type()
+            .is_socket()
+    );
+    refusal.assert_refused_because("cannot tell whether");
+}
+
+/// A machine is connected to the first server while a second one is started on the
+/// same socket. The second is refused, and the machine is served all the same.
+#[test]
+fn refuses_a_socket_while_a_machine_is_connected() {
+    let scratch = scratch();
+    let image = image_in(scratch.path());
+    let other = scratch.path().join("other");
+    fs::create_dir(&other).unwrap();
+    let other_image = image_in(&other);
+    let socket = scratch.path().join("flocon.sock");
+    let mut serving = Serving(spawn(&image, &socket));
+    wait_until_serving(&mut serving, &socket);
+    let machine = Frontend::connect(&socket, 1).unwrap();
+    machine.get_features().unwrap();
+    let refusal = run(&other_image, &socket);
+    refusal.assert_refused_because("another process listens on");
+    machine.get_features().unwrap();
+    drop(machine);
+    let _machine = assert_serves(&socket);
     stop(&mut serving);
 }
 
