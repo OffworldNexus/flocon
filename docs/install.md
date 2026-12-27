@@ -40,16 +40,11 @@ The commands of this page use `sudo`. In a root shell, or on a system without `s
 === "Alpine"
 
     ```bash
-    url=$(wget -qO- https://dl.offworld-nexus.app/index.json |
-      grep -o "https://apk[^\"]*/flocon_[^\"]*_$(uname -m)\.apk" | head -n 1)
-    wget -O flocon.apk "$url"
-    sudo apk update
-    sudo apk add --allow-untrusted ./flocon.apk
+    wget -qO- https://offworld-nexus.app/install.sh | sh -s -- --channel nightly
+    apk add flocon
     ```
 
-    The Alpine repository does not work yet: `apk add flocon` fails with `package mentioned in index not found`. These
-    commands install the newest package file instead. It is not signed by itself, hence `--allow-untrusted`, and it does
-    not update by itself: run them again for a newer one.
+    Alpine has neither `curl` nor `sudo` by default, so this one uses `wget`, and it runs in a root shell.
 
 === "Arch"
 
@@ -58,14 +53,14 @@ The commands of this page use `sudo`. In a root shell, or on a system without `s
     sudo pacman -Syu flocon
     ```
 
-Except on Alpine, updates then come with those of your system.
+Updates then come with those of your system.
 
 With `--dry-run` at the end of the script's line, it only prints what it would change. With `--uninstall`, it removes the
 repository again, and leaves the installed packages.
 
 ## Add the repository by hand
 
-If you prefer not to run the script (for Alpine, see above):
+If you prefer not to run the script:
 
 === "Debian, Ubuntu"
 
@@ -133,6 +128,15 @@ If you prefer not to run the script (for Alpine, see above):
     Server = https://arch.offworld-nexus.app/nightly/$arch
     END
     sudo pacman -Syu flocon
+    ```
+
+=== "Alpine"
+
+    ```bash
+    wget -qO /etc/apk/keys/packages@offworld.nexus.rsa.pub https://apk.offworld-nexus.app/packages@offworld.nexus.rsa.pub
+    echo https://apk.offworld-nexus.app/nightly >>/etc/apk/repositories
+    apk update
+    apk add flocon
     ```
 
 ## Any other distribution
