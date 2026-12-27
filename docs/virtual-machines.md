@@ -38,6 +38,8 @@ Flocon serves one machine after another. When QEMU stops, start it again and it 
 
 ## Boot from an image
 
+The [tutorial](tutorial.md) does this from start to end. In short:
+
 Fill an image with a system, for instance on the host as root:
 
 ```bash
