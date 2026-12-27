@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import glob
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -41,6 +42,8 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
+import zlib
 
 VALID_FORMATS = (
     "deb",
@@ -61,6 +64,9 @@ ARCH_RE = re.compile(r"^[a-zA-Z0-9._-]{1,32}$")
 DEB_FILE_RE = re.compile(
     r"^(?P<name>[a-z0-9][a-z0-9+.-]*)_(?P<ver>[^_]+)_(?P<arch>[a-z0-9]+)\.u?deb$"
 )
+# apk-tools' own rules for a package name and a version (the version ends with the release, "-r0").
+APK_NAME_RE = re.compile(r"^[a-z0-9][a-zA-Z0-9._+-]*$")
+APK_VERSION_RE = re.compile(r"^[0-9][A-Za-z0-9._]*-r[0-9]+$")
 
 
 class StageError(RuntimeError):
@@ -184,6 +190,60 @@ def inspect_rpm(path: Path, expected_arch: str, channel: str) -> dict[str, str]:
     return {"pkg_name": "", "pkg_version": "", "pkg_arch": expected_arch}
 
 
+def parse_pkginfo(text: str) -> dict[str, str]:
+    """Return the first value of each ``key = value`` line of an Alpine .PKGINFO."""
+    fields: dict[str, str] = {}
+    for line in text.splitlines():
+        if " = " in line:
+            key, value = line.split(" = ", 1)
+            fields.setdefault(key.strip(), value.strip())
+    return fields
+
+
+def read_apk_pkginfo(path: Path) -> dict[str, str]:
+    """Return the fields of the .PKGINFO of an Alpine package.
+
+    An apk-tools 2 package is a series of gzip members, each a tar segment (signature, control, data). The control
+    segment holds .PKGINFO, which names the package and its version: the file name apk asks for is built from them.
+    """
+    data = path.read_bytes()
+    while data:
+        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        try:
+            segment = decompressor.decompress(data)
+        except zlib.error as exc:
+            raise StageError(f"Alpine package {path.name!r} is not gzip segments: {exc}") from exc
+        if not decompressor.eof:
+            raise StageError(f"Alpine package {path.name!r} is truncated")
+        data = decompressor.unused_data
+        try:
+            with tarfile.open(fileobj=io.BytesIO(segment), mode="r:") as tar:
+                if ".PKGINFO" in tar.getnames():
+                    fh = tar.extractfile(".PKGINFO")
+                    assert fh is not None
+                    return parse_pkginfo(fh.read().decode("utf-8", errors="replace"))
+        except tarfile.TarError as exc:
+            raise StageError(f"Alpine package {path.name!r} has an unreadable segment: {exc}") from exc
+    raise StageError(f"Alpine package {path.name!r} has no .PKGINFO")
+
+
+def inspect_apk(path: Path, expected_arch: str) -> dict[str, str]:
+    """Validate an Alpine package: its .PKGINFO names it, for the architecture it is staged under."""
+    if not path.name.endswith(".apk"):
+        raise StageError(f"Alpine package {path.name!r} must end with .apk")
+    info = read_apk_pkginfo(path)
+    name = info.get("pkgname", "")
+    version = info.get("pkgver", "")
+    if not APK_NAME_RE.match(name) or not APK_VERSION_RE.match(version):
+        raise StageError(
+            f"{path.name}: .PKGINFO pkgname {name!r} and pkgver {version!r} are not an Alpine name and version"
+        )
+    pkg_arch = info.get("arch", "")
+    if pkg_arch != expected_arch:
+        raise StageError(f"{path.name}: .PKGINFO arch {pkg_arch!r} != expected {expected_arch!r}")
+    return {"pkg_name": name, "pkg_version": version, "pkg_arch": pkg_arch}
+
+
 def validate_file_for_format(path: Path, fmt: str, arch: str, channel: str) -> dict[str, str]:
     """Validate one candidate artifact file according to its ecosystem format."""
     if not path.is_file() or path.stat().st_size == 0:
@@ -195,9 +255,7 @@ def validate_file_for_format(path: Path, fmt: str, arch: str, channel: str) -> d
     if fmt == "rpm":
         return inspect_rpm(path, arch, channel)
     if fmt == "apk":
-        if not path.name.endswith(".apk"):
-            raise StageError(f"Alpine package {path.name!r} must end with .apk")
-        return {"pkg_name": "", "pkg_version": "", "pkg_arch": arch}
+        return inspect_apk(path, arch)
     if fmt == "arch":
         if not (path.name.endswith(".pkg.tar.zst") or path.name.endswith(".pkg.tar.xz")):
             raise StageError(f"Arch package {path.name!r} must end with .pkg.tar.zst or .pkg.tar.xz")
@@ -250,15 +308,22 @@ def stage_bundle(
             shutil.rmtree(out_dir)
         (out_dir / "files").mkdir(parents=True, exist_ok=True)
 
-    staged_keys: set[tuple[str, str, str]] = set()
+    staged: dict[tuple[str, str, str, str], Path] = {}
     artifacts: list[dict] = []
 
     def add_one(src_path: Path, fmt: str, arch: str, dist: str = "") -> None:
-        key = (fmt, dist, src_path.name)
-        if key in staged_keys:
-            return
         meta = validate_file_for_format(src_path, fmt, arch, channel)
-        rel_dest = Path("files") / fmt / dist / src_path.name if dist else Path("files") / fmt / src_path.name
+        # apk asks for <arch>/<pkgname>-<pkgver>.apk, and its architectures share no file name: each one has its
+        # own folder, and the file takes the name apk asks for. The publisher keeps the names it is given.
+        folder, name = (arch, f"{meta['pkg_name']}-{meta['pkg_version']}.apk") if fmt == "apk" else ("", src_path.name)
+        key = (fmt, dist, folder, name)
+        if key in staged:
+            if fmt == "apk" and staged[key] != src_path:
+                raise StageError(
+                    f"{staged[key]} and {src_path} would both be staged as {folder}/{name}: one would replace the other"
+                )
+            return
+        rel_dest = Path("files", fmt, *(part for part in (dist, folder) if part), name)
         target_for_hash = src_path
         if not dry_run:
             assert out_dir is not None
@@ -266,10 +331,10 @@ def stage_bundle(
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src_path, dest)
             target_for_hash = dest
-        staged_keys.add(key)
+        staged[key] = src_path
         entry = {
             "path": rel_dest.as_posix(),
-            "filename": src_path.name,
+            "filename": name,
             "format": fmt,
             "arch": arch,
             "sha256": sha256_file(target_for_hash),
