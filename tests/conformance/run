@@ -3,8 +3,9 @@
 # Usage: tests/conformance/run [pjdfstest|fsx|stress|crash]...
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-binary="${FLOCON:-$here/../../target/release/flocon}"
-[ -x "$binary" ] || { echo "no binary at $binary: cargo build --release" >&2; exit 2; }
+# The target directory is the one cargo uses: bin/heavy sets it to the shared one, where the last build is this worktree's.
+binary="${FLOCON:-${CARGO_TARGET_DIR:-$here/../../target}/release/flocon}"
+[ -x "$binary" ] || { echo "no binary at $binary: bin/heavy cargo build --release" >&2; exit 2; }
 docker image inspect flocon-conformance >/dev/null 2>&1 || docker build -q -t flocon-conformance "$here"
 cpus=$(nproc); [ "$cpus" -le 3 ] || cpus=3
 # FUSE needs the device and the right to mount. Nothing outside the container is touched.

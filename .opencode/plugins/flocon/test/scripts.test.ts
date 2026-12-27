@@ -22,9 +22,9 @@ function sandbox(commands: Record<string, string>) {
     chmodSync(join(dir, "bin", name), 0o755)
   }
   const env = { PATH: `${join(dir, "bin")}:${process.env.PATH}`, HOME: dir }
-  const start = (args: string[], extra: Record<string, string> = {}) => Bun.spawn(args, { cwd: dir, env: { ...env, ...extra }, stdout: "pipe", stderr: "pipe" })
-  const run = async (args: string[], extra?: Record<string, string>) => {
-    const p = start(args, extra)
+  const start = (args: string[], extra: Record<string, string> = {}, cwd = dir) => Bun.spawn(args, { cwd, env: { ...env, ...extra }, stdout: "pipe", stderr: "pipe" })
+  const run = async (args: string[], extra?: Record<string, string>, cwd?: string) => {
+    const p = start(args, extra, cwd)
     const [stdout, stderr] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()])
     return { code: await p.exited, stdout, stderr }
   }
@@ -108,6 +108,43 @@ describe("bin/heavy", () => {
       expect({ code, stdout }).toEqual({ code: 75, stdout: "" })
       expect(stderr).toContain(why)
     }
+  })
+
+  test("a check in one worktree never runs code built from another", async () => {
+    // Two worktrees of one package. The other one is checked out first, so its sources are older than this build.
+    // The sandbox's HOME gives this test its own heavy lock, so it never queues behind a benchmark; the toolchain is
+    // still the real one, and the target directory is a throwaway.
+    const s = machine(50, 20)
+    const home = process.env.HOME ?? ""
+    const env = {
+      CARGO_HOME: process.env.CARGO_HOME ?? join(home, ".cargo"),
+      RUSTUP_HOME: process.env.RUSTUP_HOME ?? join(home, ".rustup"),
+      CARGO_TARGET_DIR: join(s.dir, "target"),
+    }
+    const repo = join(s.dir, "repo")
+    const other = join(s.dir, "other")
+    const git = (...args: string[]) => s.run(["git", "-C", repo, "-c", "user.name=test", "-c", "user.email=test@example.invalid", ...args])
+    // Both profiles: the release binary is the one conformance and the benchmarks run.
+    const built = async (tree: string) => {
+      const out: Record<string, string> = {}
+      for (const profile of ["debug", "release"] as const) {
+        const b = await s.run([heavy, "cargo", "build", "-q", ...(profile === "release" ? ["--release"] : [])], env, tree)
+        expect({ tree, profile, code: b.code, stderr: b.stderr }).toMatchObject({ tree, profile, code: 0 })
+        out[profile] = (await s.run([join(env.CARGO_TARGET_DIR, profile, "demo")])).stdout
+      }
+      return out
+    }
+    mkdirSync(join(repo, "src"), { recursive: true })
+    writeFileSync(join(repo, "Cargo.toml"), '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n')
+    writeFileSync(join(repo, "src", "main.rs"), 'fn main() { println!("one"); }\n')
+    expect((await git("init", "-q")).code).toBe(0)
+    expect((await git("add", "-A")).code).toBe(0)
+    expect((await git("commit", "-q", "-m", "one")).code).toBe(0)
+    expect((await git("worktree", "add", "-q", "--detach", other)).code).toBe(0)
+    writeFileSync(join(repo, "src", "main.rs"), 'fn main() { println!("two"); }\n') // uncommitted, newer than the other tree
+    expect(await built(repo)).toEqual({ debug: "two\n", release: "two\n" })
+    expect(await built(other)).toEqual({ debug: "one\n", release: "one\n" })
+    expect(await built(repo)).toEqual({ debug: "two\n", release: "two\n" })
   })
 
   test("runs one command at a time, and a heavy command may call another", async () => {

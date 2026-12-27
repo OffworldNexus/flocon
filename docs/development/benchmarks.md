@@ -19,8 +19,9 @@ but only [proves that things work](#without-kvm).
 # Once, and after a change in bench/docker/: about 10 minutes
 bench/run image
 
-# The binary to test. FLOCON_COMMIT is only written in the results.
-export FLOCON_BIN=$PWD/target/release/flocon
+# The binary to test: the one `bin/heavy cargo build --release` made, in the shared target directory (see AGENTS.md).
+# FLOCON_COMMIT is only written in the results.
+export FLOCON_BIN=${CARGO_TARGET_DIR:-$HOME/.cache/flocon/target}/release/flocon
 export FLOCON_COMMIT=$(git rev-parse HEAD)
 
 # Does everything work?
@@ -186,9 +187,9 @@ On each change, any runner with Docker will do:
 ```bash
 uv run --no-project python -m unittest discover -s bench/tests
 bench/run image
-FLOCON_BIN=target/release/flocon bench/run durability --backends flocon
-FLOCON_BIN=target/release/flocon bench/run bench --backends flocon --profile smoke --out bench/results/ci
-FLOCON_BIN=target/release/flocon bench/run os-test --backend flocon --out bench/results/ci-os
+FLOCON_BIN=${CARGO_TARGET_DIR:-target}/release/flocon bench/run durability --backends flocon
+FLOCON_BIN=${CARGO_TARGET_DIR:-target}/release/flocon bench/run bench --backends flocon --profile smoke --out bench/results/ci
+FLOCON_BIN=${CARGO_TARGET_DIR:-target}/release/flocon bench/run os-test --backend flocon --out bench/results/ci-os
 ```
 
 Regularly, on one dedicated machine with KVM:
