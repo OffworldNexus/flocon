@@ -43,6 +43,7 @@ use tracing::{debug, error, info};
 
 pub use data::Seek;
 pub use dir::{DirItem, New, RenameMode};
+use error::cannot_open;
 pub use error::{Error, Result, refuse};
 pub use inode::{Changes, Inode, now};
 pub use schema::create;
@@ -211,13 +212,17 @@ fn fdatasync(file: &File) -> Result<()> {
 /// thread of a killed process is gone.
 fn take(path: &Path, write: bool) -> Result<Locked> {
     // flock needs no write access: a check takes the same lock on a read-only file.
-    let image = OpenOptions::new().read(true).write(write).open(path)?;
+    let image = OpenOptions::new()
+        .read(true)
+        .write(write)
+        .open(path)
+        .map_err(|e| cannot_open(path, e))?;
     if unsafe { libc::flock(image.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let e = std::io::Error::last_os_error();
         return Err(if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
             Error::Image(format!("{} is already in use", path.display()))
         } else {
-            e.into()
+            cannot_open(path, e)
         });
     }
     Ok(Locked(image))
@@ -252,18 +257,23 @@ impl Store {
             .collect::<Result<Vec<_>>>()?;
         let mut wal_path = path.as_os_str().to_owned();
         wal_path.push("-wal");
+        let wal_path = PathBuf::from(wal_path);
         let wal = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(&wal_path)?;
+            .open(&wal_path)
+            .map_err(|e| cannot_open(&wal_path, e))?;
         // The log may have just been created: its name must survive too.
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        File::open(parent)?.sync_all()?;
+        let dir = File::open(parent).map_err(|e| cannot_open(parent, e))?;
+        dir.sync_all().map_err(|e| {
+            Error::Image(format!("cannot sync directory {}: {e}", parent.display()))
+        })?;
 
         let store = Arc::new(Store {
             path: path.to_owned(),
@@ -291,7 +301,8 @@ impl Store {
             threads: Mutex::default(),
             image: Mutex::new(Some(image)),
         });
-        fdatasync(&store.wal)?;
+        fdatasync(&store.wal)
+            .map_err(|e| Error::Image(format!("cannot sync {}: {e}", wal_path.display())))?;
         let spawn = |name: &str, run: fn(&Store)| {
             let store = store.clone();
             std::thread::Builder::new()
