@@ -31,6 +31,15 @@ export interface Review extends Comment {
   holds: boolean
 }
 
+/** A milestone as an issue carries it. `due` is set only when the owner gave a date. */
+export interface Milestone {
+  id: number
+  title: string
+  open: boolean
+  created: number
+  due?: number
+}
+
 export interface Issue {
   number: number
   title: string
@@ -45,6 +54,7 @@ export interface Issue {
   comments: Comment[]
   /** Undefined when unreadable: the issue then counts as blocked. Read only for a released issue. */
   blockedBy?: { number: number; open: boolean }[]
+  milestone?: Milestone
 }
 
 export type Checks = "passed" | "failed" | "running" | "none"
@@ -143,6 +153,18 @@ function toReview(v: unknown): Review {
   }
 }
 
+function toMilestone(v: unknown): Milestone | undefined {
+  if (v === null || v === undefined) return undefined
+  const m = record(v, "milestone")
+  return {
+    id: num(m.id, "milestone id"),
+    title: str(m.title, "milestone title"),
+    open: str(m.state, "milestone state") === "open",
+    created: time(m.created_at, "milestone creation time"),
+    due: typeof m.due_on === "string" ? time(m.due_on, "milestone due date") : undefined,
+  }
+}
+
 function toIssue(v: unknown): Issue {
   const i = record(v, "issue")
   return {
@@ -156,6 +178,7 @@ function toIssue(v: unknown): Issue {
     isPull: isRecord(i.pull_request),
     commentCount: num(i.comments, "comment count"),
     comments: [],
+    milestone: toMilestone(i.milestone),
   }
 }
 

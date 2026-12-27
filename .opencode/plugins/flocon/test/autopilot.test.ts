@@ -1,12 +1,27 @@
 import { describe, expect, test } from "bun:test"
 import { readFile } from "node:fs/promises"
 import { join } from "node:path"
-import { agentSays, C1, C2, childEnds, childStarts, claimed, dispatch, FakeTime, type Harness, harness, kill, MIN, sentKeys, SHA, T0, turn, worktree } from "./fixtures.ts"
+import { agentSays, C1, C2, childEnds, childStarts, claimed, dispatch, FakeTime, type Harness, harness, kill, MIN, STRANGER, sentKeys, SHA, T0, turn, worktree } from "./fixtures.ts"
 
 const READY = { number: 12, labels: ["kind:task", "status:ready"] }
+const DAY = 24 * 60 * MIN
+const EARLY = { id: 12, created: T0 - 2 * DAY }
+const LATER = { id: 13, created: T0 - DAY }
 const logOf = (h: Harness) => readFile(join(h.deps.stateDir, "flocon.log"), "utf8")
 
 describe("admission", () => {
+  test("released issues start in milestone order, then by number; an issue in no milestone comes last", async () => {
+    const h = await claimed()
+    h.forge.issues = [
+      { number: 4, labels: ["kind:task", "status:ready"], milestone: LATER },
+      { number: 8, labels: ["kind:task", "status:ready"], milestone: EARLY },
+      { number: 3, labels: ["kind:task", "status:ready"] },
+      { number: 5, labels: ["kind:task", "status:ready"], milestone: EARLY },
+    ]
+    await h.time.advance(MIN)
+    expect(sentKeys(h)).toEqual(["ready:#5", "ready:#8", "ready:#4", "ready:#3"])
+  })
+
   test("takes a released issue once its blockers are closed", async () => {
     const h = await claimed()
     h.forge.issues = [{ ...READY, blockedBy: [3, 4] }, { number: 3, state: "closed" }, { number: 4 }, { number: 13, labels: ["kind:task"] }, { number: 14, labels: ["status:triage"] }]
@@ -38,6 +53,66 @@ describe("admission", () => {
     h.forge.issues = [...Array.from({ length: 120 }, (_, i) => ({ number: 100 + i })), READY]
     await h.time.advance(MIN)
     expect(sentKeys(h)).toEqual(["ready:#12"])
+  })
+})
+
+describe("releases", () => {
+  const released = (h: Harness) => sentKeys(h).filter((k) => k.startsWith("release:"))
+
+  test("an issue by a stranger in the earliest open milestone is never released", async () => {
+    const h = await claimed()
+    h.forge.issues = [{ number: 40, author: STRANGER, milestone: EARLY }, { number: 41, milestone: LATER }]
+    await h.time.advance(MIN)
+    expect(released(h)).toEqual(["release:#41"])
+  })
+
+  test("the conductor releases the issues of the earliest open milestone, and only those", async () => {
+    const h = await claimed()
+    h.forge.issues = [
+      { number: 20, milestone: LATER },
+      { number: 21, labels: ["kind:task", "status:triage"], milestone: EARLY },
+      { number: 22, labels: ["kind:task"], milestone: EARLY },
+      { number: 23, labels: ["human"], milestone: EARLY },
+      { number: 24, labels: ["status:review"], milestone: EARLY },
+      { number: 25, labels: ["status:triage"] },
+      { number: 26, milestone: { id: 14, created: T0 - 3 * DAY, open: false } },
+    ]
+    await h.time.advance(MIN)
+    expect(released(h)).toEqual(["release:#21", "release:#22"])
+  })
+
+  test("the next milestone is released once the earlier one has been", async () => {
+    const h = await claimed()
+    h.forge.issues = [
+      { number: 20, milestone: LATER },
+      { number: 21, labels: ["kind:task"], milestone: EARLY },
+    ]
+    await h.time.advance(MIN)
+    expect(released(h)).toEqual(["release:#21"])
+    h.forge.issues[1]!.labels = ["kind:task", "status:ready"]
+    await turn(h)
+    await h.time.advance(MIN)
+    expect(released(h)).toEqual(["release:#21", "release:#20"])
+  })
+
+  test("a dated milestone comes before an undated one, whatever the creation order", async () => {
+    const h = await claimed()
+    h.forge.issues = [
+      { number: 30, milestone: EARLY },
+      { number: 31, milestone: { id: 13, created: T0 - DAY, due: T0 + DAY } },
+    ]
+    await h.time.advance(MIN)
+    expect(released(h)).toEqual(["release:#31"])
+  })
+})
+
+describe("milestones", () => {
+  test("the conductor sets a milestone on a trusted issue only: the forge is read for the issue", async () => {
+    const h = await claimed()
+    h.forge.issues = [{ number: 12 }, { number: 13, author: STRANGER }]
+    const set = (command: string) => h.autopilot.beforeTool({ tool: "shell", agent: "conductor", sessionID: C1, callID: "c", input: { command } })
+    expect(await set(".opencode/bin/forge-milestone 12 13")).toBeUndefined()
+    expect(await set(".opencode/bin/forge-milestone 13 13")).toMatch(/outside APPROVERS/)
   })
 })
 

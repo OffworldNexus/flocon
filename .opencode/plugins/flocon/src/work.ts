@@ -7,6 +7,7 @@
  *  review:#pr@sha          green, but the reviewer gave no verdict for this head
  *  feedback:#pr@c<id>      a human wrote on the PR and no agent answered
  *  answer:#n@c<id>         a human answered on an issue where an agent had spoken
+ *  release:#n              an issue of the earliest open milestone that nobody released yet: the conductor releases it
  *  plan:#n                 a released epic, to split into tasks
  *  ready:#n                a released issue with closed blockers, and a free lane
  *  unblocked:#n            an issue labelled blocked whose blockers are all closed
@@ -17,7 +18,7 @@
  * `human`, except when the human it waits for has answered on it.
  */
 import { LABEL_HUMAN, LABELS, STALL_AFTER_MS } from "./config.ts"
-import type { Issue, Pull, Snapshot } from "./forge.ts"
+import type { Issue, Milestone, Pull, Snapshot } from "./forge.ts"
 import type { Reviews } from "./reviews.ts"
 import { isTrusted, pendingHuman, voice } from "./trust.ts"
 import { pendingFeedback, verdict } from "./verdict.ts"
@@ -50,6 +51,42 @@ export const isWorkable = (issue: Issue, approvers: readonly string[]): boolean 
 
 const STARTED = [LABELS.active, LABELS.review, LABELS.blocked]
 const released = (issue: Issue) => has(issue, LABELS.ready) && !STARTED.some((l) => has(issue, l))
+
+/**
+ * The order the owner plans milestones in: a dated one by its date, before the undated ones, which go by creation. The
+ * owner's roadmap is the only thing that orders releases, so the conductor never guesses from the numbers.
+ */
+export const milestoneOrder = (a: Milestone, b: Milestone): number => {
+  if ((a.due === undefined) !== (b.due === undefined)) return a.due === undefined ? 1 : -1
+  return (a.due ?? 0) - (b.due ?? 0) || a.created - b.created || a.id - b.id
+}
+
+/**
+ * Issues of open milestones that nobody released yet, from the earliest milestone that still has one. The conductor
+ * releases them itself, one milestone at a time; the owner releases the others.
+ */
+function releases(snapshot: Snapshot, approvers: readonly string[]): Item[] {
+  const waiting = snapshot.issues.flatMap((issue) => {
+    const milestone = issue.milestone
+    const unreleased = ![LABELS.ready, ...STARTED].some((l) => has(issue, l))
+    return milestone?.open && isWorkable(issue, approvers) && unreleased ? [{ issue, milestone }] : []
+  })
+  const first = waiting.reduce<Milestone | undefined>((best, w) => (best === undefined || milestoneOrder(w.milestone, best) < 0 ? w.milestone : best), undefined)
+  return waiting
+    .filter((w) => w.milestone.id === first?.id)
+    .sort((a, b) => a.issue.number - b.issue.number)
+    .map(({ issue, milestone }) => ({
+      key: `release:#${issue.number}`,
+      summary: `#${issue.number} "${issue.title}" is in open milestone "${milestone.title}" and nobody released it. Before you release it, flocon_read it, its discussion, and every issue it refers to or depends on. If one of them decides the owner's decisions (the image format and compression inside images, a licence, a stable release, a tag), do not release it: open a separate ${LABEL_HUMAN} question, depend on it, and label this issue ${LABELS.blocked}. Otherwise label it ${LABELS.ready}. Either way, remove ${LABELS.triage} if it has it.`,
+    }))
+}
+
+/** The order released issues start in: the owner's milestone order, then by number; an issue in no milestone comes last. */
+const admissionOrder = (a: Issue, b: Issue): number => {
+  if (a.milestone && b.milestone) return milestoneOrder(a.milestone, b.milestone) || a.number - b.number
+  if (a.milestone || b.milestone) return a.milestone ? -1 : 1
+  return a.number - b.number
+}
 
 /** The issues whose blockers a snapshot must read: the ones a decision depends on. */
 export const needsBlockers = (issue: Issue): boolean => !has(issue, LABEL_HUMAN) && (has(issue, LABELS.ready) || has(issue, LABELS.blocked))
@@ -118,6 +155,8 @@ export function actionable(input: WorkInput): Item[] {
   const pulls = trustedPulls(snapshot)
   const pulled = new Set(pulls.flatMap(issuesOf))
   const items = pulls.flatMap((pull) => pullItems(pull, input))
+  items.push(...releases(snapshot, approvers))
+  const admitted: Issue[] = []
 
   for (const issue of snapshot.issues) {
     const n = issue.number
@@ -138,8 +177,11 @@ export function actionable(input: WorkInput): Item[] {
     }
     if (!released(issue) || !unblocked(issue)) continue
     if (has(issue, LABELS.epic)) items.push({ key: `plan:#${n}`, summary: `${name} is a released epic: split it into task issues with their blockers, then label it ${LABELS.active}.` })
-    else if (writersFree > 0) items.push({ key: `ready:#${n}`, summary: `${name} is released and unblocked (${writersFree} lane(s) free).` })
+    else if (writersFree > 0) admitted.push(issue)
   }
+  items.push(
+    ...admitted.sort(admissionOrder).map((issue) => ({ key: `ready:#${issue.number}`, summary: `#${issue.number} "${issue.title}" is released and unblocked (${writersFree} lane(s) free).` })),
+  )
 
   for (const { issue, since } of idle(input)) {
     if (input.now - since < STALL_AFTER_MS) continue

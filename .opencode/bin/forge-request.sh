@@ -1,8 +1,8 @@
 # shellcheck shell=bash
 # shellcheck disable=SC2034  # status and body are read by the scripts that source this
-# Sourced by forge-api (reads) and forge-merge (the one write). The only place that touches fj's token.
+# Sourced by forge-api (GET only), forge-merge (POST) and forge-milestone (PATCH). The only place that touches fj's token.
 #
-#   forge_request <GET|POST> <path under /api/v1> [json body]   sets $status and $body
+#   forge_request <GET|POST|PATCH> <path under /api/v1> [json body]   sets $status and $body
 #
 # The Authorization header is read from a process substitution, so the token never reaches argv, a variable or an xtrace.
 # fj's OAuth token lasts about an hour and fj renews it on any call: on a 401 this runs one cheap fj call with its output

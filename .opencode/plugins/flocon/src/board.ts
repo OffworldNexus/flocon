@@ -15,6 +15,8 @@ const blockers = (i: Issue) => {
   const open = i.blockedBy?.filter((b) => b.open).map((b) => `#${b.number}`)
   return open?.length ? ` (blocked by ${open.join(", ")})` : ""
 }
+/** The conductor releases the issues of an open milestone itself, so the board must say which one an issue belongs to. */
+const milestoneOf = (i: Issue) => (i.milestone ? ` · milestone "${i.milestone.title}"${i.milestone.open ? "" : ", closed"}` : "")
 /** A login is chosen by its owner, so it is cut to what a login can be. */
 const stranger = (author: string) => author.replace(/[^\w.-]/g, "").slice(0, 40) || "a deleted account"
 
@@ -29,7 +31,7 @@ export function board(s: Snapshot, reviews: Reviews, now: number): string[] {
   const pulls = s.pulls.filter((p) => isTrusted(p.author, s.approvers))
   return [
     `issues (${work.length}):`,
-    ...work.map((i) => `  #${i.number} [${i.labels.join(", ")}] ${i.title}${blockers(i)}`),
+    ...work.map((i) => `  #${i.number} [${i.labels.join(", ")}] ${i.title}${milestoneOf(i)}${blockers(i)}`),
     `pull requests (${pulls.length}):`,
     ...pulls.map((p) => `  PR #${p.number} ${p.head}@${p.headSha.slice(0, 12)} ${pullState(p, s, reviews, now)} · ${p.title}`),
     ...waitingOnHuman(s, reviews, now),
@@ -60,10 +62,10 @@ export function waitingOnHuman(s: Snapshot, reviews: Reviews, now: number): stri
   )
   section("pull requests held for a human (label human)", pulls.filter((p) => p.labels.includes(LABEL_HUMAN)).map((p) => `PR #${p.number} ${p.title} ${pullUrl(p.number)}`))
   section(
-    `to release (label ${LABELS.ready} when it should be done)`,
+    `to release (label ${LABELS.ready} when it should be done; the conductor releases the issues of open milestones)`,
     trusted
-      .filter((i) => isWorkable(i, s.approvers) && ![LABELS.ready, LABELS.active, LABELS.review, LABELS.blocked].some((l) => i.labels.includes(l)))
-      .map((i) => `#${i.number} ${i.title} ${issueUrl(i.number)}`),
+      .filter((i) => isWorkable(i, s.approvers) && !i.milestone?.open && ![LABELS.ready, LABELS.active, LABELS.review, LABELS.blocked].some((l) => i.labels.includes(l)))
+      .map((i) => `#${i.number} ${i.title}${milestoneOf(i)} ${issueUrl(i.number)}`),
   )
   const outsiders = [
     ...s.issues.filter((i) => !isTrusted(i.author, s.approvers)).map((i) => `issue #${i.number} by ${stranger(i.author)} ${issueUrl(i.number)}`),
@@ -96,7 +98,7 @@ export function describe(issue: Issue, pull: Pull | undefined, approvers: readon
   }
   const head = [
     `${kind} #${issue.number} ${issue.title}`,
-    `state ${issue.state} · labels ${issue.labels.join(", ") || "none"} · opened by ${voice(issue, approvers) === "human" ? `${issue.author} (human)` : "an agent"}`,
+    `state ${issue.state} · labels ${issue.labels.join(", ") || "none"} · opened by ${voice(issue, approvers) === "human" ? `${issue.author} (human)` : "an agent"}${milestoneOf(issue)}`,
   ]
   if (pull) {
     const v = verdict(pull, { approvers, reviews, now })

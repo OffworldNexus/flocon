@@ -23,6 +23,14 @@ export interface FakeComment {
   author?: string | null
 }
 
+export interface FakeMilestone {
+  id: number
+  title?: string
+  open?: boolean
+  created?: number
+  due?: number
+}
+
 export interface FakeIssue {
   number: number
   title?: string
@@ -33,6 +41,7 @@ export interface FakeIssue {
   updatedAt?: number
   comments?: FakeComment[]
   blockedBy?: number[]
+  milestone?: FakeMilestone
 }
 
 export interface FakePull extends FakeIssue {
@@ -50,6 +59,19 @@ export interface FakePull extends FakeIssue {
 
 const iso = (t: number) => new Date(t).toISOString()
 const user = (login: string | null | undefined) => (login === null ? null : { id: 1, login: login ?? OWNER })
+/** The milestone as the forge gives it inside an issue (Forgejo 14.0.5). */
+const milestone = (m: FakeMilestone) => ({
+  id: m.id,
+  title: m.title ?? `Milestone ${m.id}`,
+  description: "",
+  state: m.open === false ? "closed" : "open",
+  open_issues: 0,
+  closed_issues: 0,
+  created_at: iso(m.created ?? T0),
+  updated_at: iso(T0),
+  closed_at: null,
+  due_on: m.due === undefined ? null : iso(m.due),
+})
 export const agentSays = (id: number, at: number, text: string): FakeComment => ({ id, at, body: `${AGENT_MARKER}\n${text}` })
 export const approve = (id: number, at: number, sha = SHA, author = OWNER): FakeComment => ({ id, at, author, body: `/approve ${sha}` })
 
@@ -141,6 +163,7 @@ export class FakeForge {
       comments: i.comments?.length ?? 0,
       updated_at: iso(i.updatedAt ?? T0),
       pull_request: pull ? { merged: pull.merged ?? false, draft: pull.draft ?? false } : null,
+      milestone: i.milestone ? milestone(i.milestone) : null,
     }
   }
 
