@@ -5,6 +5,8 @@ use std::fmt::Display;
 use std::io;
 use std::path::Path;
 
+use rusqlite::ErrorCode;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// An ordinary refusal, such as `ENOENT` or `ENOTEMPTY`.
@@ -28,6 +30,19 @@ pub fn refuse<T>(errno: i32) -> Result<T> {
     Err(Error::Errno(errno))
 }
 
+impl Error {
+    /// The errno a program is given for this failure.
+    pub(super) fn errno(&self) -> i32 {
+        match self {
+            Error::Errno(n) => *n,
+            Error::Io(e) => e.raw_os_error().unwrap_or(libc::EIO),
+            // A full disk is the cause, whichever layer of the database noticed it.
+            Error::Sqlite(e) if e.sqlite_error_code() == Some(ErrorCode::DiskFull) => libc::ENOSPC,
+            Error::Sqlite(_) | Error::Image(_) => libc::EIO,
+        }
+    }
+}
+
 /// An image that cannot be opened, named, with the reason.
 pub fn cannot_open(path: &Path, why: impl Display) -> Error {
     Error::Image(format!("cannot open {}: {why}", path.display()))
@@ -36,9 +51,8 @@ pub fn cannot_open(path: &Path, why: impl Display) -> Error {
 impl From<Error> for io::Error {
     fn from(e: Error) -> Self {
         match e {
-            Error::Errno(n) => io::Error::from_raw_os_error(n),
             Error::Io(e) if e.raw_os_error().is_some() => e,
-            _ => io::Error::from_raw_os_error(libc::EIO),
+            e => io::Error::from_raw_os_error(e.errno()),
         }
     }
 }

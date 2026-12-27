@@ -1,5 +1,5 @@
 #!/bin/bash
-# Runs in the container. Usage: inside.sh [pjdfstest|fsx|stress|crash|all]
+# Runs in the container. Usage: inside.sh [pjdfstest|fsx|stress|crash|fulldisk|all]
 set -u
 image=/scratch/image mnt=/mnt/flocon failures=0
 mkdir -p $mnt
@@ -75,8 +75,20 @@ crash() {
     stop; check "after the kills"
 }
 
+fulldisk() {
+    # The ignored tests of tests/full_disk.rs: they need the rights this container has
+    # (a user namespace, a mount, /dev/fuse), and run against the binary under test.
+    full_disk --ignored --test-threads=1 --nocapture >/scratch/full_disk.log 2>&1
+    status=$?
+    grep -E '^test |test result|^(margin|refused|partial|commit|late|store):' /scratch/full_disk.log
+    # Zero tests run would pass silently: some must have run, and all must pass.
+    [ "$status" = 0 ] && grep -qE 'test result: ok. [1-9][0-9]* passed' /scratch/full_disk.log
+    verdict "full_disk: the tests that need a mount" $?
+    [ "$status" = 0 ] || tail -60 /scratch/full_disk.log
+}
+
 case ${1:-all} in
-all) pjdfstest; fsx; stress; crash ;;
+all) pjdfstest; fsx; stress; crash; fulldisk ;;
 *) for t in "$@"; do $t; done ;;
 esac
 echo "failures: $failures"

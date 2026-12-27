@@ -33,7 +33,7 @@ use std::fs::{File, OpenOptions};
 use std::ops::Deref;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -155,7 +155,9 @@ pub struct Store {
     wal_pages: Arc<AtomicI32>,
     /// What can still be written before asking the host again for its free space.
     space: AtomicI64,
-    failed: AtomicBool,
+    /// The errno of the error that stopped the store, 0 while it runs. Every
+    /// operation then fails with it.
+    failed: AtomicI32,
     signals: Mutex<Signals>,
     wake: Condvar,
     threads: Mutex<Vec<JoinHandle<()>>>,
@@ -298,7 +300,7 @@ impl Store {
             synced: Mutex::new(0),
             wal_pages,
             space: AtomicI64::new(0),
-            failed: AtomicBool::new(false),
+            failed: AtomicI32::new(0),
             signals: Mutex::new(Signals {
                 reap: orphans,
                 ..Signals::default()
@@ -337,7 +339,7 @@ impl Store {
         w.conn.execute_batch("pragma synchronous = full;")?;
         w.conn
             .query_row("pragma wal_checkpoint(truncate)", [], |_| Ok(()))?;
-        self.failed.store(true, Ordering::Release);
+        self.failed.store(libc::EIO, Ordering::Release);
         // The last connection removes the log. Then only, others may come.
         w.conn = Connection::open_in_memory()?;
         lock(&self.image).take();
@@ -346,18 +348,28 @@ impl Store {
 
     fn writer(&self) -> Result<MutexGuard<'_, Writer>> {
         let w = lock(&self.writer);
-        if self.failed.load(Ordering::Acquire) {
-            return refuse(libc::EIO);
-        }
+        self.running()?;
         Ok(w)
     }
 
+    /// Refuses with the errno that stopped the store, if it stopped.
+    fn running(&self) -> Result<()> {
+        match self.failed.load(Ordering::Acquire) {
+            0 => Ok(()),
+            errno => refuse(errno),
+        }
+    }
+
     /// Notes the errors after which nothing can be trusted any more. From then on
-    /// every operation is refused, as a disk that disappeared would do. The image
-    /// keeps its last committed state.
+    /// every operation is refused with the errno of the first of them, as a disk
+    /// that disappeared would do, or a disk that is full. The image keeps its last
+    /// committed state.
     fn watch<T>(&self, r: Result<T>) -> Result<T> {
         if let Err(e @ (Error::Sqlite(_) | Error::Io(_))) = &r
-            && !self.failed.swap(true, Ordering::AcqRel)
+            && self
+                .failed
+                .compare_exchange(0, e.errno(), Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
         {
             error!(
                 "the filesystem stops after an error on {}: {e}",
@@ -379,9 +391,7 @@ impl Store {
         f: impl Fn(&Connection) -> Result<T>,
         found: impl Fn(&T, &mut dyn FnMut(Ino)),
     ) -> Result<T> {
-        if self.failed.load(Ordering::Acquire) {
-            return refuse(libc::EIO);
-        }
+        self.running()?;
         let commits = {
             let dirty = lock(&self.dirty);
             (!dirty.inodes.contains(&ino)).then_some(dirty.commits)
@@ -417,9 +427,7 @@ impl Store {
                 if let Some(conn) = pool.pop() {
                     break conn;
                 }
-                if self.failed.load(Ordering::Acquire) {
-                    return refuse(libc::EIO);
-                }
+                self.running()?;
                 pool = self
                     .reader_back
                     .wait(pool)
@@ -530,8 +538,10 @@ impl Store {
             (!dirty.inodes.contains(&ino)).then_some(dirty.commits)
         };
         match committed {
-            Some(_) if self.failed.load(Ordering::Acquire) => refuse(libc::EIO),
-            Some(target) => self.flush(target),
+            Some(target) => {
+                self.running()?;
+                self.flush(target)
+            }
             None => self.sync(),
         }
     }
@@ -541,9 +551,7 @@ impl Store {
         let mut synced = lock(&self.synced);
         // A flush that failed while we waited: the kernel has forgotten the pages it
         // could not write, so trying again would succeed for lost data.
-        if self.failed.load(Ordering::Acquire) {
-            return refuse(libc::EIO);
-        }
+        self.running()?;
         // Those who waited for the lock are often served by whoever held it.
         if *synced >= target {
             return Ok(());
