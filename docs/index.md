@@ -15,6 +15,10 @@ through FUSE, or give it to a virtual machine through virtio-fs.
 
     Create an image, mount it.
 
+- **[Tutorial](tutorial.md)**
+
+    Install Debian into one file, and boot it.
+
 - **[Virtual machines](virtual-machines.md)**
 
     Share an image with QEMU, or boot from it.
@@ -26,6 +30,10 @@ through FUSE, or give it to a virtual machine through virtio-fs.
 - **[How it works](how-it-works.md)**
 
     The schema, the transactions, the caches.
+
+- **[Performance](performance.md)**
+
+    Measured speeds, and where Flocon is slow.
 
 </div>
 

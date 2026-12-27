@@ -34,11 +34,8 @@ The commands of this page use `sudo`. In a root shell, or on a system without `s
 
     ```bash
     curl -fsSL https://offworld-nexus.app/install.sh | sudo sh -s -- --channel nightly
-    sudo zypper install flocon fuse3
+    sudo zypper install flocon
     ```
-
-    `fuse3` has `fusermount3`, which you need to mount without being root. openSUSE does not always install it with
-    `flocon`.
 
 === "Alpine"
 
@@ -121,11 +118,8 @@ If you prefer not to run the script (for Alpine, see above):
     gpgkey=https://rpm.offworld-nexus.app/gpg.key
     END
     sudo zypper refresh
-    sudo zypper install flocon fuse3
+    sudo zypper install flocon
     ```
-
-    `fuse3` has `fusermount3`, which you need to mount without being root. openSUSE does not always install it with
-    `flocon`.
 
 === "Arch"
 

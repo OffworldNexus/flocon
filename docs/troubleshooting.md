@@ -50,10 +50,18 @@ The mount works, and there is nothing to do.
 
 ## The image is refused
 
-### `No such file or directory (os error 2)` or `Permission denied (os error 13)`
+### `cannot open IMAGE: No such file or directory (os error 2)`
 
-These messages do not name the file: check the path of the image first. `mount` and `virtiofs` need to read and write it,
-and `check` to read it. An image made with `sudo flocon mkfs` belongs to root.
+There is no file at that path: check it.
+
+### `cannot open IMAGE: Permission denied (os error 13)`
+
+`mount` and `virtiofs` need to read and write the image, and `check` to read it. An image made with `sudo flocon mkfs`
+belongs to root.
+
+### `cannot open IMAGE: ...: its directory is not writable, and SQLite must create the -wal and -shm files beside the image`
+
+The image may be fine. Flocon creates files next to it, so you must be allowed to write in its directory.
 
 ### `database: unable to open database file: IMAGE`
 
@@ -76,10 +84,8 @@ one. There is no lock file to delete: the image is free as soon as the process i
 
 ### `IMAGE is not a Flocon image`
 
-The file is something else: check the path. An empty file or another SQLite database gets this message too.
-
-A good image also gets it when you are not allowed to write in its directory, where Flocon creates files next to the
-image. Check the permissions of the directory before you give up on the file.
+The file is something else: check the path. An empty file or another SQLite database gets this message too, and so can a
+damaged image. A full or failing disk may also end here: rule that out before you give up on the file.
 
 ### `IMAGE has format 3, this version of Flocon reads format 2`
 
@@ -117,8 +123,9 @@ recent changes.
 The disk of the host, the one that holds the image, is almost full. Flocon refuses writes while 64 MiB remain, to keep
 the image safe. Free some space on that disk. Deleting files still works.
 
-The error may only come when the program closes or syncs the file. That file is then incomplete, even if it shows its
-full size: write it again once there is room.
+When the host disk is full, `write` may succeed. `fsync` returns ENOSPC, and data written since the last successful
+`fsync` may be lost: write it again. Free space on the host, then restart Flocon. Data that an `fsync` returned success
+for is kept.
 
 ### `Input/output error`
 
