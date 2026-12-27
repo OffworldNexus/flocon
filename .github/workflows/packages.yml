@@ -97,8 +97,10 @@ jobs:
     name: hand over to the publisher
     needs: verify
     runs-on: ubuntu-24.04
+    # A manual run is never a release: a tag publishes only when it is pushed, and develop publishes by hand only when
+    # `publish` is checked.
     env:
-      PUBLISH: ${{ github.ref_type == 'tag' || (github.ref == 'refs/heads/develop' && (github.event_name == 'push' || inputs.publish == true)) }}
+      PUBLISH: ${{ (github.event_name == 'push' && github.ref_type == 'tag') || (github.ref == 'refs/heads/develop' && (github.event_name == 'push' || inputs.publish == true)) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
