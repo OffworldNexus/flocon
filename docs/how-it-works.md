@@ -32,8 +32,9 @@ file takes little space. Chunks are numbered so that those of a file follow each
 All changes go through one connection. Committing each one would cost several writes to the disk, so a transaction stays
 open and collects them for up to a second. A crash loses that transaction at worst.
 
-`fsync` commits it, then flushes SQLite's write-ahead log to the disk. Several `fsync` that arrive together share one flush. When a flush fails, the disk may have lost what it was writing, so
-every later `fsync` fails too, and the filesystem refuses further operations.
+`fsync` commits it, then flushes SQLite's write-ahead log to the disk. Several `fsync` that arrive together share one
+flush. When a flush fails, the disk may have lost what it was writing, so every later `fsync` fails too, and the
+filesystem refuses further operations.
 
 SQLite appends to its log in small unaligned pieces, which is slow on a busy disk. Flocon gathers up to 1 MiB
 of them before it writes.

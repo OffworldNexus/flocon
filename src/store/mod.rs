@@ -191,18 +191,24 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Test seam: the descriptor whose next `fdatasync` fails with `EIO`, or -1. The
-/// kernel cannot be made to fail a flush on demand.
+/// Test seam: a hook for the next `fdatasync` of one descriptor. The hook runs
+/// inside that call, which then fails with `EIO`. The kernel cannot be made to
+/// fail a flush on demand; the hook can hold a flush, and the lock it has on
+/// `synced`, while a test starts another one.
 #[cfg(test)]
-static FAIL_NEXT_SYNC: AtomicI32 = AtomicI32::new(-1);
+type SyncHook = (i32, Box<dyn FnOnce() + Send>);
+
+#[cfg(test)]
+static FAIL_NEXT_SYNC: Mutex<Option<SyncHook>> = Mutex::new(None);
 
 fn fdatasync(file: &File) -> Result<()> {
     #[cfg(test)]
-    if FAIL_NEXT_SYNC
-        .compare_exchange(file.as_raw_fd(), -1, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
     {
-        return Err(std::io::Error::from_raw_os_error(libc::EIO).into());
+        let armed = lock(&FAIL_NEXT_SYNC).take_if(|(fd, _)| *fd == file.as_raw_fd());
+        if let Some((_, hook)) = armed {
+            hook();
+            return Err(std::io::Error::from_raw_os_error(libc::EIO).into());
+        }
     }
     Ok(file.sync_data()?)
 }
@@ -713,7 +719,7 @@ mod tests {
     }
 
     /// A flush that waits for a failed one passed its checks before the failure,
-    /// then takes the lock. The kernel forgot the pages it could not write, so a
+    /// then takes the lock. The kernel forgot the pages it could not write, so the
     /// second `fdatasync` would succeed and acknowledge lost data.
     #[test]
     fn a_flush_that_waits_for_a_failed_one_fails_too() {
@@ -732,11 +738,26 @@ mod tests {
             store.commit(&mut w).unwrap();
             lock(&store.dirty).commits
         };
-        FAIL_NEXT_SYNC.store(store.wal.as_raw_fd(), Ordering::SeqCst);
-        assert!(store.flush(target).is_err(), "the flush the disk refused");
-        match store.flush(target) {
-            Err(Error::Errno(n)) => assert_eq!(n, libc::EIO),
-            other => panic!("a flush after a failed one returned {other:?}"),
-        }
+        // The first flush stops inside its `fdatasync`, holding `synced`, until released.
+        let (paused, entered) = std::sync::mpsc::channel();
+        let (resume, released) = std::sync::mpsc::channel::<()>();
+        let hook = move || {
+            paused.send(()).unwrap();
+            released.recv().unwrap();
+        };
+        *lock(&FAIL_NEXT_SYNC) = Some((store.wal.as_raw_fd(), Box::new(hook)));
+        std::thread::scope(|s| {
+            let first = s.spawn(|| store.flush(target));
+            entered.recv_timeout(Duration::from_secs(10)).unwrap();
+            let second = s.spawn(|| store.flush(target));
+            // Long enough for the second flush to block on `synced`.
+            std::thread::sleep(Duration::from_millis(100));
+            resume.send(()).unwrap();
+            assert!(first.join().unwrap().is_err(), "the flush the disk refused");
+            match second.join().unwrap() {
+                Err(Error::Errno(n)) => assert_eq!(n, libc::EIO),
+                other => panic!("a flush that waited for a failed one returned {other:?}"),
+            }
+        });
     }
 }
