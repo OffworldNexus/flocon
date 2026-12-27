@@ -13,7 +13,9 @@ min_disk_gib=8
 min_mem_gib=6
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cache="$HOME/.cache/flocon"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$cache/target}"
+# A new name: the bin/heavy of a worktree not yet rebased still builds into $cache/target, without claiming it, and
+# must not share this directory's owner file. Remove $cache/target once no worktree runs the old script.
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$cache/shared-target}"
 export CARGO_BUILD_JOBS=2
 
 # cargo names a package's artifacts by its name and version, not by its path, so every worktree of the repository
