@@ -72,10 +72,14 @@ fn stat(i: &Inode) -> stat64 {
 
 /// What the kernel learns about a file. It may remember it for ever: nobody else
 /// changes the image.
+///
+/// A number is given again once its file is erased. The generation tells the two
+/// files apart: it is the birth time, which is fixed for a file and differs from
+/// one file to the next up to the resolution of the clock.
 fn entry(i: &Inode) -> Entry {
     Entry {
         inode: i.ino,
-        generation: 0,
+        generation: i.btime as u64,
         attr: stat(i),
         attr_flags: 0,
         attr_timeout: FOREVER,
