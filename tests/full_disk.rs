@@ -3,7 +3,9 @@
 //! of Flocon, and the daemon is killed with SIGKILL before the image is read again.
 //!
 //! The disk is a tmpfs of 96 MiB, mounted in a private user and mount namespace
-//! (`unshare`), so that the shared disk of the machine never fills up.
+//! (`unshare`), so that the shared disk of the machine never fills up. These tests
+//! need `unshare` with user namespaces, and `/dev/fuse`: they fail when those are
+//! missing, they do not skip.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -11,6 +13,8 @@ use std::os::fd::IntoRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use flocon::store::{self, New, Options, ROOT, Store};
 
@@ -27,6 +31,10 @@ fn on_small_disk(test: &str, body: fn(&Path)) {
         body(Path::new(&dir));
         return;
     }
+    assert!(
+        Path::new("/dev/fuse").exists(),
+        "these tests mount Flocon: /dev/fuse is needed"
+    );
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let out = Command::new("unshare")
         .args([
@@ -175,18 +183,49 @@ impl Drop for Mount {
     }
 }
 
+/// Whether the process has exited. A zombie has, as far as the image is concerned:
+/// it has let go of its files, and so of the lock. It is not reaped when this test
+/// is PID 1 of a container, so its entry may stay.
+fn exited(pid: i32) -> bool {
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat
+            .rsplit(')')
+            .next()
+            .is_some_and(|rest| rest.trim_start().starts_with('Z')),
+        Err(_) => true,
+    }
+}
+
 /// Waits until these processes have exited. A process that was killed is gone
 /// a moment later, and so is its lock on the image.
 fn wait_gone(pids: &[i32]) {
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     for pid in pids {
-        while Path::new(&format!("/proc/{pid}")).exists() {
+        while !exited(*pid) {
             assert!(
-                start.elapsed() < std::time::Duration::from_secs(20),
+                start.elapsed() < Duration::from_secs(20),
                 "{pid} does not exit"
             );
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(10));
         }
+    }
+}
+
+/// Waits until Flocon refuses a lookup of a name that does not exist with ENOSPC:
+/// only a stopped store does that. Each name is new, since the kernel keeps the
+/// answers it has got.
+fn wait_until_stopped(mount: &Mount) {
+    let start = Instant::now();
+    for n in 0u32.. {
+        let looked = fs::metadata(mount.mnt.join(format!("absent-{n}")));
+        if errno(&looked) == Some(libc::ENOSPC) {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "the store did not stop: {looked:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -224,6 +263,13 @@ fn write_blocks(file: &File, from: usize, to: usize) -> Vec<(usize, io::Error)> 
         .collect()
 }
 
+/// Hands the pages that the kernel holds to Flocon, as `close` does, without an
+/// fsync: closing a duplicate of the descriptor closes the same open file, and
+/// flushes it.
+fn deliver(file: &File) {
+    close(file.try_clone().unwrap()).expect("the pages reach Flocon");
+}
+
 /// `close(2)` itself, which is where a program learns what a failed write cost it.
 fn close(file: File) -> io::Result<()> {
     if unsafe { libc::close(file.into_raw_fd()) } == 0 {
@@ -233,27 +279,26 @@ fn close(file: File) -> io::Result<()> {
     }
 }
 
-fn errno(r: &io::Result<()>) -> Option<i32> {
+fn errno<T>(r: &io::Result<T>) -> Option<i32> {
     r.as_ref().err().and_then(|e| e.raw_os_error())
 }
 
-/// After a crash: the first `len` bytes of the file are the ones that were
-/// fsynced, and they are all there.
-fn assert_synced_survives(mount: &Mount, len: usize) {
+/// After a crash and a restart, the file is what the last successful fsync covered:
+/// nothing beyond that size, and all the bytes up to it are there.
+fn assert_cut_to_synced(mount: &Mount, synced: usize) {
     let file = File::open(mount.file()).expect("the file is there after the restart");
     let size = file.metadata().unwrap().len();
-    assert!(
-        size >= len as u64,
-        "size {size}, but {len} bytes were fsynced"
+    assert_eq!(
+        size, synced as u64,
+        "the file is cut back to what fsync covered"
     );
-    let mut buf = vec![0u8; len];
+    let mut buf = vec![0u8; synced];
     file.read_exact_at(&mut buf, 0).unwrap();
     assert!(buf.iter().all(|&b| b == 7), "fsynced data is missing");
 }
 
-/// The disk fills while the program writes. The fsync that follows the writes
-/// refuses with ENOSPC, the blocks fsynced before the fill survive a crash, and
-/// the image stays consistent.
+/// The disk fills before the program writes. Every write is refused, the fsync
+/// reports ENOSPC, and what was fsynced before survives a crash.
 #[test]
 fn margin_is_reported_by_fsync() {
     on_small_disk("margin_is_reported_by_fsync", |dir| {
@@ -277,7 +322,7 @@ fn margin_is_reported_by_fsync() {
         println!("margin: close {closed:?}");
         mount.crash();
         mount.restart();
-        assert_synced_survives(&mount, 16 * BLOCK);
+        assert_cut_to_synced(&mount, 16 * BLOCK);
         mount.check();
     });
 }
@@ -324,9 +369,11 @@ fn store_reports_enospc_once_a_commit_fails_for_space() {
     );
 }
 
-/// Another program takes the rest of the disk while Flocon still has room in
-/// its reserve, so the commit of the open transaction fails. The fsync reports
-/// ENOSPC, every later fsync fails too, and what was fsynced before survives.
+/// The commit of the open transaction fails because another program took the room
+/// that Flocon still had. The pages were delivered before, so no refusal of the
+/// kernel comes first: the fsync reports the failed commit, and a lookup of a name
+/// that does not exist gives ENOSPC, which only a stopped store does. What was
+/// fsynced before survives.
 #[test]
 fn commit_for_space_reports_enospc() {
     on_small_disk("commit_for_space_reports_enospc", |dir| {
@@ -335,36 +382,82 @@ fn commit_for_space_reports_enospc() {
         assert!(write_blocks(&file, 0, 16).is_empty());
         file.sync_all().expect("fsync before the disk fills");
         assert!(write_blocks(&file, 16, 32).is_empty());
+        deliver(&file);
         fill(dir, 0);
-        let writes = write_blocks(&file, 32, 64);
         let fsync = file.sync_all();
-        println!("commit: write errors {writes:?}, fsync {fsync:?}");
+        println!("commit: fsync {fsync:?}");
         assert_eq!(
             errno(&fsync),
             Some(libc::ENOSPC),
             "the commit failed for space"
         );
-        // The kernel reports the failure to the descriptor that fsynced, and drops
-        // the data it could not write: a fresh descriptor's fsync may return success
-        // without reaching Flocon. An operation that does reach it must say why it
-        // refuses.
-        let created = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(mount.mnt.join("g"))
-            .map(|_| ());
-        println!("commit: create after the failure {created:?}");
+        let absent = fs::metadata(mount.mnt.join("absent"));
+        println!("commit: lookup of a missing name {absent:?}");
         assert_eq!(
-            errno(&created),
+            errno(&absent),
             Some(libc::ENOSPC),
-            "an operation after the failure must say the disk is full"
+            "the store stopped for space"
         );
         let closed = close(file);
         println!("commit: close {closed:?}");
         mount.crash();
         mount.restart();
-        assert_synced_survives(&mount, 16 * BLOCK);
+        assert_cut_to_synced(&mount, 16 * BLOCK);
+        mount.check();
+    });
+}
+
+/// Writes that Flocon refuses are not lost silently when the file is closed without
+/// an fsync: `close` sends the data the kernel still holds, and gets the refusal.
+#[test]
+fn close_reports_a_refused_write() {
+    on_small_disk("close_reports_a_refused_write", |dir| {
+        let mount = Mount::new(dir);
+        let file = create(&mount.file());
+        assert!(write_blocks(&file, 0, 16).is_empty());
+        file.sync_all().expect("fsync before the disk fills");
+        fill(dir, RESERVE);
+        let writes = write_blocks(&file, 16, 32);
+        println!("refused: write errors {writes:?}");
+        let closed = close(file);
+        println!("refused: close {closed:?}");
+        assert_eq!(
+            errno(&closed),
+            Some(libc::ENOSPC),
+            "close must report the refused writes"
+        );
+        mount.crash();
+        mount.restart();
+        assert_cut_to_synced(&mount, 16 * BLOCK);
+        mount.check();
+    });
+}
+
+/// Writes that Flocon accepted are lost when the commit fails later, and `close`
+/// cannot know it: it returns success, and the data is gone after a crash. The
+/// failure shows only to the operations that come after it.
+#[test]
+fn close_is_ok_when_the_commit_fails_later() {
+    on_small_disk("close_is_ok_when_the_commit_fails_later", |dir| {
+        let mount = Mount::new(dir);
+        let file = create(&mount.file());
+        assert!(write_blocks(&file, 0, 16).is_empty());
+        file.sync_all().expect("fsync before the disk fills");
+        assert!(write_blocks(&file, 16, 32).is_empty());
+        // The pages reach Flocon while there is room: they join the open transaction,
+        // which is not committed yet.
+        deliver(&file);
+        fill(dir, 0);
+        let closed = close(file);
+        println!("late: close {closed:?}");
+        assert!(
+            closed.is_ok(),
+            "close cannot know about the commit that fails later: {closed:?}"
+        );
+        wait_until_stopped(&mount);
+        mount.crash();
+        mount.restart();
+        assert_cut_to_synced(&mount, 16 * BLOCK);
         mount.check();
     });
 }

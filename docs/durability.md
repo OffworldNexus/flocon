@@ -31,16 +31,31 @@ A program that writes to a file on a full disk sees this:
 | --- | --- |
 | `write` | Success. The kernel keeps the data and hands it to Flocon later, so a refusal arrives after the call. |
 | `fsync` | `ENOSPC`. Everything written since the last successful `fsync` may be missing from the disk. |
-| `close` | Success, even after writes that were never synced. A `close` is not a durability point: only `fsync` is. |
+| `close` | Two cases, see below. A `close` is not a durability point: only `fsync` is. |
+
+`close` gets one of two results, depending on what Flocon did with the writes:
+
+- **Refused, never synced:** `close` returns `ENOSPC`. It sends the data that the kernel still holds, Flocon refuses it,
+  and the refusal comes back from `close`. This is what `close_reports_a_refused_write` tests.
+- **Accepted, then the commit failed:** `close` returns success, and no error reaches the program that wrote. Flocon
+  took the data into the open transaction; the commit that would have put it on the disk failed later, when another
+  program had taken the room. This is what `close_is_ok_when_the_commit_fails_later` tests.
+
+In both cases the file is cut back after a crash and a restart to the size that the last successful `fsync` covered, and
+the bytes up to that size are all there. Nothing beyond it is kept. Before the crash, the kernel may still show the full
+size and the data from its own cache: that is the "full size with data missing" of a program that did not `fsync`.
 
 Everything that an `fsync` returned for successfully survives a crash of Flocon: it is on the host's disk, and the image
 still passes `flocon check`.
 
 If another program fills the host's disk past those 64 MiB, the commit of the open writes fails. Flocon then stops: the
 `fsync` that found it returns `ENOSPC`, and every later operation, reads included, returns `ENOSPC` as well, until Flocon
-is started again. (A failed commit is found by the next `fsync` or by Flocon's own background commit, whichever comes
-first.) Free space on the host, then start Flocon again. Nothing that an `fsync` returned for successfully is
-lost.
+is started again. A failed commit is found by the next `fsync`, by a lookup, or by Flocon's own background commit,
+whichever comes first. Free space on the host, then start Flocon again. Nothing that an `fsync` returned for successfully
+is lost.
+
+Flocon writes its messages to standard error. With `--daemonize` that is `/dev/null`, so the "the filesystem stops" message
+is lost: start `flocon mount` without `--daemonize` to see it.
 
 After an `fsync` returned an error, the data written since the last successful `fsync` is lost. Write it again. Calling
 `fsync` on the file again, or on a new open of it, may return success: the kernel has already dropped what it could not
