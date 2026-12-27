@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Install a built package on a clean distribution, and use it: mount, write, unmount, check, read again.
+# Install a built package on a clean distribution, then use it as an ordinary user: mount, write, unmount, check, read again.
+# Installing is root's job; using it is not. The user has only what the package brings with it, such as fusermount3.
 # Usage: packaging/test-install <docker image> | tarball
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 image="${1:?usage: packaging/test-install <docker image> | tarball}"
+user=flocon
 case "$image" in
   debian:* | ubuntu:*) install='apt-get update -qq && apt-get install -y -qq /dist/*.deb >/dev/null' ;;
   fedora:* | rockylinux:*) install='dnf -y -q install /dist/*.rpm' ;;
@@ -12,28 +14,52 @@ case "$image" in
   alpine:*) install='apk add -q --allow-untrusted /dist/*.apk' ;;
   # The sandbox of pacman does not work inside Docker.
   *archlinux*) install='sed -i "/^\[options\]/a DisableSandbox" /etc/pacman.conf && pacman -Syu --noconfirm >/dev/null && pacman -U --noconfirm /dist/*.pkg.tar.zst' ;;
-  # A system with nothing at all: the binary must be static.
-  tarball) image=busybox:musl install='mkdir -p /usr/bin && tar xzf /dist/*.tar.gz -C /tmp && cp /tmp/flocon-*/flocon /usr/bin/' ;;
+  # A system with nothing at all: the binary must be static. There is no fusermount3 to mount with, so the tarball is used by root.
+  tarball) image=busybox:musl install='mkdir -p /usr/bin && tar xzf /dist/*.tar.gz -C /tmp && cp /tmp/flocon-*/flocon /usr/bin/' user= ;;
   *) echo "test-install: no recipe for $image" >&2; exit 2 ;;
 esac
 
-docker run --rm -i -v "$root/dist:/dist:ro" -e INSTALL="$install" --device /dev/fuse --cap-add SYS_ADMIN \
-  --security-opt apparmor=unconfined "$image" sh -eu <<'SCRIPT'
+name="flocon-test-install-$$"
+trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+docker run -d --name "$name" -v "$root/dist:/dist:ro" --device /dev/fuse --cap-add SYS_ADMIN \
+  --security-opt apparmor=unconfined "$image" sleep 3600 >/dev/null
+
+# Installed and checked as root. The ordinary user is made by hand: the images do not all have the same tools.
+docker exec -i -e INSTALL="$install" -e USER_NAME="$user" "$name" sh -eu <<'SCRIPT'
 eval "$INSTALL" </dev/null
 flocon --version
 mkdir -p /mnt/disk
-flocon mkfs /tmp/disk.flocon
+if [ -n "$USER_NAME" ]; then
+  echo "$USER_NAME:x:4242:4242::/home/$USER_NAME:/bin/sh" >>/etc/passwd
+  echo "$USER_NAME:x:4242:" >>/etc/group
+  mkdir -p "/home/$USER_NAME"
+  chown "$USER_NAME:$USER_NAME" "/home/$USER_NAME" /mnt/disk
+fi
+SCRIPT
+
+# The use: as the ordinary user, or as root when the tarball has no user to mount with.
+use() {
+  if [ -n "$user" ]; then
+    docker exec -i -u "$user" "$name" sh -eu
+  else
+    docker exec -i "$name" sh -eu
+  fi
+}
+use <<'SCRIPT'
+# The root directory belongs to the user, as a directory that a user mounts does.
+flocon mkfs --uid "$(id -u)" --gid "$(id -g)" /tmp/disk.flocon
 flocon mount --daemonize /tmp/disk.flocon /mnt/disk
 cp /usr/bin/flocon /mnt/disk/copy
 mkdir /mnt/disk/dir
 ln -s ../copy /mnt/disk/dir/link
-umount /mnt/disk
+# A user unmounts with fusermount3, as the mount itself needs it.
+if [ "$(id -u)" -eq 0 ]; then umount /mnt/disk; else fusermount3 -u /mnt/disk; fi
 # The mount goes first, then the image is closed and its lock released.
 flock /tmp/disk.flocon true
 flocon check /tmp/disk.flocon
 flocon mount --daemonize /tmp/disk.flocon /mnt/disk
 # Minimal systems do not have `cmp`.
 [ "$(sha256sum </usr/bin/flocon)" = "$(sha256sum </mnt/disk/dir/link)" ]
-umount /mnt/disk
+if [ "$(id -u)" -eq 0 ]; then umount /mnt/disk; else fusermount3 -u /mnt/disk; fi
 SCRIPT
 echo "ok: $1"
