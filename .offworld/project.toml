@@ -5,7 +5,7 @@ tagline = "One flake. A whole filesystem."
 description = "A complete Linux filesystem in a single SQLite file. Mount it through FUSE, or boot a virtual machine from it through virtio-fs. Always consistent, backed up by copying one file."
 category = "Infrastructure"
 status = "experimental"
-license = "WTFPL"
+license = "Apache-2.0"
 
 [links]
 repository = "https://github.com/OffworldNexus/flocon"
@@ -16,3 +16,8 @@ logo = "docs/brand/favicon.svg"
 primary = "#17304d"
 accent = "#8f4d0c"
 background = "#f4f9fb"
+
+[[packages]]
+name = "flocon"
+summary = "The `flocon` command: creates, mounts and checks images, and serves them to virtual machines."
+formats = ["deb", "rpm", "apk", "arch", "tarball"]

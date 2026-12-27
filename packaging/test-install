@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Install a built package on a clean distribution, and use it: mount, write, unmount, check, read again.
+# Usage: packaging/test-install <docker image> | tarball
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+image="${1:?usage: packaging/test-install <docker image> | tarball}"
+case "$image" in
+  debian:* | ubuntu:*) install='apt-get update -qq && apt-get install -y -qq /dist/*.deb >/dev/null' ;;
+  fedora:* | rockylinux:*) install='dnf -y -q install /dist/*.rpm' ;;
+  opensuse/*) install='zypper -nq --gpg-auto-import-keys install --allow-unsigned-rpm /dist/*.rpm' ;;
+  alpine:*) install='apk add -q --allow-untrusted /dist/*.apk' ;;
+  # The sandbox of pacman does not work inside Docker.
+  *archlinux*) install='sed -i "/^\[options\]/a DisableSandbox" /etc/pacman.conf && pacman -Syu --noconfirm >/dev/null && pacman -U --noconfirm /dist/*.pkg.tar.zst' ;;
+  # A system with nothing at all: the binary must be static.
+  tarball) image=busybox:musl install='mkdir -p /usr/bin && tar xzf /dist/*.tar.gz -C /tmp && cp /tmp/flocon-*/flocon /usr/bin/' ;;
+  *) echo "test-install: no recipe for $image" >&2; exit 2 ;;
+esac
+
+docker run --rm -i -v "$root/dist:/dist:ro" -e INSTALL="$install" --device /dev/fuse --cap-add SYS_ADMIN \
+  --security-opt apparmor=unconfined "$image" sh -eu <<'SCRIPT'
+eval "$INSTALL" </dev/null
+flocon --version
+mkdir -p /mnt/disk
+flocon mkfs /tmp/disk.flocon
+flocon mount --daemonize /tmp/disk.flocon /mnt/disk
+cp /usr/bin/flocon /mnt/disk/copy
+mkdir /mnt/disk/dir
+ln -s ../copy /mnt/disk/dir/link
+umount /mnt/disk
+# The mount goes first, then the image is closed and its lock released.
+flock /tmp/disk.flocon true
+flocon check /tmp/disk.flocon
+flocon mount --daemonize /tmp/disk.flocon /mnt/disk
+# Minimal systems do not have `cmp`.
+[ "$(sha256sum </usr/bin/flocon)" = "$(sha256sum </mnt/disk/dir/link)" ]
+umount /mnt/disk
+SCRIPT
+echo "ok: $1"

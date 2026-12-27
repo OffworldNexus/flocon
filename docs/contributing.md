@@ -25,6 +25,16 @@ existed. Give it more time with `PROPTEST_CASES=2000 cargo test --test model`.
 
 [VM tests and benchmarks](development/benchmarks.md) cover the rest: whole systems, databases, and speed.
 
+## Packages
+
+```bash
+packaging/build nightly                # all formats, for this architecture, in dist/
+packaging/test-install debian:13       # installs one in a container, and uses it
+```
+
+GitHub does the same for both architectures and all the distributions, after each merge that changes the program. It
+then publishes the result as a pre-release.
+
 ## Documentation
 
 ```bash
