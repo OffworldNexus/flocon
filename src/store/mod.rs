@@ -27,7 +27,7 @@ mod usage;
 mod vfs;
 mod xattr;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
@@ -92,6 +92,8 @@ impl Default for Options {
 struct Tx<'a> {
     conn: &'a Connection,
     touched: RefCell<Vec<Ino>>,
+    /// Every number below this one is in use. See `Writer::first_gap`.
+    first_gap: &'a Cell<Ino>,
 }
 
 impl Tx<'_> {
@@ -108,6 +110,10 @@ struct Writer {
     since: Option<Instant>,
     /// Data written by the open transaction.
     bytes: u64,
+    /// Every number below this one is in use, so the search for a free number
+    /// starts here. It starts at 2, the first number after the root, which is
+    /// vacuously true; an erased file brings it down to its number.
+    first_gap: Cell<Ino>,
 }
 
 /// What readers cannot see yet.
@@ -170,8 +176,9 @@ fn fdatasync(file: &File) -> Result<()> {
 
 /// Opens an image and locks it. It is free again once the file is closed, or
 /// once every thread of a killed process is gone.
-fn take(path: &Path) -> Result<File> {
-    let image = OpenOptions::new().read(true).write(true).open(path)?;
+fn take(path: &Path, write: bool) -> Result<File> {
+    // flock needs no write access: a check takes the same lock on a read-only file.
+    let image = OpenOptions::new().read(true).write(write).open(path)?;
     if unsafe { libc::flock(image.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let e = std::io::Error::last_os_error();
         return Err(if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
@@ -186,7 +193,7 @@ fn take(path: &Path) -> Result<File> {
 impl Store {
     /// Opens an image, for this process only.
     pub fn open(path: &Path, options: Options) -> Result<Arc<Store>> {
-        let image = take(path)?;
+        let image = take(path, true)?;
         let cache = options.cache_mib.max(4) * 1024;
         let readers = options.readers.max(1);
         let mut conn = schema::open(path, cache / 2)?;
@@ -231,6 +238,7 @@ impl Store {
                 conn,
                 since: None,
                 bytes: 0,
+                first_gap: Cell::new(2),
             }),
             readers: Mutex::new(pool),
             reader_back: Condvar::new(),
@@ -407,6 +415,7 @@ impl Store {
         let tx = Tx {
             conn: &w.conn,
             touched: RefCell::default(),
+            first_gap: &w.first_gap,
         };
         let r = f(&tx);
         let touched = tx.touched.into_inner();
