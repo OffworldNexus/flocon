@@ -34,10 +34,10 @@ bin/heavy bash -c 'cargo build --release && FLOCON_BIN=$CARGO_TARGET_DIR/release
 bench/run compare bench/results/before/results.json bench/results/today/results.json
 
 # Does a guest fsync really reach the host disk?
-bench/run durability --backends flocon
+bin/heavy bash -c 'cargo build --release && FLOCON_BIN=$CARGO_TARGET_DIR/release/flocon bench/run durability --backends flocon'
 
 # Debian on Flocon, killed under load
-bench/run os-test --backend flocon
+bin/heavy bash -c 'cargo build --release && FLOCON_BIN=$CARGO_TARGET_DIR/release/flocon bench/run os-test --backend flocon'
 ```
 
 Containers run without privileges, network or access to anything but the suite,
@@ -195,8 +195,7 @@ bin/heavy bash -c 'cargo build --release && FLOCON_BIN=$CARGO_TARGET_DIR/release
 Regularly, on one dedicated machine with KVM:
 
 ```bash
-bench/run bench --backends flocon,virtiofsd-auto,virtiofsd-always,blk-raw \
-    --profile standard --repeat 5 --out bench/results/new
+bin/heavy bash -c 'cargo build --release && FLOCON_BIN=$CARGO_TARGET_DIR/release/flocon bench/run bench --backends flocon,virtiofsd-auto,virtiofsd-always,blk-raw --profile standard --repeat 5 --out bench/results/new'
 bench/run compare bench/results/baseline/results.json bench/results/new/results.json
 ```
 

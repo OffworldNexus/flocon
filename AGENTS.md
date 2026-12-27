@@ -46,8 +46,8 @@ CI are there, and `develop` is the default branch. GitHub is a mirror that hosts
   holds one copy. cargo does not tell worktrees' builds of Flocon apart, so `bin/heavy` hands the directory to the
   worktree that runs each command: when another worktree built last, the packages of this one are cleaned first and
   rebuilt. Dependencies stay. Do not give a worktree its own target directory: that multiplies the disk use. The old
-  `~/.cache/flocon/target` is no longer written by a rebased `bin/heavy`: once no worktree runs the old script, remove it
-  with `rm -r ~/.cache/flocon/target`.
+  `~/.cache/flocon/target` is no longer written by a `bin/heavy` that has merged develop: once no worktree runs the old
+  script, remove it with `rm -r ~/.cache/flocon/target`.
 - **The binaries under test run under the lock.** `tests/conformance/run` builds `$CARGO_TARGET_DIR/release/flocon` and
   runs the tests, and `bench/run` runs the binary named by `FLOCON_BIN`; both re-run themselves under `bin/heavy`. A
   build and its run that must not be interleaved with another worktree's are in one `bin/heavy` command.

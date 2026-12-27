@@ -10,7 +10,7 @@ root="$here/../.."
 # this worktree, so the release binary is this worktree's.
 cd "$root"
 if [[ "${FLOCON_HEAVY_HELD:-}" != 1 ]]; then exec "$PWD/bin/heavy" "$here/run" "$@"; fi
-if [ -z "${FLOCON:-}" ]; then cargo build --release --locked; fi
+if [ -z "${FLOCON:-}" ]; then "$root/bin/heavy" cargo build --release --locked; fi
 binary="${FLOCON:-${CARGO_TARGET_DIR:-$root/target}/release/flocon}"
 [ -x "$binary" ] || { echo "no binary at $binary" >&2; exit 2; }
 docker image inspect flocon-conformance >/dev/null 2>&1 || docker build -q -t flocon-conformance "$here"
