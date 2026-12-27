@@ -215,6 +215,12 @@ fn fdatasync(file: &File) -> Result<()> {
     Ok(file.sync_data()?)
 }
 
+/// Test seam: makes the next background thread named here fail to start, for the
+/// image at this path. The system's thread limit cannot be lowered for one test
+/// alone, since the other tests run in the same process.
+#[cfg(test)]
+static FAIL_NEXT_SPAWN: Mutex<Option<(PathBuf, &'static str)>> = Mutex::new(None);
+
 /// Opens an image and locks it. It is free again as soon as the returned guard
 /// is dropped, even while a duplicate of the descriptor lives on; or once every
 /// thread of a killed process is gone.
@@ -311,28 +317,41 @@ impl Store {
         });
         fdatasync(&store.wal)
             .map_err(|e| Error::Image(format!("cannot sync {}: {e}", wal_path.display())))?;
-        let spawn = |name: &str, run: fn(&Store)| {
+        let spawn = |name: &'static str, run: fn(&Store)| {
+            #[cfg(test)]
+            {
+                let armed =
+                    lock(&FAIL_NEXT_SPAWN).take_if(|(p, n)| p.as_path() == path && *n == name);
+                if armed.is_some() {
+                    return Err(std::io::Error::from_raw_os_error(libc::EAGAIN));
+                }
+            }
             let store = store.clone();
             std::thread::Builder::new()
                 .name(name.into())
                 .spawn(move || run(&store))
         };
-        let threads = vec![
-            spawn("flocon-janitor", Store::janitor)?,
-            spawn("flocon-wal", Store::checkpointer)?,
-        ];
-        *lock(&store.threads) = threads;
+        for (name, run) in [
+            ("flocon-janitor", Store::janitor as fn(&Store)),
+            ("flocon-wal", Store::checkpointer),
+        ] {
+            match spawn(name, run) {
+                Ok(thread) => lock(&store.threads).push(thread),
+                Err(e) => {
+                    // The threads started so far hold the store, and with it the lock on
+                    // the image: they are ended and waited for before the error goes back.
+                    store.join_threads();
+                    return Err(e.into());
+                }
+            }
+        }
         Ok(store)
     }
 
     /// Commits, flushes and folds the log into the image, which is then a single
     /// file again. Without this call the image is what a crash would leave.
     pub fn close(&self) -> Result<()> {
-        lock(&self.signals).closing = true;
-        self.wake.notify_all();
-        for thread in std::mem::take(&mut *lock(&self.threads)) {
-            let _ = thread.join();
-        }
+        self.join_threads();
         let mut w = self.writer()?;
         self.commit(&mut w)?;
         lock(&self.readers).clear();
@@ -344,6 +363,16 @@ impl Store {
         w.conn = Connection::open_in_memory()?;
         lock(&self.image).take();
         Ok(())
+    }
+
+    /// Ends the background threads and waits for them. They return at once and
+    /// commit nothing, so a store that never came up holds no lock once this returns.
+    fn join_threads(&self) {
+        lock(&self.signals).closing = true;
+        self.wake.notify_all();
+        for thread in std::mem::take(&mut *lock(&self.threads)) {
+            let _ = thread.join();
+        }
     }
 
     fn writer(&self) -> Result<MutexGuard<'_, Writer>> {
@@ -767,5 +796,23 @@ mod tests {
                 other => panic!("a flush that waited for a failed one returned {other:?}"),
             }
         });
+    }
+
+    /// The first background thread starts, the second cannot. The open fails, and
+    /// the image must be free at once: the thread that did start must not keep the
+    /// store, and with it the lock, alive until the process exits.
+    #[test]
+    fn a_failed_open_leaves_the_image_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image");
+        create(&path, 0o755, 0, 0).unwrap();
+        *lock(&FAIL_NEXT_SPAWN) = Some((path.clone(), "flocon-wal"));
+        assert!(
+            Store::open(&path, Options::default()).is_err(),
+            "the second thread could not start, so the open fails"
+        );
+        let store = Store::open(&path, Options::default())
+            .expect("a failed open leaves no lock on the image");
+        store.close().unwrap();
     }
 }
