@@ -102,8 +102,9 @@ Writing, for the conductor. One command per call, alone on its line, with bodies
 `<root>/.opencode/state/`. `F` stands for the absolute path of such a file.
 
 ```bash
-# Issues. fj create sets no label: label the new issue next. --milestone takes the id from the milestones list.
-fj -H forge.offworld.nexus issue -R origin create --body-file F --milestone 13 "<title>"
+# Issues. fj create sets no label and no milestone: label the new issue next, then give it its milestone.
+fj -H forge.offworld.nexus issue -R origin create --body-file F "<title>"
+.opencode/bin/forge-milestone 12 13                                      # issue 12 belongs to milestone 13 (its id, from the milestones list)
 fj -H forge.offworld.nexus issue -R origin edit 12 labels -a kind:task -a status:ready -a area:engine
 fj -H forge.offworld.nexus issue -R origin edit 12 labels -a status:ready -r status:triage       # release; -r only if it has triage
 fj -H forge.offworld.nexus issue -R origin edit 12 labels -a status:active -r status:ready

@@ -211,6 +211,36 @@ describe("history, credentials and other people's things", () => {
   })
 })
 
+describe("a milestone is set by the conductor, through forge-milestone, on a trusted issue", () => {
+  const SET = ".opencode/bin/forge-milestone 12 13"
+  const TRUSTED = { trusted: true, labels: [], answered: false }
+
+  test("the conductor sets the milestone of a trusted issue", () => {
+    allowed(shell("conductor", SET))
+    allowed(shell("conductor", `${ROOT}/.opencode/bin/forge-milestone 12 13`))
+  })
+
+  test("nobody else sets a milestone", () => {
+    for (const agent of ["implementer", "expert", "reviewer"]) refused(shell(agent, SET), /Only the conductor writes to the forge/)
+  })
+
+  test("a stranger's issue, and a pull request, keep their milestone", () => {
+    refused(shell("conductor", SET), /outside APPROVERS/, facts({ target: { ...TRUSTED, trusted: false } }))
+    refused(shell("conductor", SET), /pull request/, facts({ target: { ...TRUSTED, pull: true } }))
+    refused(shell("conductor", SET), /cannot be read/, facts({ target: undefined }))
+  })
+
+  test("the command is one plain call with two numbers, and nothing else on the line", () => {
+    for (const command of [".opencode/bin/forge-milestone 12", ".opencode/bin/forge-milestone x 13", ".opencode/bin/forge-milestone 0 13", ".opencode/bin/forge-milestone 12 13 14", `${SET} && git status`, `${SET} | cat`, ".opencode/bin/forge-milestone 12 $(echo 13)"]) {
+      refused(shell("conductor", command), /forge-milestone takes/)
+    }
+  })
+
+  test("fj issue create takes no milestone: the installed fj drops it without an error", () => {
+    refused(shell("conductor", `fj -H forge.offworld.nexus issue -R origin create --body-file ${STATE}/ok.md --milestone 13 "Follow-up"`), /Allowed/)
+  })
+})
+
 describe("GitHub is a mirror: the conductor reads its packaging runs, and nothing else of it", () => {
   const REPO_ARG = "-R OffworldNexus/flocon"
   /** The harness's other roles: OpenCode's own `explore` and `build` sessions are not the harness's to restrict. */

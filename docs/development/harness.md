@@ -63,6 +63,8 @@ Pressing Esc in the conductor's session silences the autopilot until the next me
   milestone itself, earliest milestone first: a dated milestone by its date, then the undated ones by creation. Before it
   releases an issue, it reads the issue, its discussion and the issues it refers to or depends on. Releasing an epic releases the tasks it is split into.
   Released issues start in the same order: earliest milestone first, then by number, an issue in no milestone last.
+  The conductor gives an issue its milestone with `forge-milestone` (a script that calls the forge's REST API, since the
+  installed `fj` cannot set one). Only the conductor may call it, and only on a trusted issue, never a pull request.
 - **Answer:** comment on an issue labelled `human`.
 - **Approve:** comment `/approve <full head sha>` on a pull request that needs it.
 - **Keep for a human:** label anything `human`, and no agent touches it. The owner alone decides the image format (and

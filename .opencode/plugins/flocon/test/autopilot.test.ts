@@ -106,6 +106,16 @@ describe("releases", () => {
   })
 })
 
+describe("milestones", () => {
+  test("the conductor sets a milestone on a trusted issue only: the forge is read for the issue", async () => {
+    const h = await claimed()
+    h.forge.issues = [{ number: 12 }, { number: 13, author: STRANGER }]
+    const set = (command: string) => h.autopilot.beforeTool({ tool: "shell", agent: "conductor", sessionID: C1, callID: "c", input: { command } })
+    expect(await set(".opencode/bin/forge-milestone 12 13")).toBeUndefined()
+    expect(await set(".opencode/bin/forge-milestone 13 13")).toMatch(/outside APPROVERS/)
+  })
+})
+
 describe("pull requests", () => {
   test("red checks go to the writer, unless it is already at work", async () => {
     const h = await claimed()

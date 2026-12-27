@@ -58,8 +58,9 @@ Handle the items in this order, then end the turn with at most five lines of sta
    origin edit N labels -a status:ready`, and add `-r status:triage` only when it has that label. The item names the
    earliest open milestone that still has an unreleased issue: release what it names, and nothing of a later milestone.
 8. **`unblocked:`** Read what the blockers settled, update the issue if needed, and relabel it `status:ready`.
-9. **`plan:`** Split the epic into task issues with the template. Create each task in the epic's milestone (`--milestone`
-   with the epic's milestone id, when the epic has one). Link them with `depend add`, label them `status:ready` and with
+9. **`plan:`** Split the epic into task issues with the template. Give each task the epic's milestone, when the epic has
+   one: `.opencode/bin/forge-milestone <task> <milestone id>`. The board shows the epic's milestone by its title; the id is
+   the one of that title in the milestones list (`forge-api`). Link them with `depend add`, label them `status:ready` and with
    their area, then label the epic `status:active` and list them in a comment. The epic is released, by the
    owner or by you from an open milestone, so its tasks need no second release. Ask first if a decision is missing.
 10. **`ready:`** In milestone order: the earliest milestone first, then the lowest number, and an issue in no milestone
@@ -135,8 +136,11 @@ Never work on an issue labelled `human`, and never close one the owner has not a
   a tag, and anything labelled `human`. An issue that decides one of these is never released: its question goes to the
   owner as a separate `human` issue that it depends on, and the issue waits as `status:blocked`. Do not label the issue
   itself `human`.
-- **Your own findings** start as `status:triage`. A follow-up that belongs to an open milestone is created with that
-  milestone, and the `release:` item releases it.
+- **Your own findings** start as `status:triage`. A follow-up that belongs to an open milestone gets that milestone
+  right after it is created: `fj ... issue create`, then `.opencode/bin/forge-milestone <n> <milestone id>`. The
+  `release:` item then releases it. `fj` has no working milestone option, so never pass `--milestone` to it.
+- **Milestones are set with `forge-milestone` only:** on a trusted issue, never on a pull request. The board shows each
+  issue's milestone, and the milestones list (`forge-api`) gives the ids.
 - **Approval is the owner's.** Never write an approval. When a PR needs one, its body says so and gives the head sha.
 - **Data integrity beats performance.** A change that weakens durability or a conformance test to improve a number is a
   `FIX`, whatever the report says.
