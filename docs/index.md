@@ -7,9 +7,13 @@ through FUSE, or give it to a virtual machine through virtio-fs.
 
 <div class="grid cards" markdown>
 
+- **[Install](install.md)**
+
+    Packages for the main distributions.
+
 - **[Getting started](getting-started.md)**
 
-    Build Flocon, create an image, mount it.
+    Create an image, mount it.
 
 - **[Virtual machines](virtual-machines.md)**
 
@@ -46,7 +50,7 @@ Look, but don't write: Flocon relies on rules that SQLite does not know about.
 
 - Linux only.
 - One Flocon process per image, so one host or one virtual machine at a time.
-- A file can reach 128 TiB.
+- An image can hold 16 TiB of data. A sparse file can appear larger, up to 128 TiB.
 - An image holds about 4 billion files at a time. Deleting a file gives its number back, and the next file takes the
   lowest free one once the highest number is in use, so creating files does not run out before then.
 - Access times are those of the last explicit change, as with `noatime`.

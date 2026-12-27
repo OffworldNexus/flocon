@@ -1,0 +1,40 @@
+# One description for the .deb, .rpm, .apk and Arch packages. packaging/build sets the variables.
+name: flocon
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+release: ${RELEASE}
+version_schema: none
+section: admin
+priority: optional
+maintainer: Offworld Nexus <packages@offworld.nexus>
+vendor: Offworld Nexus
+homepage: https://offworldnexus.github.io/flocon/
+license: Apache-2.0
+description: |-
+  Filesystem in a single SQLite file
+  Flocon stores a complete Linux filesystem in one file. Mount it through FUSE,
+  or serve it to virtual machines through virtio-fs.
+
+contents:
+  - src: /cache/${LIBC}/release/flocon
+    dst: /usr/bin/flocon
+    expand: true
+    file_info: { mode: 0755 }
+  - src: LICENSE
+    dst: /usr/share/doc/flocon/copyright
+    file_info: { mode: 0644 }
+
+# fuse3 has fusermount3, which mounts for users who are not root.
+overrides:
+  deb:
+    depends: ["libc6 (>= 2.31)", libgcc-s1]
+    recommends: [fuse3]
+  rpm:
+    # The package that holds libgcc has another name on openSUSE: ask for the library.
+    depends: ["glibc >= 2.31", "libgcc_s.so.1()(64bit)"]
+    recommends: [fuse3]
+  archlinux:
+    depends: [glibc, gcc-libs, fuse3]
+  apk:
+    depends: [fuse3]

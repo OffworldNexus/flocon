@@ -1,17 +1,6 @@
 # Getting started
 
-## Build
-
-You need Linux, a recent stable Rust and a C compiler. SQLite is included.
-
-```bash
-git clone https://forge.offworld.nexus/OffworldNexus/flocon.git
-cd flocon
-cargo build --release
-```
-
-The program is `target/release/flocon`. To mount without being root, you also need `fusermount3`, from the `fuse3` package
-of your distribution.
+[Install Flocon](install.md) first.
 
 ## Create an image
 
