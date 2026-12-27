@@ -93,6 +93,8 @@ Reading, for every role:
 - `flocon_human`: what waits on the owner.
 - `.opencode/bin/forge-api /repos/OffworldNexus/flocon/milestones`: the milestones, with their ids, titles, states and
   due dates. The board says which milestone each issue belongs to.
+- `gh run list -R OffworldNexus/flocon …` and `gh run view <id> -R OffworldNexus/flocon [--exit-status]`: the conductor
+  only, for the packaging runs on the GitHub mirror. Never a log, `--json`, `--jq`, `--template` or a browser.
 
 `fj issue view`, `fj issue search` and the matching API paths are refused, because they show strangers' text.
 

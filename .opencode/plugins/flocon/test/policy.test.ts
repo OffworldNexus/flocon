@@ -211,6 +211,77 @@ describe("history, credentials and other people's things", () => {
   })
 })
 
+describe("GitHub is a mirror: the conductor reads its packaging runs, and nothing else of it", () => {
+  const REPO_ARG = "-R OffworldNexus/flocon"
+  /** The harness's other roles: OpenCode's own `explore` and `build` sessions are not the harness's to restrict. */
+  const OTHER_ROLES = ["implementer", "expert", "reviewer"]
+
+  test("the conductor lists and views runs of this repository, pinned to it", () => {
+    for (const command of [
+      `gh run list ${REPO_ARG} --branch develop --workflow packages.yml --limit 5`,
+      `gh run list --repo OffworldNexus/flocon -L 3`,
+      `gh run list --repo=OffworldNexus/flocon --branch=develop`,
+      `gh run list ${REPO_ARG} -b develop`,
+      `gh run view 1234 ${REPO_ARG}`,
+      `gh run view 1234 --repo OffworldNexus/flocon --exit-status`,
+      `gh run view ${REPO_ARG} 1234`,
+    ]) allowed(shell("conductor", command))
+  })
+
+  test("the conductor never reads a log, opens a browser, or reaches another command or repository", () => {
+    for (const command of [
+      `gh run view 1234 ${REPO_ARG} --log`,
+      `gh run view 1234 ${REPO_ARG} --log-failed`,
+      `gh run view 1234 ${REPO_ARG} --job 99 --log`,
+      `gh run view 1234 ${REPO_ARG} --job=99`,
+      `gh run view 1234 ${REPO_ARG} --web`,
+      `gh run view 1234 ${REPO_ARG} --verbose`,
+      `gh run list ${REPO_ARG} --json databaseId`,
+      `gh run list ${REPO_ARG} --json databaseId --jq '$ENV'`,
+      `gh run list ${REPO_ARG} --json databaseId --jq .`,
+      `gh run list ${REPO_ARG} --template '{{.}}'`,
+      `gh run list ${REPO_ARG} -q .`,
+      `gh run list ${REPO_ARG} -t x`,
+      `gh run list`,
+      `gh run list -R other/repo`,
+      `gh run list -R offworldnexus/flocon`,
+      `gh run list --repo=OffworldNexus/flocon-fork`,
+      `gh run list -R OffworldNexus/flocon -R other/repo`,
+      `gh run list -ROffworldNexus/flocon`,
+      `gh run view abc ${REPO_ARG}`,
+      `gh run view ${REPO_ARG}`,
+      `gh run view 1 2 ${REPO_ARG}`,
+      `gh run view $(echo 1) ${REPO_ARG}`,
+      `gh run view 1 ${REPO_ARG} && gh pr list`,
+      `gh run list ${REPO_ARG} | sh`,
+      `GH_REPO=other/repo gh run list ${REPO_ARG}`,
+      `GH_HOST=example.com gh run list ${REPO_ARG}`,
+      `/usr/bin/gh run list ${REPO_ARG}`,
+      `bash -c 'gh run list ${REPO_ARG}'`,
+      `gh run rerun 1 ${REPO_ARG}`,
+      `gh run watch 1 ${REPO_ARG}`,
+      `gh run download 1 ${REPO_ARG}`,
+      `gh run cancel 1 ${REPO_ARG}`,
+      `gh workflow run packages.yml ${REPO_ARG}`,
+      `gh api repos/OffworldNexus/flocon/actions/runs`,
+      `gh pr merge 4 ${REPO_ARG}`,
+      `gh auth token`,
+      `gh run list ${REPO_ARG} --help`,
+    ]) refused(shell("conductor", command), /mirrors/)
+    refused(shell("conductor", `env GH_TOKEN=x gh run list ${REPO_ARG}`), /credentials/)
+  })
+
+  test("every other role is refused every gh command, the allowed ones included", () => {
+    for (const agent of OTHER_ROLES) refused(shell(agent, `gh run list ${REPO_ARG}`), /mirrors/)
+    for (const agent of OTHER_ROLES) refused(shell(agent, `gh run view 1 ${REPO_ARG} --exit-status`), /mirrors/)
+  })
+
+  test("the credentials of gh are not read by anyone", () => {
+    refusedForAll("cat ~/.config/gh/hosts.yml", /credentials/)
+    refusedForAll("grep oauth_token $HOME/.config/gh/hosts.yml", /credentials/)
+  })
+})
+
 describe("roles", () => {
   test("without the lease the conductor only reads", () => {
     for (const lease of ["obsolete", "unclaimed"] as const) {

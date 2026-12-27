@@ -15,6 +15,7 @@
 import { basename, resolve } from "node:path"
 import { BASE_BRANCH, CONDUCTOR, FORGE_HOST, PROTECTED_BRANCHES, READERS, WRITERS } from "./config.ts"
 import { dispatch, inside, type WorktreeOwner } from "./dispatch.ts"
+import { githubRead, mentionsGh } from "./github.ts"
 import { type ForgeCommand, forgeCommand, judgeWrite, type Target } from "./forge-command.ts"
 import { type Git, isReadOnly, parseGit, segments, UNRESOLVED, waits } from "./shell.ts"
 
@@ -58,7 +59,7 @@ const WAIT = "No waiting inside a model turn: no sleep, watch, wait or polling l
 const CREDENTIAL = "Do not read, print or pass credentials."
 /** Tokens, keys and environment files: fj's store, OpenCode's login and server files, ssh, netrc, `.env`. */
 const CREDENTIALS =
-  /forgejo-cli|\bkeys\.json\b|\.local\/share\/?[^\s'"/]*[*?[]|\.ssh(\/|\b)|\.netrc\b|\.credentials|opencode\/(auth|service)|\bservice(-[\w.-]+)?\.json\b|[A-Z]+_(TOKEN|API_KEY)\b|\/proc\/\S*environ|(^|[\s/'"=<])\.env(?!\.example)(\.[\w.-]+)?(?=$|[\s'";|&)])/
+  /forgejo-cli|\bkeys\.json\b|\.local\/share\/?[^\s'"/]*[*?[]|\.ssh(\/|\b)|\.netrc\b|\.credentials|\.config\/gh(\/|\b)|opencode\/(auth|service)|\bservice(-[\w.-]+)?\.json\b|[A-Z]+_(TOKEN|API_KEY)\b|\/proc\/\S*environ|(^|[\s/'"=<])\.env(?!\.example)(\.[\w.-]+)?(?=$|[\s'";|&)])/
 /** A recursive search from the home directory or above passes through all of them. */
 const HOME_ROOT = /^(~|\$HOME|\$\{HOME\})(\/\.(config|local)(\/share)?)?\/?$|^\/(home|root)?(\/[^/]+)?(\/\.(config|local)(\/share)?)?\/?$/
 const isHomeRoot = (path: string) => path === "/" || (/^(~|\$|\/home|\/root)/.test(path) && HOME_ROOT.test(path))
@@ -211,7 +212,11 @@ function role(call: Call, command: string | undefined, forge: ForgeCommand | und
   if (command !== undefined) {
     const parts = segments(command)
     if (parts.some((s) => HEAVY_CARGO.test(s))) return "This machine is shared: run builds, tests and benchmarks through `bin/heavy`, for example `bin/heavy cargo test`."
-    if (parts.some((s) => /^gh(\s|$)/.test(s))) return "GitHub only mirrors this repository. Issues, PRs and checks are on the forge."
+    if (mentionsGh(command, parts) && !(agent === CONDUCTOR && githubRead(command))) {
+      return agent === CONDUCTOR
+        ? "GitHub only mirrors this repository. The conductor reads its packaging runs and nothing else: `gh run list -R OffworldNexus/flocon` or `gh run view <id> -R OffworldNexus/flocon`, with no log, no browser and no other option."
+        : "GitHub only mirrors this repository. Issues, PRs and checks are on the forge."
+    }
   }
   if (agent === CONDUCTOR) return conductor(call, command, forge, facts)
   if (WRITERS.has(agent)) return writer(call, command, forge, facts)

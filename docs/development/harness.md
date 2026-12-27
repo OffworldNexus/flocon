@@ -88,6 +88,8 @@ Its tests are the detailed list.
   `needs-approval`. No agent can write the approval.
 - **Lanes.** At most two writers and two reviewers, one writer per worktree, never a writer and a reviewer in the same
   one. A worktree's writer is resumed, not replaced, except to climb the model ladder.
+- **GitHub.** It only mirrors this repository. The conductor reads its packaging runs with `gh run list` and `gh run view`,
+  pinned to the repository, never a log. No other `gh` command runs for any role, and gh's credentials are not read.
 - **History and secrets.** No rewriting, no force push, no push to `develop` or `main`, no reading of tokens or `.env`.
 - **The machine.** No waiting, no bare `cargo` build, no `docker` prune, no container that is not named `flocon-*`.
 
