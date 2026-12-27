@@ -51,8 +51,8 @@ Look, but don't write: Flocon relies on rules that SQLite does not know about.
 - Linux only.
 - One Flocon process per image, so one host or one virtual machine at a time.
 - An image can hold 16 TiB of data. A sparse file can appear larger, up to 128 TiB.
-- An image can hold 4 billion files. Today, deleted files can count too: see
-  [the issue](https://forge.offworld.nexus/OffworldNexus/flocon/issues/11).
+- An image holds about 4 billion files at a time. Deleting a file gives its number back, and the next file takes the
+  lowest free one once the highest number is in use, so creating files does not run out before then.
 - Access times are those of the last explicit change, as with `noatime`.
 - `fallocate` extends a file but does not reserve space.
 - The format may change before 1.0. A version refuses the images it cannot read.

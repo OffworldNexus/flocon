@@ -51,9 +51,12 @@ for libc in gnu musl; do
   case $libc in gnu) image=rust:$rust-bullseye ;; musl) image=rust:$rust-alpine ;; esac
   # The image has its own compiler: rust-toolchain.toml would download another.
   toolchain="$(docker run --rm "$image" rustup show active-toolchain | cut -d' ' -f1)"
+  # The target directory is shared by every worktree, and cargo would take another worktree's build as fresh: the
+  # release artifacts of this workspace are cleaned first (dependencies stay). See AGENTS.md.
   in_docker --cpus "${FLOCON_BUILD_CPUS:-2}" --cpu-shares 128 \
     -e RUSTUP_TOOLCHAIN="$toolchain" -e CARGO_HOME=/cache/cargo -e CARGO_TARGET_DIR="/cache/$libc" \
-    -e CARGO_PROFILE_RELEASE_STRIP=symbols "$image" cargo build --release --locked
+    -e CARGO_PROFILE_RELEASE_STRIP=symbols "$image" \
+    sh -c 'cargo clean --release --workspace --locked && exec cargo build --release --locked'
 done
 
 # The licence texts of each binary: its crates (from the same Cargo.lock), then the Rust standard library and what else
