@@ -71,10 +71,10 @@ struct Tuning {
     cache: usize,
     /// Threads that serve requests, and connections that read the image
     ///
-    /// At most this many reads of the image run at the same time, one per connection.
     /// With `mount`, this many threads serve requests, one request each. With
     /// `virtiofs`, they form a pool shared by the queues. Each queue thread also runs
-    /// requests itself, so more requests than this can run at once.
+    /// requests itself, so more requests than this can run at once. This is also the
+    /// number of connections that read the image, besides the one that writes.
     #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=64))]
     threads: u8,
 }
