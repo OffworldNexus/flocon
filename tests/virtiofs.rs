@@ -9,6 +9,8 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use flocon::store::{Options, Store};
+
 const FLOCON: &str = env!("CARGO_BIN_EXE_flocon");
 const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -251,5 +253,39 @@ fn keeps_a_file_that_replaces_the_socket_while_serving() {
     fs::remove_file(&socket).unwrap();
     fs::write(&socket, b"keep me").unwrap();
     stop(&mut serving);
+    assert_contents(&socket, b"keep me");
+}
+
+/// `serve` leaves with an error when the store has closed while a machine is
+/// connected. That exit must not delete a file that was given to the socket path
+/// in the meantime: the listener must not remove the path when it is dropped.
+#[test]
+fn an_error_exit_keeps_a_file_that_replaced_the_socket() {
+    let scratch = scratch();
+    let image = image_in(scratch.path());
+    let socket = scratch.path().join("flocon.sock");
+    let store = Store::open(&image, Options::default()).unwrap();
+    let served = store.clone();
+    let path = socket.clone();
+    let (done, exited) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(flocon::virtiofs::serve(served, &path, 1, 1));
+    });
+    let start = Instant::now();
+    let stream = loop {
+        if let Ok(stream) = UnixStream::connect(&socket) {
+            break stream;
+        }
+        assert!(start.elapsed() < PATIENCE, "serve did not listen");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    fs::remove_file(&socket).unwrap();
+    fs::write(&socket, b"keep me").unwrap();
+    store.close().unwrap();
+    drop(stream);
+    let result = exited
+        .recv_timeout(PATIENCE)
+        .expect("serve did not return after the machine left");
+    assert!(result.is_err(), "serve kept serving a closed store");
     assert_contents(&socket, b"keep me");
 }

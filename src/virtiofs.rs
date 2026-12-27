@@ -7,6 +7,7 @@
 
 use std::io;
 use std::os::unix::fs::FileTypeExt;
+use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -269,14 +270,18 @@ pub fn remove_socket(path: &Path) {
 /// Serves one virtual machine after another, for ever. A machine that restarts
 /// with a new process connects again.
 pub fn serve(store: Arc<Store>, socket: &Path, queues: usize, threads: usize) -> io::Result<()> {
-    // The listener would remove whatever is at the path before it binds, so the
-    // stale socket is removed here, after the check. It is the only thing removed.
-    // The directory of the socket must be private to its owner, as /run/user/$UID
-    // is: anyone who can write there could replace the socket between the two.
+    // The stale socket is removed here, after the check; it is the only thing
+    // removed. The directory of the socket must be private to its owner, as
+    // /run/user/$UID is: anyone who can write there could replace the socket between
+    // the two.
     if check_socket_path(socket)? {
         std::fs::remove_file(socket)?;
     }
-    let mut listener = Listener::new(socket, false).map_err(io::Error::other)?;
+    // Not `Listener::new`: that listener removes its path when it is dropped, and
+    // this function returns an error after the bind, at any time. By then the path
+    // may hold a file that is not a socket. A socket left by such an exit is
+    // replaced by the next run.
+    let mut listener = Listener::from(UnixListener::bind(socket)?);
     loop {
         let shared = Arc::new(Shared {
             server: Server::new(Fuse(store.clone())),
