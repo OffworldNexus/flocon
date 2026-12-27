@@ -32,6 +32,8 @@ vmm-sys-util = "0.15"
 [dev-dependencies]
 proptest = { version = "1.11", default-features = false, features = ["std"] }
 tempfile = "3"
+# The tests play the machine: a frontend that asks the server for its features.
+vhost = { version = "0.16", features = ["vhost-user-frontend"] }
 
 [profile.release]
 codegen-units = 1

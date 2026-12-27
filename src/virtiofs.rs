@@ -7,7 +7,7 @@
 
 use std::io;
 use std::os::unix::fs::FileTypeExt;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -244,25 +244,63 @@ impl VhostUserBackend for Device {
 /// socket: the link itself is not a socket, and removing it would delete a file
 /// that is not one. The decision is made on the file at the path, not on its name:
 /// the image may be reached by a hard link or a symlink, and both are refused.
+///
+/// A socket that a process listens on is refused too: replacing it would take the
+/// machines of a running server away from it. See `listened_to`.
 pub fn check_socket_path(path: &Path) -> io::Result<bool> {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_socket() => Ok(true),
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
+        Ok(meta) if meta.file_type().is_socket() => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "{} exists and is not a socket, so it is not replaced",
+                    path.display()
+                ),
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    if listened_to(path)? {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
             format!(
-                "{} exists and is not a socket, so it is not replaced",
+                "another process listens on {}, so it is not replaced",
+                path.display()
+            ),
+        ));
+    }
+    Ok(true)
+}
+
+/// Says whether a process listens on the socket. Nothing listens on a stale
+/// socket, so a connect to it is refused. A connect that gets through is taken by
+/// the server as a machine that leaves at once: it reads the end of the connection
+/// and goes back to waiting, and no machine is disturbed. A waiting server takes
+/// the connect at its next accept; a serving one takes it after the machine
+/// leaves. Any other error is taken as a live socket, and refused.
+fn listened_to(path: &Path) -> io::Result<bool> {
+    match UnixStream::connect(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => Ok(false),
+        Err(e) => Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            format!(
+                "cannot tell whether {} is in use, so it is not replaced: {e}",
                 path.display()
             ),
         )),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
     }
 }
 
 /// Removes the socket on exit, but only if it is still a socket: the path may have
-/// been given to another file while the machines were served.
+/// been given to another file while the machines were served. It does not probe:
+/// the server is still listening here, and would take the probe for a machine.
 pub fn remove_socket(path: &Path) {
-    if let Ok(true) = check_socket_path(path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_socket()
+    {
         let _ = std::fs::remove_file(path);
     }
 }
@@ -273,7 +311,8 @@ pub fn serve(store: Arc<Store>, socket: &Path, queues: usize, threads: usize) ->
     // The stale socket is removed here, after the check; it is the only thing
     // removed. The directory of the socket must be private to its owner, as
     // /run/user/$UID is: anyone who can write there could replace the socket between
-    // the two.
+    // the two. Two servers started on one path at the same instant can both find it
+    // stale: the check and the removal are not one step.
     if check_socket_path(socket)? {
         std::fs::remove_file(socket)?;
     }

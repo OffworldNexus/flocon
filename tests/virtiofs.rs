@@ -10,6 +10,8 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use flocon::store::{Options, Store};
+use vhost::VhostBackend;
+use vhost::vhost_user::Frontend;
 
 const FLOCON: &str = env!("CARGO_BIN_EXE_flocon");
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -84,6 +86,10 @@ struct Run {
 
 impl Run {
     fn assert_refused(&self) {
+        self.assert_refused_because("not a socket");
+    }
+
+    fn assert_refused_because(&self, reason: &str) {
         let refused = self.status.is_some_and(|s| !s.success());
         assert!(
             refused,
@@ -91,7 +97,7 @@ impl Run {
             self.socket.display()
         );
         assert!(
-            self.stderr.contains("not a socket"),
+            self.stderr.contains(reason),
             "refused, but without saying why: {}",
             self.stderr
         );
@@ -155,6 +161,23 @@ fn wait_until_serving(serving: &mut Serving, socket: &Path) {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// A machine connects and gets an answer: the server serves, it is not only bound.
+fn assert_serves(socket: &Path) {
+    let path = socket.to_owned();
+    let (done, answered) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let features = Frontend::connect(&path, 1).and_then(|frontend| frontend.get_features());
+        let _ = done.send(features);
+    });
+    let features = answered
+        .recv_timeout(PATIENCE)
+        .expect("the server did not answer a machine");
+    assert!(
+        features.is_ok(),
+        "the server did not answer a machine: {features:?}"
+    );
 }
 
 fn stop(serving: &mut Serving) {
@@ -240,6 +263,35 @@ fn replaces_a_stale_socket_left_by_an_earlier_run() {
     stale_socket(&socket);
     let mut serving = Serving(spawn(&image, &socket));
     wait_until_serving(&mut serving, &socket);
+    stop(&mut serving);
+}
+
+/// Another `flocon virtiofs` serves the socket. The second one is refused, the
+/// socket stays, and the first one still serves a machine: the probe that
+/// refused it was taken by the first one as a machine that left at once.
+#[test]
+fn refuses_a_socket_another_process_serves() {
+    let scratch = scratch();
+    let image = image_in(scratch.path());
+    let other = scratch.path().join("other");
+    fs::create_dir(&other).unwrap();
+    let other_image = image_in(&other);
+    let socket = scratch.path().join("flocon.sock");
+    let mut serving = Serving(spawn(&image, &socket));
+    wait_until_serving(&mut serving, &socket);
+    let refusal = run(&other_image, &socket);
+    assert!(
+        fs::symlink_metadata(&socket)
+            .unwrap()
+            .file_type()
+            .is_socket()
+    );
+    refusal.assert_refused_because("another process listens on");
+    assert!(
+        serving.0.try_wait().unwrap().is_none(),
+        "the first flocon virtiofs stopped"
+    );
+    assert_serves(&socket);
     stop(&mut serving);
 }
 
