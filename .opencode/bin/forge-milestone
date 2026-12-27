@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Sets the milestone of an issue, for the conductor. fj has no such option that works: its `issue create --milestone`
+# drops the option without an error, so this calls the REST endpoint, as forge-merge does. The policy (forge-command.ts)
+# judges the call before it runs: a trusted issue, never a pull request.
+#   forge-milestone <issue number> <milestone id>
+set -euo pipefail
+# shellcheck disable=SC2034  # read by forge-request.sh
+forge_tool="forge-milestone"
+[[ $# -eq 2 && "$1" =~ ^[1-9][0-9]*$ && "$2" =~ ^[1-9][0-9]*$ ]] || { echo "usage: forge-milestone <issue> <milestone id>" >&2; exit 2; }
+# shellcheck source=.opencode/bin/forge-request.sh
+source "$(dirname "${BASH_SOURCE[0]}")/forge-request.sh"
+
+forge_request PATCH "/repos/OffworldNexus/flocon/issues/$1" "{\"milestone\":$2}"
+if [[ "$status" -ge 300 ]]; then
+  echo "forge-milestone: HTTP $status" >&2
+  exit 1
+fi
+# A success that does not say so is no success: the issue must come back with the milestone asked for.
+jq -e --argjson id "$2" '.milestone.id == $id' <<<"$body" >/dev/null 2>&1 ||
+  { echo "forge-milestone: the forge did not give issue $1 milestone $2" >&2; exit 1; }

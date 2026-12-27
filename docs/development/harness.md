@@ -14,8 +14,10 @@ sequenceDiagram
   participant C as Conductor
   participant I as Implementer
   participant R as Reviewer
-  O->>F: labels an issue status:ready
+  O->>F: labels an issue status:ready, when it is in no open milestone
   A->>F: reads the forge, less often while nothing changes
+  A->>C: release:#n, an issue of the earliest open milestone
+  C->>F: labels it status:ready
   A->>C: ready:#n
   loop each step
     C->>I: brief, in the issue's worktree
@@ -57,10 +59,18 @@ Pressing Esc in the conductor's session silences the autopilot until the next me
 
 ## What the owner does
 
-- **Release:** label an issue `status:ready`. Releasing an epic releases the tasks it is split into.
+- **Release:** label an issue `status:ready` when it is in no open milestone. The conductor releases the issues of an open
+  milestone itself, earliest milestone first: a dated milestone by its date, then the undated ones by creation. Before it
+  releases an issue, it reads the issue, its discussion and the issues it refers to or depends on. Releasing an epic releases the tasks it is split into.
+  Released issues start in the same order: earliest milestone first, then by number, an issue in no milestone last.
+  The conductor gives an issue its milestone with `forge-milestone` (a script that calls the forge's REST API, since the
+  installed `fj` cannot set one). Only the conductor may call it, and only on a trusted issue, never a pull request.
 - **Answer:** comment on an issue labelled `human`.
 - **Approve:** comment `/approve <full head sha>` on a pull request that needs it.
-- **Keep for a human:** label anything `human`, and no agent touches it.
+- **Keep for a human:** label anything `human`, and no agent touches it. The owner alone decides the image format (and
+  compression inside images), a change of licence, a stable release and a tag. An issue that decides one of them is never
+  released: its question goes to the owner as a separate `human` issue that the issue depends on, and the issue waits as
+  `status:blocked`.
 
 ## What is enforced in code
 
@@ -80,6 +90,11 @@ Its tests are the detailed list.
   `needs-approval`. No agent can write the approval.
 - **Lanes.** At most two writers and two reviewers, one writer per worktree, never a writer and a reviewer in the same
   one. A worktree's writer is resumed, not replaced, except to climb the model ladder.
+- **GitHub.** It only mirrors this repository. The conductor reads the runs of the packaging workflow on `develop`, with
+  `gh run list` filtered to `--event push --branch develop --workflow packages.yml`, and `gh run view` on an id from that
+  list. A fork's pull request runs are never listed: they show a stranger's text. It files a completed run that
+  did not succeed (not a cancelled one) as a `status:triage` issue, once. Never a log, and no other `gh` command runs for any role. Shells are read as typed: a
+  `bash -c` string is judged as its own command, and one with a variable is refused. gh's credentials are not read.
 - **History and secrets.** No rewriting, no force push, no push to `develop` or `main`, no reading of tokens or `.env`.
 - **The machine.** No waiting, no bare `cargo` build, no `docker` prune, no container that is not named `flocon-*`.
 
