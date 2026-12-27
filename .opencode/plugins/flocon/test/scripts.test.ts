@@ -1,6 +1,6 @@
 /** The shell scripts, run for real against fake `curl`, `fj`, `df` and `free` on PATH and a throwaway HOME. */
 import { describe, expect, test } from "bun:test"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 
@@ -22,9 +22,9 @@ function sandbox(commands: Record<string, string>) {
     chmodSync(join(dir, "bin", name), 0o755)
   }
   const env = { PATH: `${join(dir, "bin")}:${process.env.PATH}`, HOME: dir }
-  const start = (args: string[], extra: Record<string, string> = {}) => Bun.spawn(args, { cwd: dir, env: { ...env, ...extra }, stdout: "pipe", stderr: "pipe" })
-  const run = async (args: string[], extra?: Record<string, string>) => {
-    const p = start(args, extra)
+  const start = (args: string[], extra: Record<string, string> = {}, cwd = dir) => Bun.spawn(args, { cwd, env: { ...env, ...extra }, stdout: "pipe", stderr: "pipe" })
+  const run = async (args: string[], extra?: Record<string, string>, cwd?: string) => {
+    const p = start(args, extra, cwd)
     const [stdout, stderr] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()])
     return { code: await p.exited, stdout, stderr }
   }
@@ -125,7 +125,7 @@ describe("bin/heavy", () => {
     const s = machine(50, 20)
     const { code, stdout } = await s.run([heavy, "bash", "-c", "nice; ionice; echo $CARGO_BUILD_JOBS $CARGO_TARGET_DIR; exit 7"])
     expect(code).toBe(7)
-    expect(stdout).toBe(`19\nidle\n2 ${s.dir}/.cache/flocon/target\n`)
+    expect(stdout).toBe(`19\nidle\n2 ${s.dir}/.cache/flocon/shared-target\n`)
     expect((await s.run([heavy, "bash", "-c", "echo $CARGO_TARGET_DIR"], { CARGO_TARGET_DIR: join(s.dir, "mine") })).stdout).toBe(`${s.dir}/mine\n`)
   })
 
@@ -136,6 +136,52 @@ describe("bin/heavy", () => {
       expect(stderr).toContain(why)
     }
   })
+
+  test("a check in one worktree never runs code built from another", async () => {
+    // Two worktrees of one package. The other one is checked out first, so its sources are older than this build.
+    // The sandbox's HOME gives this test its own heavy lock, so it never queues behind a benchmark; the toolchain is
+    // still the real one, and the target directory is a throwaway.
+    const s = machine(50, 20)
+    const home = process.env.HOME ?? ""
+    const env = {
+      CARGO_HOME: process.env.CARGO_HOME ?? join(home, ".cargo"),
+      RUSTUP_HOME: process.env.RUSTUP_HOME ?? join(home, ".rustup"),
+      CARGO_TARGET_DIR: join(s.dir, "target"),
+    }
+    const repo = join(s.dir, "repo")
+    const other = join(s.dir, "other")
+    const git = (...args: string[]) => s.run(["git", "-C", repo, "-c", "user.name=test", "-c", "user.email=test@example.invalid", ...args])
+    // Three profiles. release is what conformance and the benchmarks run. custom is named only in the manifest: the
+    // claim must find it there, or its build would be the other worktree's.
+    const profiles = { debug: [], release: ["--release"], custom: ["--profile", "custom"] } as const
+    const built = async (tree: string) => {
+      const out: Record<string, string> = {}
+      for (const [profile, flags] of Object.entries(profiles)) {
+        const b = await s.run([heavy, "cargo", "build", "-q", ...flags], env, tree)
+        expect({ tree, profile, code: b.code, stderr: b.stderr }).toMatchObject({ tree, profile, code: 0 })
+        out[profile] = (await s.run([join(env.CARGO_TARGET_DIR, profile, "demo")])).stdout
+      }
+      return out
+    }
+    mkdirSync(join(repo, "src"), { recursive: true })
+    writeFileSync(join(repo, "Cargo.toml"), '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n\n[profile.custom]\ninherits = "release"\n')
+    // The repository's toolchain. CI installs rustup with no default toolchain, so the demo must name one itself.
+    copyFileSync(join(REPO, "rust-toolchain.toml"), join(repo, "rust-toolchain.toml"))
+    writeFileSync(join(repo, "src", "main.rs"), 'fn main() { println!("one"); }\n')
+    expect((await git("init", "-q")).code).toBe(0)
+    expect((await git("add", "-A")).code).toBe(0)
+    expect((await git("commit", "-q", "-m", "one")).code).toBe(0)
+    expect((await git("worktree", "add", "-q", "--detach", other)).code).toBe(0)
+    writeFileSync(join(repo, "src", "main.rs"), 'fn main() { println!("two"); }\n') // uncommitted, newer than the other tree
+    expect(await built(repo)).toEqual({ debug: "two\n", release: "two\n", custom: "two\n" })
+    expect(await built(other)).toEqual({ debug: "one\n", release: "one\n", custom: "one\n" })
+    expect(await built(repo)).toEqual({ debug: "two\n", release: "two\n", custom: "two\n" })
+    // A held call: the outer command runs outside any crate, so only the inner bin/heavy, which runs under the lock,
+    // can claim the directory for the other worktree.
+    const held = await s.run([heavy, "bash", "-c", `cd "${other}" && "${heavy}" cargo build -q`], env, s.dir)
+    expect({ code: held.code, stderr: held.stderr }).toMatchObject({ code: 0 })
+    expect((await s.run([join(env.CARGO_TARGET_DIR, "debug", "demo")])).stdout).toBe("one\n")
+  }, 600000) // the first run installs the toolchain, which CI does not have yet
 
   test("runs one command at a time, and a heavy command may call another", async () => {
     const s = machine(50, 20)

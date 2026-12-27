@@ -3,7 +3,7 @@
 # Usage: bin/heavy <command> [args...]
 #
 #  - One at a time: every worktree takes the same lock. A second caller blocks in the kernel until the first ends.
-#  - nice 19, idle IO, two build jobs, and one cargo target directory shared by all worktrees.
+#  - nice 19, idle IO, two build jobs, and one cargo target directory shared by all worktrees (see claim_target).
 #  - Refuses to start when disk or memory is short: a full disk breaks other people's work, not only ours.
 set -euo pipefail
 
@@ -13,11 +13,34 @@ min_disk_gib=8
 min_mem_gib=6
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cache="$HOME/.cache/flocon"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$cache/target}"
+# A new name: a bin/heavy that has not merged develop still builds into $cache/target, without claiming it, and must
+# not share this directory's owner file. Remove $cache/target once no worktree runs the old script.
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$cache/shared-target}"
 export CARGO_BUILD_JOBS=2
 
+# cargo names a package's artifacts by its name and version, not by its path, so every worktree of the repository
+# writes the same files. It decides what is fresh by file times: after another worktree built, a worktree whose
+# sources are older would be taken as up to date and run the other worktree's code. So the target directory belongs
+# to the worktree that ran last, and a worktree that takes it over first cleans its own packages. Dependencies are
+# kept, and the directory stays one copy: separate target directories would multiply the disk use.
+claim_target() {
+  local manifest tree profile
+  # Not in a Cargo workspace (bench, conformance): there is no package to claim.
+  manifest="$(cargo locate-project --workspace --message-format plain 2>/dev/null)" || return 0
+  tree="$(dirname "$manifest")"
+  if [[ "$(cat "$CARGO_TARGET_DIR/.flocon-owner" 2>/dev/null || true)" != "$tree" ]]; then
+    # cargo clean takes one profile at a time, and without a profile it leaves release alone: clean each one.
+    local -a profiles=(dev release)
+    mapfile -t -O "${#profiles[@]}" profiles < <(sed -n 's/^\[profile\.\([A-Za-z0-9_-]*\)\]$/\1/p' "$manifest")
+    for profile in "${profiles[@]}"; do
+      nice -n 19 ionice -c 3 cargo clean --workspace --manifest-path "$manifest" --profile "$profile" --quiet
+    done
+    printf '%s\n' "$tree" >"$CARGO_TARGET_DIR/.flocon-owner"
+  fi
+}
+
 # Started from inside a heavy command: the lock is already ours, and taking it again would never return.
-if [[ "${FLOCON_HEAVY_HELD:-}" == 1 ]]; then exec "$@"; fi
+if [[ "${FLOCON_HEAVY_HELD:-}" == 1 ]]; then claim_target; exec "$@"; fi
 
 mkdir -p "$cache" "$CARGO_TARGET_DIR"
 exec 9>>"$cache/heavy.lock"
@@ -40,6 +63,8 @@ if ((free_mem < min_mem_gib * gib)); then
   echo "heavy: refused: $((free_mem / gib)) GiB of memory available, $min_mem_gib GiB needed. Try again when the machine is quieter." >&2
   exit 75
 fi
+
+claim_target
 
 # exec keeps the lock (fd 9) with the command: if this shell is killed, the lock lasts as long as the work does.
 export FLOCON_HEAVY_HELD=1
