@@ -163,8 +163,11 @@ fn leave_terminal() {
 }
 
 fn mount(image: &Path, mount_point: &Path, background: bool, tuning: &Tuning) -> AnyResult<()> {
-    // Relative paths would otherwise be lost if the directory changes.
-    let image = image.canonicalize()?;
+    // Relative paths would otherwise be lost if the directory changes. Named, so
+    // that a missing image is not reported as a bare `os error`.
+    let image = image
+        .canonicalize()
+        .map_err(|e| format!("cannot open {}: {e}", image.display()))?;
     let mut foreground = if background {
         daemonize()?
     } else {

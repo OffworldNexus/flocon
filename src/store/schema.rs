@@ -2,7 +2,7 @@
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, params};
 
@@ -135,10 +135,12 @@ pub fn open_read_only(path: &Path, cache_kib: usize) -> Result<Connection> {
     open_with(path, OpenFlags::SQLITE_OPEN_READ_ONLY, cache_kib)
 }
 
-/// Why SQLite could not read the file. A failure of the system (no permission,
-/// no `-wal` or `-shm` that can be created beside the image in a read-only
-/// directory) is named as such: the image may be fine. Anything else means that
-/// the file is not one, or is damaged, and is "not a Flocon image".
+/// Why SQLite could not read the file. A failure of the system is named with its
+/// SQLite message, and the image may be fine. When a `-wal` or `-shm` is missing
+/// beside an image in a directory that cannot be written, SQLite cannot create
+/// it, and that is said too. Any other code is reported as "not a Flocon image":
+/// that is what a file that is not a database, or is damaged, gives; a full or
+/// busy disk may also end there, and the message then hides the cause.
 fn unreadable(path: &Path, e: rusqlite::Error) -> Error {
     match e.sqlite_error_code() {
         Some(
@@ -147,17 +149,29 @@ fn unreadable(path: &Path, e: rusqlite::Error) -> Error {
             | ErrorCode::PermissionDenied
             | ErrorCode::SystemIoFailure,
         ) => {
-            if directory_writable(path) {
-                cannot_open(path, e)
-            } else {
+            let missing = ["-wal", "-shm"]
+                .into_iter()
+                .any(|side| !beside(path, side).exists());
+            if missing && !directory_writable(path) {
                 cannot_open(
                     path,
-                    "its directory is not writable, and SQLite must create the -wal and -shm files beside the image",
+                    format!(
+                        "{e}: its directory is not writable, and SQLite must create the -wal and -shm files beside the image"
+                    ),
                 )
+            } else {
+                cannot_open(path, e)
             }
         }
         _ => Error::Image(format!("{} is not a Flocon image", path.display())),
     }
+}
+
+/// The `-wal` or `-shm` file that SQLite keeps beside an image.
+fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
 }
 
 fn directory_writable(path: &Path) -> bool {

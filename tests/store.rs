@@ -572,9 +572,42 @@ fn refused<T>(r: store::Result<T>) -> String {
     }
 }
 
+/// Whether the tests run as root: root writes to any directory and reads any
+/// file, so the permission tests below only prove what a user can be refused.
+fn is_root() -> bool {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// The `-wal` or `-shm` that SQLite keeps beside an image.
+fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// A file that SQLite cannot open, for any user: a directory where its `-wal`
+/// should be. The image is not damaged, so it must not be called foreign, and the
+/// message names the file.
+#[test]
+fn an_image_sqlite_cannot_open_is_not_called_foreign() {
+    let image = image();
+    close(&image, &open(&image));
+    let _ = std::fs::remove_file(beside(&image.path, "-wal"));
+    std::fs::create_dir(beside(&image.path, "-wal")).unwrap();
+    let path = image.path.display().to_string();
+    let message = refused(Store::open(&image.path, Options::default()).map(|_| ()));
+    assert!(!message.contains("not a Flocon image"), "{message}");
+    assert!(message.contains(&path), "{message}");
+    let message = refused(check(&image.path));
+    assert!(!message.contains("not a Flocon image"), "{message}");
+    assert!(message.contains(&path), "{message}");
+}
+
 /// A good image in a directory its user cannot write to. SQLite must create the
 /// `-shm` beside the image to read it, and cannot: the image is not damaged, and
-/// must not be called foreign.
+/// must not be called foreign. As root the directory is writable, and the image
+/// simply opens.
 #[test]
 fn an_image_in_an_unwritable_directory_is_not_called_foreign() {
     let image = image();
@@ -583,12 +616,14 @@ fn an_image_in_an_unwritable_directory_is_not_called_foreign() {
     // close leaves them empty, and an empty `-wal` would let SQLite open the
     // image without creating anything.
     for side in ["-wal", "-shm"] {
-        let mut name = image.path.as_os_str().to_owned();
-        name.push(side);
-        let _ = std::fs::remove_file(name);
+        let _ = std::fs::remove_file(beside(&image.path, side));
     }
     let dir = image.path.parent().unwrap();
     let _mode = Mode::set(dir, 0o555);
+    if is_root() {
+        close(&image, &open(&image));
+        return;
+    }
     let path = image.path.display().to_string();
     let message = refused(Store::open(&image.path, Options::default()).map(|_| ()));
     assert!(!message.contains("not a Flocon image"), "{message}");
@@ -604,8 +639,9 @@ fn an_image_in_an_unwritable_directory_is_not_called_foreign() {
     );
 }
 
-/// A missing or unreadable image is refused with its name and the reason of the
-/// system, not a bare `os error`.
+/// A missing image, and one that cannot be read, are refused with their name and
+/// the reason of the system, not a bare `os error`. Root reads any file, so as
+/// root an image whose mode says unreadable simply opens.
 #[test]
 fn a_missing_or_unreadable_image_is_named() {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
@@ -622,9 +658,23 @@ fn a_missing_or_unreadable_image_is_named() {
         "{message}"
     );
 
+    // An image that is a directory cannot be opened for writing, for any user.
+    let directory = dir.path().join("directory");
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.display().to_string();
+    let message = refused(Store::open(&directory, Options::default()).map(|_| ()));
+    assert!(
+        message.contains(&path) && message.contains("Is a directory"),
+        "{message}"
+    );
+
     let image = image();
     close(&image, &open(&image));
     let _mode = Mode::set(&image.path, 0o000);
+    if is_root() {
+        close(&image, &open(&image));
+        return;
+    }
     let path = image.path.display().to_string();
     let message = refused(Store::open(&image.path, Options::default()).map(|_| ()));
     assert!(

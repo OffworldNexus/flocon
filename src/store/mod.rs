@@ -245,18 +245,23 @@ impl Store {
             .collect::<Result<Vec<_>>>()?;
         let mut wal_path = path.as_os_str().to_owned();
         wal_path.push("-wal");
+        let wal_path = PathBuf::from(wal_path);
         let wal = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(&wal_path)?;
+            .open(&wal_path)
+            .map_err(|e| cannot_open(&wal_path, e))?;
         // The log may have just been created: its name must survive too.
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        File::open(parent)?.sync_all()?;
+        let dir = File::open(parent).map_err(|e| cannot_open(parent, e))?;
+        dir.sync_all().map_err(|e| {
+            Error::Image(format!("cannot sync directory {}: {e}", parent.display()))
+        })?;
 
         let store = Arc::new(Store {
             path: path.to_owned(),
@@ -284,7 +289,8 @@ impl Store {
             threads: Mutex::default(),
             image: Mutex::new(Some(image)),
         });
-        fdatasync(&store.wal)?;
+        fdatasync(&store.wal)
+            .map_err(|e| Error::Image(format!("cannot sync {}: {e}", wal_path.display())))?;
         let spawn = |name: &str, run: fn(&Store)| {
             let store = store.clone();
             std::thread::Builder::new()
