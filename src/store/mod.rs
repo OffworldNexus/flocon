@@ -27,9 +27,10 @@ mod usage;
 mod vfs;
 mod xattr;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
+use std::ops::Deref;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
@@ -92,6 +93,8 @@ impl Default for Options {
 struct Tx<'a> {
     conn: &'a Connection,
     touched: RefCell<Vec<Ino>>,
+    /// Every number below this one is in use. See `Writer::first_gap`.
+    first_gap: &'a Cell<Ino>,
 }
 
 impl Tx<'_> {
@@ -108,6 +111,10 @@ struct Writer {
     since: Option<Instant>,
     /// Data written by the open transaction.
     bytes: u64,
+    /// Every number below this one is in use, so the search for a free number
+    /// starts here. It starts at 2, the first number after the root, which is
+    /// vacuously true; an erased file brings it down to its number.
+    first_gap: Cell<Ino>,
 }
 
 /// What readers cannot see yet.
@@ -154,7 +161,28 @@ pub struct Store {
     /// Holds the lock on the image. SQLite's own locks vanish as soon as any
     /// descriptor on the file is closed by this process, so this field comes
     /// last, to be dropped after all the connections.
-    image: Mutex<Option<File>>,
+    image: Mutex<Option<Locked>>,
+}
+
+/// An image opened and locked by this process.
+struct Locked(File);
+
+impl Deref for Locked {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl Drop for Locked {
+    /// Unlocks explicitly: a `flock` belongs to the open file description, and a
+    /// duplicate of the descriptor (a process being spawned holds one until it
+    /// runs its program) would keep it after the file is closed.
+    fn drop(&mut self) {
+        // Nothing to do on failure: the lock then ends with the last descriptor.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 /// A panic aborts the release build, and in tests the first one is the news.
@@ -166,10 +194,12 @@ fn fdatasync(file: &File) -> Result<()> {
     Ok(file.sync_data()?)
 }
 
-/// Opens an image and locks it. It is free again once the file is closed, or
-/// once every thread of a killed process is gone.
-fn take(path: &Path) -> Result<File> {
-    let image = OpenOptions::new().read(true).write(true).open(path)?;
+/// Opens an image and locks it. It is free again as soon as the returned guard
+/// is dropped, even while a duplicate of the descriptor lives on; or once every
+/// thread of a killed process is gone.
+fn take(path: &Path, write: bool) -> Result<Locked> {
+    // flock needs no write access: a check takes the same lock on a read-only file.
+    let image = OpenOptions::new().read(true).write(write).open(path)?;
     if unsafe { libc::flock(image.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let e = std::io::Error::last_os_error();
         return Err(if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
@@ -178,13 +208,13 @@ fn take(path: &Path) -> Result<File> {
             e.into()
         });
     }
-    Ok(image)
+    Ok(Locked(image))
 }
 
 impl Store {
     /// Opens an image, for this process only.
     pub fn open(path: &Path, options: Options) -> Result<Arc<Store>> {
-        let image = take(path)?;
+        let image = take(path, true)?;
         let cache = options.cache_mib.max(4) * 1024;
         let readers = options.readers.max(1);
         let mut conn = schema::open(path, cache / 2)?;
@@ -229,6 +259,7 @@ impl Store {
                 conn,
                 since: None,
                 bytes: 0,
+                first_gap: Cell::new(2),
             }),
             readers: Mutex::new(pool),
             reader_back: Condvar::new(),
@@ -399,6 +430,7 @@ impl Store {
         let tx = Tx {
             conn: &w.conn,
             touched: RefCell::default(),
+            first_gap: &w.first_gap,
         };
         let r = f(&tx);
         let touched = tx.touched.into_inner();
@@ -630,5 +662,25 @@ impl Store {
             }
         };
         let _ = self.watch(run());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A process being spawned holds a duplicate of the descriptor until it runs
+    /// its program. Closing the image must free it all the same.
+    #[test]
+    fn a_closed_image_is_free_even_while_a_duplicate_descriptor_lives() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image");
+        create(&path, 0o755, 0, 0).unwrap();
+        let store = Store::open(&path, Options::default()).unwrap();
+        let duplicate = lock(&store.image).as_ref().unwrap().try_clone().unwrap();
+        store.close().unwrap();
+        let reopened = Store::open(&path, Options::default()).unwrap();
+        reopened.close().unwrap();
+        drop(duplicate);
     }
 }
