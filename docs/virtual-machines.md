@@ -11,6 +11,9 @@ Start Flocon first. It creates the socket and waits:
 flocon virtiofs disk.flocon /run/user/$UID/flocon.sock
 ```
 
+A socket left by an earlier run is replaced. Any other file at that path, the image included, is refused and left as it
+is: the command stops with an error.
+
 Then add these options to QEMU:
 
 ```bash
