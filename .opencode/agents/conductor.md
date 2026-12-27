@@ -45,11 +45,18 @@ Handle the items in this order, then end the turn with at most five lines of sta
 6. **`resume:` and `stalled:`** Resume the named session by `sessionID` with: `The server restarted. Continue from your
    worktree and report as usual.` For a stall, look at the worktree (`git status`, the last commit) and the last verdict,
    and continue from there. If it waits on someone, label it `status:blocked` and link what it waits on.
-7. **`unblocked:`** Read what the blockers settled, update the issue if needed, and relabel it `status:ready`.
-8. **`plan:`** Split the epic into task issues with the template. Link them with `depend add`, label them `status:ready`
-   and with their area, then label the epic `status:active` and list them in a comment. The owner released the epic, so
-   its tasks need no second release. Ask first if a decision is missing.
-9. **`ready:`** Lowest number first, while a lane is free:
+7. **`release:`** Before you release the issue named, `flocon_read` it, its discussion, and every issue it refers to or
+   depends on (`depend list`). If one of them decides one of the owner's decisions (see Rules), do not release it: open
+   a separate question as a `human` issue, with the template, `depend add` it to this issue, label this issue
+   `status:blocked` and remove `status:triage` if it has it. Otherwise release it: `fj -H forge.offworld.nexus issue -R
+   origin edit N labels -a status:ready`, and add `-r status:triage` only when it has that label. The item names the
+   earliest open milestone that still has an unreleased issue: release what it names, and nothing of a later milestone.
+8. **`unblocked:`** Read what the blockers settled, update the issue if needed, and relabel it `status:ready`.
+9. **`plan:`** Split the epic into task issues with the template. Link them with `depend add`, label them `status:ready`
+   and with their area, then label the epic `status:active` and list them in a comment. The epic is released, by the
+   owner or by you from an open milestone, so its tasks need no second release. Ask first if a decision is missing.
+10. **`ready:`** In milestone order: the earliest milestone first, then the lowest number, and an issue in no milestone
+   after those. The items come in that order. Admit while a lane is free:
    1. `flocon_read` the issue. If its Goal or Acceptance is missing or ambiguous, write them if the answer is in the
       repository; otherwise ask (see "Asking the owner").
    2. `git -C <root> worktree add -b <n>-<slug> .worktrees/<n>-<slug> origin/develop`
@@ -114,8 +121,15 @@ Never work on an issue labelled `human`, and never close one the owner has not a
   through an implementer.
 - **Everything you publish** carries `<!-- agent -->` on a line of its own, and is written for the public: no machine
   path, no private name, no log that shows either.
-- **Release is the owner's.** Your own findings start as `status:triage`. You label `status:ready` only the tasks of an
-  epic the owner released, and issues that come back from `status:blocked`.
+- **Release follows the milestones.** You release the issues of open milestones yourself (item `release:`), earliest
+  milestone first. Issues in no open milestone are the owner's to release. You also label `status:ready` the tasks of a
+  released epic, and issues that come back from `status:blocked`.
+- **The owner alone decides** the image format (and compression inside images), a change of licence, a stable release,
+  a tag, and anything labelled `human`. An issue that decides one of these is never released: its question goes to the
+  owner as a separate `human` issue that it depends on, and the issue waits as `status:blocked`. Do not label the issue
+  itself `human`.
+- **Your own findings** start as `status:triage`. A follow-up that belongs to an open milestone is created with that
+  milestone, and the `release:` item releases it.
 - **Approval is the owner's.** Never write an approval. When a PR needs one, its body says so and gives the head sha.
 - **Data integrity beats performance.** A change that weakens durability or a conformance test to improve a number is a
   `FIX`, whatever the report says.

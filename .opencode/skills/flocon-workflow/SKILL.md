@@ -45,7 +45,7 @@ One issue is one worktree, one branch and one PR.
 | -- | -- |
 | `kind:task`, `kind:bug` | One reviewed change |
 | `kind:epic` | Groups tasks. It is planned, never implemented |
-| `status:triage` | Proposed. Only the owner releases it |
+| `status:triage` | Proposed. Released by the owner, or by the conductor once it is in an open milestone |
 | `status:ready` | Released |
 | `status:active` | Work is in progress |
 | `status:review` | Its PR is open |
@@ -53,8 +53,18 @@ One issue is one worktree, one branch and one PR.
 | `human` | Meant for a human. No agent works on it, removes the label, or closes it unless it is an agent's question that was answered |
 | `needs-approval` | On a PR: an approver must approve its head. No agent removes it |
 
+**Release.** The conductor releases the issues of open milestones itself, one milestone at a time, earliest first: a dated
+milestone by its date, then the undated ones by creation. It labels `status:ready` (and removes `status:triage` when the
+issue has it) every open issue by a trusted author that is not `human`, has no status yet or only `status:triage`, and
+belongs to that milestone. Before it releases one, it reads the issue, its discussion and the issues it refers to or
+depends on. Issues outside an open milestone are released by the owner. The owner alone decides the image format (and
+compression inside images), a change of licence, a stable release and a tag. An issue that decides one of them is not
+released: its question goes to the owner as a separate `human` issue that the issue depends on, and the issue is labelled
+`status:blocked`. The issue itself is never labelled `human`.
+
 **Admission.** An open issue by a trusted author, labelled `status:ready` and not `human`, whose blockers are all closed,
-starts when a lane is free.
+starts when a lane is free. Released issues start in milestone order: the earliest milestone first, then by number, and
+an issue in no milestone after those.
 
 **A question to the owner** is an issue labelled `human` that blocks what waits for it. An owner's comment is the answer.
 
@@ -81,6 +91,8 @@ Reading, for every role:
 - `flocon_read` with a number: an issue or a PR and its discussion, strangers left out.
 - `flocon_status`: lanes, open issues and PRs, and what each one waits on.
 - `flocon_human`: what waits on the owner.
+- `.opencode/bin/forge-api /repos/OffworldNexus/flocon/milestones`: the milestones, with their ids, titles, states and
+  due dates. The board says which milestone each issue belongs to.
 
 `fj issue view`, `fj issue search` and the matching API paths are refused, because they show strangers' text.
 
@@ -88,9 +100,10 @@ Writing, for the conductor. One command per call, alone on its line, with bodies
 `<root>/.opencode/state/`. `F` stands for the absolute path of such a file.
 
 ```bash
-# Issues. fj create sets no label: label the new issue next.
-fj -H forge.offworld.nexus issue -R origin create --body-file F "<title>"
+# Issues. fj create sets no label: label the new issue next. --milestone takes the id from the milestones list.
+fj -H forge.offworld.nexus issue -R origin create --body-file F --milestone 13 "<title>"
 fj -H forge.offworld.nexus issue -R origin edit 12 labels -a kind:task -a status:ready -a area:engine
+fj -H forge.offworld.nexus issue -R origin edit 12 labels -a status:ready -r status:triage       # release; -r only if it has triage
 fj -H forge.offworld.nexus issue -R origin edit 12 labels -a status:active -r status:ready
 fj -H forge.offworld.nexus issue -R origin edit 12 body "$(cat F)"       # to tick a step: write the whole body to F
 fj -H forge.offworld.nexus issue -R origin comment 12 --body-file F

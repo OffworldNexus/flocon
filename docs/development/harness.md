@@ -14,8 +14,10 @@ sequenceDiagram
   participant C as Conductor
   participant I as Implementer
   participant R as Reviewer
-  O->>F: labels an issue status:ready
+  O->>F: labels an issue status:ready, when it is in no open milestone
   A->>F: reads the forge, less often while nothing changes
+  A->>C: release:#n, an issue of the earliest open milestone
+  C->>F: labels it status:ready
   A->>C: ready:#n
   loop each step
     C->>I: brief, in the issue's worktree
@@ -57,10 +59,16 @@ Pressing Esc in the conductor's session silences the autopilot until the next me
 
 ## What the owner does
 
-- **Release:** label an issue `status:ready`. Releasing an epic releases the tasks it is split into.
+- **Release:** label an issue `status:ready` when it is in no open milestone. The conductor releases the issues of an open
+  milestone itself, earliest milestone first: a dated milestone by its date, then the undated ones by creation. Before it
+  releases an issue, it reads the issue, its discussion and the issues it refers to or depends on. Releasing an epic releases the tasks it is split into.
+  Released issues start in the same order: earliest milestone first, then by number, an issue in no milestone last.
 - **Answer:** comment on an issue labelled `human`.
 - **Approve:** comment `/approve <full head sha>` on a pull request that needs it.
-- **Keep for a human:** label anything `human`, and no agent touches it.
+- **Keep for a human:** label anything `human`, and no agent touches it. The owner alone decides the image format (and
+  compression inside images), a change of licence, a stable release and a tag. An issue that decides one of them is never
+  released: its question goes to the owner as a separate `human` issue that the issue depends on, and the issue waits as
+  `status:blocked`.
 
 ## What is enforced in code
 
