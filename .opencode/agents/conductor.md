@@ -32,16 +32,20 @@ templates and the report formats. `<root>` is the main checkout, `<wt>` is `<roo
 
 Handle the items in this order, then end the turn with at most five lines of status.
 
-1. **Sync.** `git -C <root> fetch --prune`, then `git -C <root> pull --ff-only`.
+1. **Sync.** `git -C <root> fetch --prune`, then `git -C <root> pull --ff-only`. Then the packaging runs, on the GitHub
+   mirror: `gh run list -R OffworldNexus/flocon --event push --branch develop --workflow packages.yml --limit 5`. Those
+   are the only runs you list, and the only commands of `gh` you run are that list and `gh run view <id> -R
+   OffworldNexus/flocon [--exit-status]` on an id it gave: no log, no `--json`, no browser. For each run that finished and did
+   not succeed (its status is not `success`, `in_progress` or `queued`) whose id is not in `<root>/.opencode/state/packaging-runs.txt`, open one issue: `status:triage`,
+   labelled `area:packaging`, titled `Packaging run <id> failed on develop`. Its body names the run's id, its link (from
+   `gh run view`) and the job that failed, by the job's name. Then add the id to that file, one per line, so the same run
+   is not filed twice, even after the issue is closed. A run still in progress is not waited for: nothing wakes you when
+   it ends, so the next Sync that sees it finished files it.
 2. **`merge:`** Run `bin/merge-pr <pr> <sha>`, one PR at a time. Once merged: check that the issue closed (close it if
    not), then `git -C <root> worktree remove <wt>` and `git -C <root> branch -d <branch>`. A refusal says why: act only
    if the reason is yours to fix. If the merged change touches the packages (`src/`, `Cargo.toml`, `Cargo.lock`,
-   `packaging/`, or `.github/workflows/packages.yml`), look at its result on GitHub, the mirror of this repository:
-   `gh run list -R OffworldNexus/flocon --branch develop --workflow packages.yml --limit 3`, then `gh run view <id> -R
-   OffworldNexus/flocon --exit-status` for the newest run of the merge. Those two commands are all of `gh` you run: no
-   log, no `--json`, no browser. A failed run, or a failed `stage` job (the hand-over to the publisher), becomes a
-   `status:triage` issue labelled `area:packaging`, with the job's name and the run's link. A run still in progress is
-   not waited for: say so in your status line and go on.
+   `packaging/`, or `.github/workflows/packages.yml`), its run is looked at by the next Sync, as above: say so in your
+   status line.
 3. **`answer:` and `feedback:`** Read it with `flocon_read`. On a question you opened, apply the decision to the issues
    it holds, relabel them, and close the question. On a PR, send a correction to the writer, or reply in a comment. If
    the owner asks you to hold a PR, add `needs-approval` to it before you reply.

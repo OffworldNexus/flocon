@@ -90,8 +90,11 @@ Its tests are the detailed list.
   `needs-approval`. No agent can write the approval.
 - **Lanes.** At most two writers and two reviewers, one writer per worktree, never a writer and a reviewer in the same
   one. A worktree's writer is resumed, not replaced, except to climb the model ladder.
-- **GitHub.** It only mirrors this repository. The conductor reads its packaging runs with `gh run list` and `gh run view`,
-  pinned to the repository, never a log. No other `gh` command runs for any role, and gh's credentials are not read.
+- **GitHub.** It only mirrors this repository. The conductor reads the runs of the packaging workflow on `develop`, with
+  `gh run list` filtered to `--event push --branch develop --workflow packages.yml`, and `gh run view` on an id from that
+  list. A fork's pull request runs are never listed: they show a stranger's text. It files a failed run as a
+  `status:triage` issue, once. Never a log, and no other `gh` command runs for any role. Shells are read as typed: a
+  `bash -c` string is judged as its own command, and one with a variable is refused. gh's credentials are not read.
 - **History and secrets.** No rewriting, no force push, no push to `develop` or `main`, no reading of tokens or `.env`.
 - **The machine.** No waiting, no bare `cargo` build, no `docker` prune, no container that is not named `flocon-*`.
 

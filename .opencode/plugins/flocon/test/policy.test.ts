@@ -236,6 +236,25 @@ describe("a milestone is set by the conductor, through forge-milestone, on a tru
     }
   })
 
+  test("the call cannot be wrapped: through bash, a quoted path, or a shell string; a variable in one is not judged", () => {
+    for (const agent of ALL) {
+      refused(shell(agent, "bash .opencode/bin/forge-milestone 40 13"), /forge-milestone takes/)
+      refused(shell(agent, "sh -x .opencode/bin/forge-milestone 40 13"), /forge-milestone takes/)
+      refused(shell(agent, "bash -c '.opencode/bin/forge-milestone 40 13'"), /forge-milestone takes/)
+      refused(shell(agent, "bash -lc 'fj -H forge.offworld.nexus pr -R origin merge 4 -M merge'"), /Run one plain fj command/)
+      refused(shell(agent, `bash -c "$CMD"`), /written out/)
+    }
+    refused(shell("implementer", '".opencode/bin/forge-milestone" 40 13'), /Only the conductor writes to the forge/)
+    refused(shell("reviewer", "bash .opencode/bin/forge-milestone 40 13"), /forge-milestone takes/)
+    allowed(shell("conductor", '".opencode/bin/forge-milestone" 40 13'))
+  })
+
+  test("reading the script, and staging it, are still allowed", () => {
+    allowed(shell("implementer", "cat .opencode/bin/forge-milestone"))
+    allowed(shell("reviewer", "bash -c 'cat .opencode/bin/forge-milestone'"))
+    allowed(shell("conductor", `git -C ${WT} add .opencode/bin/forge-milestone`))
+  })
+
   test("fj issue create takes no milestone: the installed fj drops it without an error", () => {
     refused(shell("conductor", `fj -H forge.offworld.nexus issue -R origin create --body-file ${STATE}/ok.md --milestone 13 "Follow-up"`), /Allowed/)
   })
@@ -246,12 +265,14 @@ describe("GitHub is a mirror: the conductor reads its packaging runs, and nothin
   /** The harness's other roles: OpenCode's own `explore` and `build` sessions are not the harness's to restrict. */
   const OTHER_ROLES = ["implementer", "expert", "reviewer"]
 
-  test("the conductor lists and views runs of this repository, pinned to it", () => {
+  /** The list is only the develop pushes of the packaging workflow: a fork's pull_request run shows a stranger's title. */
+  const LIST = `gh run list ${REPO_ARG} --event push --branch develop --workflow packages.yml`
+
+  test("the conductor lists the develop pushes of the packaging workflow, pinned to this repository", () => {
     for (const command of [
-      `gh run list ${REPO_ARG} --branch develop --workflow packages.yml --limit 5`,
-      `gh run list --repo OffworldNexus/flocon -L 3`,
-      `gh run list --repo=OffworldNexus/flocon --branch=develop`,
-      `gh run list ${REPO_ARG} -b develop`,
+      `${LIST} --limit 5`,
+      `gh run list --repo OffworldNexus/flocon -e push -b develop -w packages.yml -L 3`,
+      `gh run list --repo=OffworldNexus/flocon --event=push --branch=develop --workflow=packages.yml`,
       `gh run view 1234 ${REPO_ARG}`,
       `gh run view 1234 --repo OffworldNexus/flocon --exit-status`,
       `gh run view ${REPO_ARG} 1234`,
@@ -301,8 +322,40 @@ describe("GitHub is a mirror: the conductor reads its packaging runs, and nothin
     refused(shell("conductor", `env GH_TOKEN=x gh run list ${REPO_ARG}`), /credentials/)
   })
 
+  test("a list that is not filtered to develop pushes of the packaging workflow is refused: a fork's run shows a stranger's text", () => {
+    for (const command of [
+      `gh run list ${REPO_ARG}`,
+      `gh run list ${REPO_ARG} --limit 5`,
+      `gh run list ${REPO_ARG} --branch develop --workflow packages.yml`,
+      `gh run list ${REPO_ARG} --event push --workflow packages.yml`,
+      `gh run list ${REPO_ARG} --event push --branch develop`,
+      `gh run list ${REPO_ARG} --event pull_request --branch develop --workflow packages.yml`,
+      `gh run list ${REPO_ARG} -e pull_request -b develop -w packages.yml`,
+      `gh run list ${REPO_ARG} --event push --branch main --workflow packages.yml`,
+      `gh run list ${REPO_ARG} --event push --branch develop --workflow docs.yml`,
+      `gh run list ${REPO_ARG} --event push --branch develop --workflow packages.yml --event pull_request`,
+      `gh run list ${REPO_ARG} --event push --branch develop --workflow packages.yml --branch main`,
+    ]) refused(shell("conductor", command), /mirrors/)
+  })
+
+  test("gh cannot be called another way: through a shell, a conditional, quotes or a backslash", () => {
+    for (const command of [
+      `bash -lc 'gh run list ${LIST.slice("gh run list ".length)}'`,
+      `sh -c "gh run view 1 ${REPO_ARG}"`,
+      `if gh run list ${REPO_ARG} --event push --branch develop --workflow packages.yml; then echo ok; fi`,
+      `while gh run view 1 ${REPO_ARG}; do :; done`,
+      `"gh" auth token`,
+      `'gh' run list ${REPO_ARG}`,
+      `\\gh auth token`,
+      `"gh" run view 1 ${REPO_ARG} --log`,
+      `eval "gh auth token"`,
+    ]) refused(shell("conductor", command), /mirrors|eval/)
+    for (const command of [`bash -lc 'gh auth token'`, `if gh auth token; then :; fi`, `"gh" auth token`, `sh -c "gh pr list"`]) for (const agent of OTHER_ROLES) refused(shell(agent, command), /mirrors/)
+    refused(shell("reviewer", `bash -c "gh auth token"`), /mirrors/)
+  })
+
   test("every other role is refused every gh command, the allowed ones included", () => {
-    for (const agent of OTHER_ROLES) refused(shell(agent, `gh run list ${REPO_ARG}`), /mirrors/)
+    for (const agent of OTHER_ROLES) refused(shell(agent, LIST), /mirrors/)
     for (const agent of OTHER_ROLES) refused(shell(agent, `gh run view 1 ${REPO_ARG} --exit-status`), /mirrors/)
   })
 

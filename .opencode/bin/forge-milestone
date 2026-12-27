@@ -15,3 +15,6 @@ if [[ "$status" -ge 300 ]]; then
   echo "forge-milestone: HTTP $status" >&2
   exit 1
 fi
+# A success that does not say so is no success: the issue must come back with the milestone asked for.
+jq -e --argjson id "$2" '.milestone.id == $id' <<<"$body" >/dev/null 2>&1 ||
+  { echo "forge-milestone: the forge did not give issue $1 milestone $2" >&2; exit 1; }

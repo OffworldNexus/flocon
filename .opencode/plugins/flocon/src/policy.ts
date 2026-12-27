@@ -17,7 +17,7 @@ import { BASE_BRANCH, CONDUCTOR, FORGE_HOST, PROTECTED_BRANCHES, READERS, WRITER
 import { dispatch, inside, type WorktreeOwner } from "./dispatch.ts"
 import { githubRead, mentionsGh } from "./github.ts"
 import { type ForgeCommand, forgeCommand, judgeWrite, type Target } from "./forge-command.ts"
-import { type Git, isReadOnly, parseGit, segments, UNRESOLVED, waits } from "./shell.ts"
+import { type Git, isReadOnly, isShellC, parseGit, segments, UNRESOLVED, waits } from "./shell.ts"
 
 export interface Call {
   tool: string
@@ -125,6 +125,8 @@ function universal(call: Call, command: string | undefined, forge: ForgeCommand 
 function universalSegment(segment: string, call: Call, facts: Facts): Reason {
   const [program = "", ...args] = segment.split(/\s+/).map((w) => w.replace(/^["']|["']$/g, ""))
   const name = basename(program)
+  if (name === "eval") return "eval runs a string that nobody reads here: write the command out."
+  if (isShellC(segment)) return "A shell's -c string is judged only when it is written out: no variable, escape or substitution in it."
   if (/^python[\d.]*$/.test(name) || /^pip[\d.]*$/.test(name)) return "Run Python through `uv run`, never bare python or pip."
   if (name === "opencode" || name === "claude") return "Agents do not start other agent sessions; dispatch through the subagent tool."
   if (name === "forge-merge") return "The merge call runs only inside bin/merge-pr, after its checks."
@@ -214,7 +216,7 @@ function role(call: Call, command: string | undefined, forge: ForgeCommand | und
     if (parts.some((s) => HEAVY_CARGO.test(s))) return "This machine is shared: run builds, tests and benchmarks through `bin/heavy`, for example `bin/heavy cargo test`."
     if (mentionsGh(command, parts) && !(agent === CONDUCTOR && githubRead(command))) {
       return agent === CONDUCTOR
-        ? "GitHub only mirrors this repository. The conductor reads its packaging runs and nothing else: `gh run list -R OffworldNexus/flocon` or `gh run view <id> -R OffworldNexus/flocon`, with no log, no browser and no other option."
+        ? "GitHub only mirrors this repository. The conductor reads its packaging runs and nothing else: `gh run list -R OffworldNexus/flocon --event push --branch develop --workflow packages.yml`, then `gh run view <id> -R OffworldNexus/flocon` on an id from that list, with no log, no browser and no other option."
         : "GitHub only mirrors this repository. Issues, PRs and checks are on the forge."
     }
   }

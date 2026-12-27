@@ -92,12 +92,22 @@ describe("forge-merge", () => {
 
 describe("forge-milestone", () => {
   const forgeMilestone = join(REPO, ".opencode/bin/forge-milestone")
+  const SET = '{"milestone":{"id":13}}\\n200'
+
   test("sets the milestone of an issue with one PATCH, and reports a refusal", async () => {
-    const s = forge(STALE, "\\n200")
+    const s = forge(STALE, SET)
     expect((await s.run([forgeMilestone, "12", "13"])).code).toBe(0)
-    expect(s.log("argv.log")[0]).toContain("-X PATCH -H Content-Type: application/json --data-binary {\"milestone\":13}")
+    expect(s.log("argv.log")[0]).toContain('-X PATCH -H Content-Type: application/json --data-binary {"milestone":13}')
     expect(s.log("argv.log")[0]).toContain("/repos/OffworldNexus/flocon/issues/12")
     expect((await forge(STALE, "{}\\n404").run([forgeMilestone, "12", "13"])).code).toBe(1)
+  })
+
+  test("the forge must answer with the milestone asked for: a success without it is a failure", async () => {
+    const other = await forge(STALE, '{"milestone":{"id":14}}\\n200').run([forgeMilestone, "12", "13"])
+    expect(other.code).toBe(1)
+    expect(other.stderr).toContain("milestone 13")
+    expect((await forge(STALE, '{"milestone":null}\\n200').run([forgeMilestone, "12", "13"])).code).toBe(1)
+    expect((await forge(STALE, '{"ok":true}\\n200').run([forgeMilestone, "12", "13"])).code).toBe(1)
   })
 
   test("takes exactly two positive numbers, before any request", async () => {
