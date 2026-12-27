@@ -12,5 +12,5 @@ The first packaged version, rewritten from the prototype.
 - **Packages** for Debian, Ubuntu, Fedora, Rocky Linux, openSUSE, Alpine and Arch Linux, and a static binary.
 - **Licence:** Apache 2.0, instead of WTFPL.
 
-**Known limits:** heavy random writes in large files are slow, and can block other writes for most of a second.
-Images made by the prototype cannot be opened. The image format may change again before 1.0.
+**Known limits:** heavy random writes in large files are slow. On a slow disk, they can block other writes for several
+seconds (#5). Images made by the prototype cannot be opened. The image format may change again before 1.0.
