@@ -3,9 +3,14 @@
 //! of Flocon, and the daemon is killed with SIGKILL before the image is read again.
 //!
 //! The disk is a tmpfs of 96 MiB, mounted in a private user and mount namespace
-//! (`unshare`), so that the shared disk of the machine never fills up. These tests
-//! need `unshare` with user namespaces, and `/dev/fuse`: they fail when those are
-//! missing, they do not skip.
+//! (`unshare`), so that the shared disk of the machine never fills up.
+//!
+//! These tests are `#[ignore]`d, because they need a user namespace, a mount and
+//! `/dev/fuse`, which CI's unprivileged job does not get (and must not: the
+//! repository is public). `cargo test` lists them as ignored, with the reason.
+//! `tests/conformance/run` runs them with `--ignored` in its container, against the
+//! release binary, and fails if any of them fails. Where that is run, every change
+//! to `src/` goes through it.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -35,7 +40,7 @@ fn on_small_disk(test: &str, body: fn(&Path)) {
         Path::new("/dev/fuse").exists(),
         "these tests mount Flocon: /dev/fuse is needed"
     );
-    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let out = Command::new("unshare")
         .args([
             "-Urm",
@@ -233,8 +238,17 @@ fn path(p: &Path) -> &str {
     p.to_str().unwrap()
 }
 
+/// The binary under test: the release build that `tests/conformance/run` names with
+/// `FLOCON_BIN`, or else this build's.
+fn flocon_bin() -> PathBuf {
+    std::env::var_os("FLOCON_BIN").map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_flocon")),
+        PathBuf::from,
+    )
+}
+
 fn flocon(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_flocon"))
+    Command::new(flocon_bin())
         .args(["--log-level", "warn"])
         .args(args)
         .output()
@@ -300,6 +314,7 @@ fn assert_cut_to_synced(mount: &Mount, synced: usize) {
 /// The disk fills before the program writes. Every write is refused, the fsync
 /// reports ENOSPC, and what was fsynced before survives a crash.
 #[test]
+#[ignore = "needs a user namespace, a mount and /dev/fuse: run by tests/conformance/run"]
 fn margin_is_reported_by_fsync() {
     on_small_disk("margin_is_reported_by_fsync", |dir| {
         let mount = Mount::new(dir);
@@ -332,6 +347,7 @@ fn margin_is_reported_by_fsync() {
 /// for that reason. The programs of the kernel only see it, through FUSE, where
 /// the kernel may report it first.
 #[test]
+#[ignore = "needs a user namespace and a small disk: run by tests/conformance/run"]
 fn store_reports_enospc_once_a_commit_fails_for_space() {
     on_small_disk(
         "store_reports_enospc_once_a_commit_fails_for_space",
@@ -375,6 +391,7 @@ fn store_reports_enospc_once_a_commit_fails_for_space() {
 /// that does not exist gives ENOSPC, which only a stopped store does. What was
 /// fsynced before survives.
 #[test]
+#[ignore = "needs a user namespace, a mount and /dev/fuse: run by tests/conformance/run"]
 fn commit_for_space_reports_enospc() {
     on_small_disk("commit_for_space_reports_enospc", |dir| {
         let mount = Mount::new(dir);
@@ -410,6 +427,7 @@ fn commit_for_space_reports_enospc() {
 /// Writes that Flocon refuses are not lost silently when the file is closed without
 /// an fsync: `close` sends the data the kernel still holds, and gets the refusal.
 #[test]
+#[ignore = "needs a user namespace, a mount and /dev/fuse: run by tests/conformance/run"]
 fn close_reports_a_refused_write() {
     on_small_disk("close_reports_a_refused_write", |dir| {
         let mount = Mount::new(dir);
@@ -437,6 +455,7 @@ fn close_reports_a_refused_write() {
 /// cannot know it: it returns success, and the data is gone after a crash. The
 /// failure shows only to the operations that come after it.
 #[test]
+#[ignore = "needs a user namespace, a mount and /dev/fuse: run by tests/conformance/run"]
 fn close_is_ok_when_the_commit_fails_later() {
     on_small_disk("close_is_ok_when_the_commit_fails_later", |dir| {
         let mount = Mount::new(dir);

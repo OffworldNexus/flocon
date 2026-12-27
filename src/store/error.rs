@@ -1,7 +1,9 @@
 //! Errors of the store: either an answer (an errno the caller expects), or the
 //! database failing.
 
+use std::fmt::Display;
 use std::io;
+use std::path::Path;
 
 use rusqlite::ErrorCode;
 
@@ -15,7 +17,8 @@ pub enum Error {
     Sqlite(#[from] rusqlite::Error),
     #[error("{0}")]
     Io(#[from] io::Error),
-    /// The file is not an image this version can open.
+    /// The image cannot be opened, or is not one this version can open. The
+    /// message names the file and says why.
     #[error("{0}")]
     Image(String),
 }
@@ -38,6 +41,11 @@ impl Error {
             Error::Sqlite(_) | Error::Image(_) => libc::EIO,
         }
     }
+}
+
+/// An image that cannot be opened, named, with the reason.
+pub fn cannot_open(path: &Path, why: impl Display) -> Error {
+    Error::Image(format!("cannot open {}: {why}", path.display()))
 }
 
 impl From<Error> for io::Error {

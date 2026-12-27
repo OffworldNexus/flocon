@@ -57,6 +57,11 @@ is lost.
 Flocon writes its messages to standard error. With `--daemonize` that is `/dev/null`, so the "the filesystem stops" message
 is lost: start `flocon mount` without `--daemonize` to see it.
 
+These behaviours are tested in `tests/full_disk.rs`, on a 96 MiB tmpfs in a private namespace. Those tests need a user
+namespace, a mount and `/dev/fuse`, which the CI job does not get, so `cargo test` lists them as ignored, with the
+reason. `tests/conformance/run` runs them with `--ignored`, in its container, against the release binary, and fails if
+any of them fails.
+
 After an `fsync` returned an error, the data written since the last successful `fsync` is lost. Write it again. Calling
 `fsync` on the file again, or on a new open of it, may return success: the kernel has already dropped what it could not
 write.

@@ -7,6 +7,8 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# The compiles and the containers are heavy: run them through bin/heavy, which takes the shared lock.
+[[ "${FLOCON_HEAVY_HELD:-}" == 1 ]] || exec "$root/bin/heavy" "$0" "$@"
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/flocon/packaging"
 dist="$root/dist"
 cd "$root"
@@ -57,6 +59,22 @@ for libc in gnu musl; do
     sh -c 'cargo clean --release --workspace --locked && exec cargo build --release --locked'
 done
 
+# The licence texts of each binary: its crates (from the same Cargo.lock), then the Rust standard library and what else
+# the static musl binary links (packaging/notices.sh). Every package and the tarball ship them.
+# cargo about is a glibc program: it runs in the glibc image only. The musl image adds its own notices.
+image=rust:$rust-bullseye
+toolchain="$(docker run --rm "$image" rustup show active-toolchain | cut -d' ' -f1)"
+in_docker --cpus "${FLOCON_BUILD_CPUS:-2}" --cpu-shares 128 -e RUSTUP_TOOLCHAIN="$toolchain" -e CARGO_HOME=/cache/cargo \
+  "$image" sh -eu -c '
+    mkdir -p /cache/notices
+    cargo install --locked --version =0.9.3 --features cli --root /cache/about cargo-about >/dev/null
+    /cache/about/bin/cargo-about generate --locked --fail --config packaging/about.toml -o /cache/notices/crates.txt packaging/notices.hbs
+    sh packaging/notices.sh gnu
+  '
+image=rust:$rust-alpine
+toolchain="$(docker run --rm "$image" rustup show active-toolchain | cut -d' ' -f1)"
+in_docker --cpus "${FLOCON_BUILD_CPUS:-2}" --cpu-shares 128 -e RUSTUP_TOOLCHAIN="$toolchain" "$image" sh -eu packaging/notices.sh musl
+
 package() { # <format> <libc> <version> <release>
   in_docker -v "$dist:/out" -e ARCH=$arch -e LIBC="$2" -e VERSION="$3" -e RELEASE="$4" \
     $nfpm package --config packaging/nfpm.yaml --packager "$1" --target /out/
@@ -68,5 +86,5 @@ package apk musl "$apk_version" 0
 
 name="flocon-$version-$machine-linux"
 tar --owner=0 --group=0 --numeric-owner --transform "s,^,$name/," -czf "$dist/$name.tar.gz" \
-  LICENSE README.md -C "$cache/musl/release" flocon
+  LICENSE README.md -C "$cache/musl/release" flocon -C "$cache/notices/musl" THIRD-PARTY-LICENSES.txt
 ls -l "$dist"
