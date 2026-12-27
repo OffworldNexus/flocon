@@ -8,7 +8,8 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 image="${1:?usage: packaging/test-install <docker image> | tarball}"
 user=flocon
 case "$image" in
-  debian:* | ubuntu:*) install='apt-get update -qq && apt-get install -y -qq /dist/*.deb >/dev/null' ;;
+  # No recommends: what the package needs must come with it, not depend on the defaults of apt.
+  debian:* | ubuntu:*) install='apt-get update -qq && apt-get install -y -qq --no-install-recommends /dist/*.deb >/dev/null' ;;
   fedora:* | rockylinux:*) install='dnf -y -q install /dist/*.rpm' ;;
   opensuse/*) install='zypper -nq --gpg-auto-import-keys install --allow-unsigned-rpm /dist/*.rpm' ;;
   alpine:*) install='apk add -q --allow-untrusted /dist/*.apk' ;;
