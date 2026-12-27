@@ -67,8 +67,11 @@ Serves the image to virtual machines as a virtio-fs device. Flocon creates the U
 hypervisor to connect to it. It serves one machine after another. When a machine leaves, Flocon syncs what it wrote, and
 waits for the next one.
 
-`SOCKET` must not be a file you need: Flocon removes whatever is at that path before it creates the socket. Give it a path
-of its own. A signal (`SIGINT`, `SIGTERM` or `SIGHUP`) stops Flocon, and it removes the socket when it stops.
+Nothing may be at `SOCKET`, or only a socket. A socket there is replaced, even if another program still listens on it.
+Anything else, such as a file, a link or the image itself, is refused and left as it is, and the command stops with an
+error. Put the socket in a directory that only you can write to, such as `/run/user/$UID`.
+
+A signal (`SIGINT`, `SIGTERM` or `SIGHUP`) stops Flocon, and it removes the socket when it stops.
 
 | Argument or option | Default | Meaning |
 | --- | --- | --- |

@@ -9,53 +9,72 @@ Linux 9, Fedora, openSUSE Tumbleweed, Alpine and Arch Linux.
 
 ## Packages
 
-This script detects your distribution, then adds the Offworld Nexus repository of pre-releases and its key:
+A script detects your distribution, then adds the Offworld Nexus repository of pre-releases and its key. After that, your
+package manager installs `flocon`.
 
-```bash
-curl -fsSL https://offworld-nexus.app/install.sh | sudo sh -s -- --channel nightly
-```
-
-With `--dry-run` at the end, it only prints what it would change, and with `--uninstall` it reverts it. Then:
+The commands of this page use `sudo`. In a root shell, or on a system without `sudo`, run them as root without it.
 
 === "Debian, Ubuntu"
 
     ```bash
+    sudo apt update
+    sudo apt install ca-certificates curl
+    curl -fsSL https://offworld-nexus.app/install.sh | sudo sh -s -- --channel nightly
     sudo apt install flocon
     ```
 
 === "Fedora, Rocky"
 
     ```bash
+    curl -fsSL https://offworld-nexus.app/install.sh | sudo sh -s -- --channel nightly
     sudo dnf install flocon
     ```
 
 === "openSUSE"
 
     ```bash
-    sudo zypper install flocon
+    curl -fsSL https://offworld-nexus.app/install.sh | sudo sh -s -- --channel nightly
+    sudo zypper install flocon fuse3
     ```
+
+    `fuse3` has `fusermount3`, which you need to mount without being root. openSUSE does not always install it with
+    `flocon`.
 
 === "Alpine"
 
     ```bash
-    sudo apk add flocon
+    url=$(wget -qO- https://dl.offworld-nexus.app/index.json |
+      grep -o "https://apk[^\"]*/flocon_[^\"]*_$(uname -m)\.apk" | head -n 1)
+    wget -O flocon.apk "$url"
+    sudo apk update
+    sudo apk add --allow-untrusted ./flocon.apk
     ```
+
+    The Alpine repository does not work yet: `apk add flocon` fails with `package mentioned in index not found`. These
+    commands install the newest package file instead. It is not signed by itself, hence `--allow-untrusted`, and it does
+    not update by itself: run them again for a newer one.
 
 === "Arch"
 
     ```bash
-    sudo pacman -S flocon
+    curl -fsSL https://offworld-nexus.app/install.sh | sudo sh -s -- --channel nightly
+    sudo pacman -Syu flocon
     ```
 
-Updates then come with those of your system.
+Except on Alpine, updates then come with those of your system.
+
+With `--dry-run` at the end of the script's line, it only prints what it would change. With `--uninstall`, it removes the
+repository again, and leaves the installed packages.
 
 ## Add the repository by hand
 
-If you prefer not to run the script:
+If you prefer not to run the script (for Alpine, see above):
 
 === "Debian, Ubuntu"
 
     ```bash
+    sudo apt update
+    sudo apt install ca-certificates curl
     sudo install -d -m 0755 /etc/apt/keyrings
     sudo curl -fsSL https://apt.offworld-nexus.app/keyring.gpg \
       -o /etc/apt/keyrings/offworld-nexus.gpg
@@ -85,19 +104,33 @@ If you prefer not to run the script:
     sudo dnf install flocon
     ```
 
-=== "Alpine"
+=== "openSUSE"
 
     ```bash
-    sudo wget -O /etc/apk/keys/packages@offworld.nexus.rsa.pub \
-      https://apk.offworld-nexus.app/packages@offworld.nexus.rsa.pub
-    echo "https://apk.offworld-nexus.app/nightly" | sudo sh -c 'cat >>/etc/apk/repositories'
-    sudo apk update
-    sudo apk add flocon
+    curl -fsSL https://rpm.offworld-nexus.app/gpg.key -o offworld-nexus.key
+    sudo rpm --import offworld-nexus.key
+    sudo cp /dev/stdin /etc/zypp/repos.d/offworld-nexus.repo <<'END'
+    [offworld-nexus-nightly]
+    name=Offworld Nexus (Nightly)
+    baseurl=https://rpm.offworld-nexus.app/nightly/$basearch/
+    enabled=1
+    autorefresh=1
+    type=rpm-md
+    gpgcheck=1
+    repo_gpgcheck=1
+    gpgkey=https://rpm.offworld-nexus.app/gpg.key
+    END
+    sudo zypper refresh
+    sudo zypper install flocon fuse3
     ```
+
+    `fuse3` has `fusermount3`, which you need to mount without being root. openSUSE does not always install it with
+    `flocon`.
 
 === "Arch"
 
     ```bash
+    sudo pacman-key --init
     curl -fsSL https://arch.offworld-nexus.app/gpg.key | sudo pacman-key --add -
     sudo pacman-key --lsign-key E9DD32C63321505EBBCF86386E08120B3306C720
     sudo sh -c 'cat >>/etc/pacman.conf' <<'END'
@@ -110,8 +143,15 @@ If you prefer not to run the script:
 
 ## Any other distribution
 
-The archives on [dl.offworld-nexus.app](https://dl.offworld-nexus.app/) contain one program that needs no library. Put
-`flocon` somewhere in your `PATH`.
+Each pre-release also comes as an archive with one program that needs no library. These commands download the newest one
+for your machine and put `flocon` in `/usr/local/bin`:
+
+```bash
+url=$(curl -fsSL https://dl.offworld-nexus.app/index.json |
+  grep -o "https://[^\"]*/flocon-[^\"]*-$(uname -m)-linux.tar.gz" | head -n 1)
+curl -fsSL "$url" | tar xz
+sudo install -m 0755 flocon-*/flocon /usr/local/bin/
+```
 
 To mount without being root, you also need `fusermount3`, from the package `fuse3` of your distribution.
 
