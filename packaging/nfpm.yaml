@@ -31,7 +31,8 @@ overrides:
     depends: ["libc6 (>= 2.31)", libgcc-s1]
     recommends: [fuse3]
   rpm:
-    depends: ["glibc >= 2.31", libgcc]
+    # The package that holds libgcc has another name on openSUSE: ask for the library.
+    depends: ["glibc >= 2.31", "libgcc_s.so.1()(64bit)"]
     recommends: [fuse3]
   archlinux:
     depends: [glibc, gcc-libs, fuse3]

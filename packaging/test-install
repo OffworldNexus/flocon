@@ -32,7 +32,8 @@ umount /mnt/disk
 flock /tmp/disk.flocon true
 flocon check /tmp/disk.flocon
 flocon mount --daemonize /tmp/disk.flocon /mnt/disk
-cmp /usr/bin/flocon /mnt/disk/dir/link
+# Minimal systems do not have `cmp`.
+[ "$(sha256sum </usr/bin/flocon)" = "$(sha256sum </mnt/disk/dir/link)" ]
 umount /mnt/disk
 SCRIPT
 echo "ok: $1"
