@@ -190,7 +190,19 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Test seam: the descriptor whose next `fdatasync` fails with `EIO`, or -1. The
+/// kernel cannot be made to fail a flush on demand.
+#[cfg(test)]
+static FAIL_NEXT_SYNC: AtomicI32 = AtomicI32::new(-1);
+
 fn fdatasync(file: &File) -> Result<()> {
+    #[cfg(test)]
+    if FAIL_NEXT_SYNC
+        .compare_exchange(file.as_raw_fd(), -1, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        return Err(std::io::Error::from_raw_os_error(libc::EIO).into());
+    }
     Ok(file.sync_data()?)
 }
 
@@ -510,6 +522,11 @@ impl Store {
     /// Makes the commits up to `target` survive a power cut.
     fn flush(&self, target: u64) -> Result<()> {
         let mut synced = lock(&self.synced);
+        // A flush that failed while we waited: the kernel has forgotten the pages it
+        // could not write, so trying again would succeed for lost data.
+        if self.failed.load(Ordering::Acquire) {
+            return refuse(libc::EIO);
+        }
         // Those who waited for the lock are often served by whoever held it.
         if *synced >= target {
             return Ok(());
@@ -682,5 +699,33 @@ mod tests {
         let reopened = Store::open(&path, Options::default()).unwrap();
         reopened.close().unwrap();
         drop(duplicate);
+    }
+
+    /// A flush that waits for a failed one passed its checks before the failure,
+    /// then takes the lock. The kernel forgot the pages it could not write, so a
+    /// second `fdatasync` would succeed and acknowledge lost data.
+    #[test]
+    fn a_flush_that_waits_for_a_failed_one_fails_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image");
+        create(&path, 0o755, 0, 0).unwrap();
+        let store = Store::open(&path, Options::default()).unwrap();
+        let new = New {
+            mode: libc::S_IFREG | 0o644,
+            ..New::default()
+        };
+        store.create(ROOT, b"f", &new).unwrap();
+        // What `sync` does before it flushes: a commit that is not on the disk yet.
+        let target = {
+            let mut w = store.writer().unwrap();
+            store.commit(&mut w).unwrap();
+            lock(&store.dirty).commits
+        };
+        FAIL_NEXT_SYNC.store(store.wal.as_raw_fd(), Ordering::SeqCst);
+        assert!(store.flush(target).is_err(), "the flush the disk refused");
+        match store.flush(target) {
+            Err(Error::Errno(n)) => assert_eq!(n, libc::EIO),
+            other => panic!("a flush after a failed one returned {other:?}"),
+        }
     }
 }
