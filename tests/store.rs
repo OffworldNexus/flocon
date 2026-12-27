@@ -5,7 +5,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use flocon::store::{self, Changes, Error, New, Options, ROOT, Store, check::check};
+use flocon::fuse::Fuse;
+use flocon::store::{self, Changes, Error, Ino, New, Options, ROOT, Store, check::check};
+use fuse_backend_rs::api::filesystem::{Context, FileSystem};
+use rusqlite::params;
 
 struct Image {
     _dir: tempfile::TempDir,
@@ -249,6 +252,110 @@ fn limits() {
     );
     assert_eq!(errno(store.lookup(ROOT, &[b'n'; 256])), libc::ENAMETOOLONG);
     store.create(ROOT, &[b'n'; 255], &file(0)).unwrap();
+    close(&image, &store);
+}
+
+/// Gives an inode another number, as an image used for a long time has them. The
+/// inode must have no content: its chunks would have to move with it.
+fn renumber(image: &Image, from: Ino, to: Ino) {
+    let conn = rusqlite::Connection::open(&image.path).unwrap();
+    conn.execute(
+        "update dirent set child = ?1 where child = ?2",
+        params![to as i64, from as i64],
+    )
+    .unwrap();
+    conn.execute(
+        "update inode set id = ?1 where id = ?2",
+        params![to as i64, from as i64],
+    )
+    .unwrap();
+}
+
+/// The highest number is 2^32 - 1. Once it is in use, the next file must still be
+/// created, with the lowest number that no file has.
+#[test]
+fn new_files_take_free_numbers_past_the_last_chunk_id() {
+    let image = image();
+    let store = open(&image);
+    let a = store.create(ROOT, b"a", &file(0o644)).unwrap().ino;
+    store.create(ROOT, b"b", &file(0o644)).unwrap();
+    let c = store.create(ROOT, b"c", &file(0o644)).unwrap().ino;
+    close(&image, &store);
+    let last = u32::MAX as Ino;
+    renumber(&image, c, last);
+    let store = open(&image);
+    assert_eq!(store.lookup(ROOT, b"c").unwrap().unwrap().ino, last);
+    // The number that c gave up is the lowest free one, and the highest is left alone.
+    assert_eq!(store.create(ROOT, b"d", &file(0o644)).unwrap().ino, c);
+    assert_eq!(store.create(ROOT, b"e", &file(0o644)).unwrap().ino, c + 1);
+    store.write_file(last, 0, b"last", false).unwrap();
+    let mut buf = Vec::new();
+    store.read_file(last, 0, 4, &mut buf).unwrap();
+    assert_eq!(buf, b"last");
+    // A number given back by an erased file is taken again.
+    store.unlink(ROOT, b"a").unwrap();
+    eventually("a is still there", || !store.exists(a).unwrap());
+    assert_eq!(store.create(ROOT, b"f", &file(0o644)).unwrap().ino, a);
+    close(&image, &store);
+}
+
+/// A number that was used by a file with content gives no content to the next file,
+/// not even a chunk that an erased file left behind.
+#[test]
+fn a_reused_number_brings_no_old_content() {
+    let image = image();
+    let store = open(&image);
+    let old = store.create(ROOT, b"old", &file(0o644)).unwrap().ino;
+    store.write_file(old, 0, &[9; 100_000], false).unwrap();
+    let c = store.create(ROOT, b"c", &file(0o644)).unwrap().ino;
+    close(&image, &store);
+    renumber(&image, c, u32::MAX as Ino);
+    let store = open(&image);
+    store.unlink(ROOT, b"old").unwrap();
+    eventually("old is still there", || !store.exists(old).unwrap());
+    close(&image, &store);
+    // Erasing removes the chunks with the inode. This is what a leftover would look like.
+    let conn = rusqlite::Connection::open(&image.path).unwrap();
+    conn.execute(
+        "insert into chunk values (?1, ?2)",
+        params![(old << 31) as i64, vec![9u8; 4096]],
+    )
+    .unwrap();
+    drop(conn);
+    let store = open(&image);
+    let new = store.create(ROOT, b"new", &file(0o644)).unwrap().ino;
+    assert_eq!(new, old);
+    assert_eq!(store.getattr(new).unwrap().size, 0);
+    let mut buf = Vec::new();
+    store.read_file(new, 0, 100_000, &mut buf).unwrap();
+    assert!(buf.is_empty());
+    close(&image, &store);
+}
+
+/// The kernel is told a file's generation with its number. A number given again
+/// must come with another generation, so the kernel never mistakes one file for
+/// the other.
+#[test]
+fn a_reused_number_has_another_generation() {
+    let image = image();
+    let store = open(&image);
+    let old = store.create(ROOT, b"old", &file(0o644)).unwrap().ino;
+    let c = store.create(ROOT, b"c", &file(0o644)).unwrap().ino;
+    close(&image, &store);
+    renumber(&image, c, u32::MAX as Ino);
+    let store = open(&image);
+    let fuse = Fuse(store.clone());
+    let ctx = Context::default();
+    let first = fuse.lookup(&ctx, ROOT, c"old").unwrap();
+    assert_eq!(first.inode, old);
+    fuse.forget(&ctx, first.inode, 1);
+    store.unlink(ROOT, b"old").unwrap();
+    eventually("old is still there", || !store.exists(old).unwrap());
+    store.create(ROOT, b"new", &file(0o644)).unwrap();
+    let again = fuse.lookup(&ctx, ROOT, c"new").unwrap();
+    assert_eq!(again.inode, old);
+    assert_ne!(again.generation, first.generation);
+    fuse.forget(&ctx, again.inode, 1);
     close(&image, &store);
 }
 

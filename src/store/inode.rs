@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::error::{Result, refuse};
-use super::{Ino, MAX_INO, Store, Tx, acl, data, xattr};
+use super::{CHUNK_BITS, Ino, MAX_INO, Store, Tx, acl, data, xattr};
 
 /// The file may have extended attributes. Kernels ask for some of them on every
 /// access, and this answers without a query for the many files without any.
@@ -97,14 +97,29 @@ impl Inode {
         }
     }
 
-    /// Writes a new inode. With `ino` 0 it gets the next free number, returned.
+    /// Writes a new inode. With `ino` 0 it gets the number after the highest one in
+    /// use, or the lowest free number once that one is past the last chunk id. The
+    /// number is returned.
     pub(super) fn insert(&self, tx: &Tx<'_>) -> Result<Ino> {
-        let ino = self.insert_row(tx.conn)?;
+        debug_assert_eq!(self.ino, 0);
+        // This is the hot path of every creation: it stays a single statement.
+        let mut ino = self.insert_row(tx.conn)?;
         if ino > MAX_INO {
-            // Chunk ids have no room for more. Undoing one insertion is simple.
-            tx.conn
-                .execute("delete from inode where id = ?", [ino as i64])?;
-            return refuse(libc::ENOSPC);
+            // Chunk ids have no room for this number. The row moves to the lowest
+            // free one instead. Only when every number is in use is the row removed
+            // and the creation refused: the one refusal after a change, and it needs
+            // about 4 billion inodes in the image.
+            let Some(free) = lowest_free(tx.conn)? else {
+                tx.conn
+                    .execute("delete from inode where id = ?", [ino as i64])?;
+                return refuse(libc::ENOSPC);
+            };
+            clear_leftovers(tx.conn, free)?;
+            tx.conn.execute(
+                "update inode set id = ? where id = ?",
+                [free as i64, ino as i64],
+            )?;
+            ino = free;
         }
         tx.touch(ino);
         Ok(ino)
@@ -194,6 +209,34 @@ impl Inode {
         }
         Ok(())
     }
+}
+
+/// The lowest number from 2 on that no inode has. Root is 1, and 0 asks for a
+/// number, so neither is ever free. `None` when every number up to the last chunk
+/// id is in use.
+fn lowest_free(conn: &Connection) -> Result<Option<Ino>> {
+    let free = conn
+        .prepare_cached(
+            "select i.id + 1 from inode i \
+             where i.id < ? and not exists (select 1 from inode j where j.id = i.id + 1) \
+             order by i.id limit 1",
+        )?
+        .query_row([MAX_INO as i64], |r| r.get::<_, i64>(0))
+        .optional()?;
+    Ok(free.map(|n| n as Ino))
+}
+
+/// Removes what an earlier file left under `ino`. A file is erased with its chunks
+/// and xattrs in one transaction, so nothing should be left. Should something be,
+/// it belongs to no file, and must not show up in the new one.
+fn clear_leftovers(conn: &Connection, ino: Ino) -> Result<()> {
+    let first = (ino << CHUNK_BITS) as i64;
+    let last = first | ((1 << CHUNK_BITS) - 1);
+    conn.prepare_cached("delete from chunk where id between ? and ?")?
+        .execute(params![first, last])?;
+    conn.prepare_cached("delete from xattr where inode = ?")?
+        .execute([ino as i64])?;
+    Ok(())
 }
 
 /// Which attributes to change, and to what.
