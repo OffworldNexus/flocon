@@ -325,6 +325,13 @@ impl Store {
         Ok(store)
     }
 
+    /// Says whether `close` has begun. From then on the store refuses every operation
+    /// that changes or syncs it, and `close` alone reports whether the image is
+    /// consistent.
+    pub fn is_closing(&self) -> bool {
+        lock(&self.signals).closing
+    }
+
     /// Commits, flushes and folds the log into the image, which is then a single
     /// file again. Without this call the image is what a crash would leave.
     pub fn close(&self) -> Result<()> {
@@ -339,6 +346,9 @@ impl Store {
         w.conn.execute_batch("pragma synchronous = full;")?;
         w.conn
             .query_row("pragma wal_checkpoint(truncate)", [], |_| Ok(()))?;
+        // A flush by another thread may have failed while this one ran, and the
+        // writer lock does not stop it: that failure must reach the caller.
+        self.running()?;
         self.failed.store(libc::EIO, Ordering::Release);
         // The last connection removes the log. Then only, others may come.
         w.conn = Connection::open_in_memory()?;

@@ -350,7 +350,8 @@ pub fn remove_socket(path: &Path) {
 }
 
 /// Serves one virtual machine after another, for ever. A machine that restarts
-/// with a new process connects again.
+/// with a new process connects again. It returns `Ok` once its store has been
+/// closed by its owner, and an error only when the image fails.
 pub fn serve(store: Arc<Store>, socket: &Path, queues: usize, threads: usize) -> io::Result<()> {
     // The stale socket is removed here, after the check; it is the only thing
     // removed. The directory of the socket must be private to its owner, as
@@ -387,7 +388,15 @@ pub fn serve(store: Arc<Store>, socket: &Path, queues: usize, threads: usize) ->
             Err(e) => info!("the virtual machine left: {}", other(&e)),
         }
         store.release_all();
-        store.sync()?;
+        let synced = store.sync();
+        // Its owner closed the store while the machine was connected. `close` has
+        // committed and flushed what was acknowledged, and reports its own errors:
+        // a sync after it can only find the store refusing, and there is nothing
+        // more to serve. Any other error is a failure of the image.
+        if store.is_closing() {
+            return Ok(());
+        }
+        synced?;
     }
 }
 
