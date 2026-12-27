@@ -1,10 +1,12 @@
 //! The on-disk format, and how connections to it are configured.
 
+use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, params};
 
-use super::error::{Error, Result};
+use super::error::{Error, Result, cannot_open};
 use super::inode::{Inode, now};
 use super::{CHUNK, ROOT, vfs};
 
@@ -133,14 +135,51 @@ pub fn open_read_only(path: &Path, cache_kib: usize) -> Result<Connection> {
     open_with(path, OpenFlags::SQLITE_OPEN_READ_ONLY, cache_kib)
 }
 
+/// Why SQLite could not read the file. A failure of the system (no permission,
+/// no `-wal` or `-shm` that can be created beside the image in a read-only
+/// directory) is named as such: the image may be fine. Anything else means that
+/// the file is not one, or is damaged, and is "not a Flocon image".
+fn unreadable(path: &Path, e: rusqlite::Error) -> Error {
+    match e.sqlite_error_code() {
+        Some(
+            ErrorCode::CannotOpen
+            | ErrorCode::ReadOnly
+            | ErrorCode::PermissionDenied
+            | ErrorCode::SystemIoFailure,
+        ) => {
+            if directory_writable(path) {
+                cannot_open(path, e)
+            } else {
+                cannot_open(
+                    path,
+                    "its directory is not writable, and SQLite must create the -wal and -shm files beside the image",
+                )
+            }
+        }
+        _ => Error::Image(format!("{} is not a Flocon image", path.display())),
+    }
+}
+
+fn directory_writable(path: &Path) -> bool {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let Ok(dir) = CString::new(dir.as_os_str().as_bytes()) else {
+        return true;
+    };
+    // SAFETY: `dir` is a valid, NUL-terminated path for the duration of the call.
+    unsafe { libc::access(dir.as_ptr(), libc::W_OK) == 0 }
+}
+
 fn open_with(path: &Path, access: OpenFlags, cache_kib: usize) -> Result<Connection> {
     let flags = access | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     vfs::register();
-    let conn = Connection::open_with_flags_and_vfs(path, flags, vfs::NAME)?;
+    let conn = Connection::open_with_flags_and_vfs(path, flags, vfs::NAME)
+        .map_err(|e| unreadable(path, e))?;
     let pragma = |name: &str| conn.pragma_query_value(None, name, |r| r.get::<_, i64>(0));
-    let not_ours = || Error::Image(format!("{} is not a Flocon image", path.display()));
-    let id = pragma("application_id").map_err(|_| not_ours())?;
-    let format = pragma("user_version").map_err(|_| not_ours())?;
+    let id = pragma("application_id").map_err(|e| unreadable(path, e))?;
+    let format = pragma("user_version").map_err(|e| unreadable(path, e))?;
     if id != APPLICATION_ID {
         let old: bool = conn.query_row(
             "select count(*) = 3 from sqlite_schema where type = 'table' and name in ('inode', 'link', 'block')",
@@ -153,7 +192,7 @@ fn open_with(path: &Path, access: OpenFlags, cache_kib: usize) -> Result<Connect
                 path.display()
             ))
         } else {
-            not_ours()
+            Error::Image(format!("{} is not a Flocon image", path.display()))
         });
     }
     if format != FORMAT {

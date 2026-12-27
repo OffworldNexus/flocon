@@ -1,6 +1,7 @@
 //! Behaviour that neither the model nor the conformance tools exercise.
 
-use std::path::PathBuf;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -536,4 +537,103 @@ fn modified_programs_lose_their_privileges() {
     store.write_file(ino, 0, b"x", true).unwrap();
     assert_eq!(mode(ino), 0o755);
     close(&image, &store);
+}
+
+/// Changes the mode of a path, and gives the old one back when the test ends, so
+/// that the temporary directory can be removed.
+struct Mode {
+    path: PathBuf,
+    before: u32,
+}
+
+impl Mode {
+    fn set(path: &Path, mode: u32) -> Mode {
+        let before = std::fs::metadata(path).unwrap().permissions().mode();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        Mode {
+            path: path.to_owned(),
+            before,
+        }
+    }
+}
+
+impl Drop for Mode {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.before));
+    }
+}
+
+/// The message of the refusal to open an image.
+fn refused<T>(r: store::Result<T>) -> String {
+    match r {
+        Err(Error::Image(message)) => message,
+        Err(e) => panic!("not an image error: {e}"),
+        Ok(_) => panic!("opened"),
+    }
+}
+
+/// A good image in a directory its user cannot write to. SQLite must create the
+/// `-shm` beside the image to read it, and cannot: the image is not damaged, and
+/// must not be called foreign.
+#[test]
+fn an_image_in_an_unwritable_directory_is_not_called_foreign() {
+    let image = image();
+    close(&image, &open(&image));
+    // As after a copy of the image: no `-wal` and no `-shm` beside it. A clean
+    // close leaves them empty, and an empty `-wal` would let SQLite open the
+    // image without creating anything.
+    for side in ["-wal", "-shm"] {
+        let mut name = image.path.as_os_str().to_owned();
+        name.push(side);
+        let _ = std::fs::remove_file(name);
+    }
+    let dir = image.path.parent().unwrap();
+    let _mode = Mode::set(dir, 0o555);
+    let path = image.path.display().to_string();
+    let message = refused(Store::open(&image.path, Options::default()).map(|_| ()));
+    assert!(!message.contains("not a Flocon image"), "{message}");
+    assert!(
+        message.contains(&path) && message.contains("not writable"),
+        "{message}"
+    );
+    let message = refused(check(&image.path));
+    assert!(!message.contains("not a Flocon image"), "{message}");
+    assert!(
+        message.contains(&path) && message.contains("not writable"),
+        "{message}"
+    );
+}
+
+/// A missing or unreadable image is refused with its name and the reason of the
+/// system, not a bare `os error`.
+#[test]
+fn a_missing_or_unreadable_image_is_named() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let missing = dir.path().join("missing");
+    let path = missing.display().to_string();
+    let message = refused(Store::open(&missing, Options::default()).map(|_| ()));
+    assert!(
+        message.contains(&path) && message.contains("No such file"),
+        "{message}"
+    );
+    let message = refused(check(&missing));
+    assert!(
+        message.contains(&path) && message.contains("No such file"),
+        "{message}"
+    );
+
+    let image = image();
+    close(&image, &open(&image));
+    let _mode = Mode::set(&image.path, 0o000);
+    let path = image.path.display().to_string();
+    let message = refused(Store::open(&image.path, Options::default()).map(|_| ()));
+    assert!(
+        message.contains(&path) && message.contains("Permission denied"),
+        "{message}"
+    );
+    let message = refused(check(&image.path));
+    assert!(
+        message.contains(&path) && message.contains("Permission denied"),
+        "{message}"
+    );
 }

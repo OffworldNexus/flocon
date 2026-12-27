@@ -42,6 +42,7 @@ use tracing::{debug, error, info};
 
 pub use data::Seek;
 pub use dir::{DirItem, New, RenameMode};
+use error::cannot_open;
 pub use error::{Error, Result, refuse};
 pub use inode::{Changes, Inode, now};
 pub use schema::create;
@@ -176,13 +177,17 @@ fn fdatasync(file: &File) -> Result<()> {
 /// once every thread of a killed process is gone.
 fn take(path: &Path, write: bool) -> Result<File> {
     // flock needs no write access: a check takes the same lock on a read-only file.
-    let image = OpenOptions::new().read(true).write(write).open(path)?;
+    let image = OpenOptions::new()
+        .read(true)
+        .write(write)
+        .open(path)
+        .map_err(|e| cannot_open(path, e))?;
     if unsafe { libc::flock(image.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let e = std::io::Error::last_os_error();
         return Err(if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
             Error::Image(format!("{} is already in use", path.display()))
         } else {
-            e.into()
+            cannot_open(path, e)
         });
     }
     Ok(image)
