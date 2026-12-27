@@ -1,0 +1,160 @@
+# Troubleshooting
+
+Flocon writes its messages to standard error, after the time and the level, as in
+`2026-01-01T12:00:00.000000Z ERROR disk.flocon is already in use`. This page leaves the time and the level out. `IMAGE`
+and `MOUNT_POINT` stand for your paths.
+
+With `--daemonize`, what happens after the mount is not written anywhere. To see it, mount without that option.
+
+## Mounting fails
+
+### `fuse session failure: open /dev/fuse: No such file or directory (os error 2)`
+
+The system has no FUSE device. On a host, load the driver with `sudo modprobe fuse`. A container must be given the
+device, for instance with `docker run --device /dev/fuse`.
+
+### `descriptor I/O error: No such file or directory (os error 2)`
+
+The program `fusermount3` is not installed, or is not in your `PATH`. Flocon needs it to mount when it is not allowed to
+mount by itself, for instance when you are not root. Install the package `fuse3` of your distribution.
+
+### `fuse session failure: Unexpected exit code when running fusermount: Some(1)`
+
+`fusermount3` could not mount. The line it prints just above says why, for instance
+`fusermount3: mount failed: Operation not permitted` in a container that is not allowed to mount.
+
+### `fuse session failure: failed to mount "MOUNT_POINT": EACCES: Permission denied`
+
+The system forbids the mount, even to root. In a Docker container, this is what AppArmor does.
+
+To mount in a Docker container, give it the device, the right to mount, and no AppArmor profile. With `SYS_ADMIN` and
+without AppArmor, root in the container may be able to take over the host, so do this only for software you trust:
+
+```bash
+docker run --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined ...
+```
+
+### `fuse session failure: invalid mountpoint "MOUNT_POINT"`
+
+The mount point does not exist, or cannot be reached. Create it with `mkdir`.
+
+### `fuse session failure: "MOUNT_POINT" is not a directory`
+
+Either the mount point is a file, or it is what remains of a mount whose Flocon process is gone: see
+[Transport endpoint is not connected](#transport-endpoint-is-not-connected).
+
+### `serving: can't open the fusectl abort file (...), so a stop leaves the connection of a busy mount up`
+
+This is a note, at the level `INFO`, and not a failure. It is usual when Flocon is not run by root, and in containers.
+The mount works, and there is nothing to do.
+
+## The image is refused
+
+### `No such file or directory (os error 2)` or `Permission denied (os error 13)`
+
+These messages do not name the file: check the path of the image first. `mount`, `virtiofs` and `check` all need to read
+and write it. An image made with `sudo flocon mkfs` belongs to root.
+
+### `database: unable to open database file: IMAGE`
+
+`mkfs` could not create the file. Its directory must exist, and you must be allowed to write in it.
+
+### `IMAGE already exists`
+
+`mkfs` does not overwrite a file that is not empty. Choose another name.
+
+### `IMAGE is already in use`
+
+Another Flocon process is mounting, serving or checking this image. `pgrep -a flocon` lists them. Unmount or stop that
+one. There is no lock file to delete: the image is free as soon as the process is gone.
+
+### `IMAGE is not a Flocon image`
+
+The file is something else: check the path. An empty file or another SQLite database gets this message too.
+
+A good image also gets it when you are not allowed to write in its directory, where Flocon creates files next to the
+image. Check the permissions of the directory before you give up on the file.
+
+### `IMAGE has format 3, this version of Flocon reads format 2`
+
+The image was made by a version of Flocon with another format. The numbers tell which. Use the version that made the
+image.
+
+### `IMAGE was made by Flocon 0.1, whose format is no longer supported: ...`
+
+As the rest of the message says: mount it with that version and copy the files to a new image.
+
+## While mounted
+
+### `Transport endpoint is not connected`
+
+The Flocon process that served this mount was killed, or crashed. Every program that uses the mount point gets this
+error. Remove the dead mount, then mount again:
+
+```bash
+fusermount3 -u MOUNT_POINT
+flocon mount IMAGE MOUNT_POINT
+```
+
+See [what survives](durability.md#what-survives) such a stop. Keep the file ending in `-wal` next to the image: it holds
+recent changes.
+
+### `No space left on device`
+
+The disk of the host, the one that holds the image, is almost full. Flocon refuses writes while 64 MiB remain, to keep
+the image safe. Free some space on that disk. Deleting files still works.
+
+The error may only come when the program closes or syncs the file. That file is then incomplete, even if it shows its
+full size: write it again once there is room.
+
+### `Input/output error`
+
+If Flocon also printed `the filesystem stops after an error on IMAGE: ...`, its database failed, for instance because of
+a damaged image or a failing disk. From then on every operation gets this error. The image keeps its last consistent
+state.
+
+1. Unmount with `fusermount3 -u MOUNT_POINT`, or stop `flocon virtiofs`.
+2. Look at the health of the disk of the host.
+3. Copy the image to a healthy disk, together with its `-wal` file if there is one.
+4. [Check the copy](#check-reports-problems), not the original: `check` opens an image for writing, and may change it.
+
+### `fusermount3: failed to unmount MOUNT_POINT: Device or resource busy`
+
+A program still has a file open on the mount, or has its current directory there. `fuser -vm MOUNT_POINT` shows which.
+Close it, then unmount again.
+
+### Ctrl+C prints `unmounting`, and Flocon does not stop
+
+The mount is hidden, and Flocon waits for the programs that still use its files. A second Ctrl+C stops at once, with
+`stopping without waiting for the programs that use the files`: those programs get errors.
+
+### Another user gets `Permission denied` on the mount
+
+A mount made by a user who is not root is visible to that user only, so not even to `sudo`. To share the files with
+other users, mount as root: the permissions of the files then apply. Do this only with an image you trust, as setuid
+programs and device files in it then work, and can give control of the host.
+
+## `check` reports problems
+
+`flocon check` prints one line per problem, then their count. For example:
+
+```text
+inode 1 has 5 links, not 2
+1 problems in IMAGE
+```
+
+It can also fail with `database: database disk image is malformed`, which means that SQLite itself cannot read the
+image. `mount` may then fail with the same message.
+
+Flocon has no command that repairs an image. Stop Flocon first, and keep the original untouched: `check` and `mount`
+open an image for writing. Copy the image and its `-wal` file, if there is one, together to a healthy disk, and run
+`check` or recover files only on that copy. Then restore a [backup](durability.md#backups), or copy the files that can
+still be read from the mounted copy to a new image.
+
+A damaged image that a failing disk or a badly made copy does not explain is a bug:
+[report it](https://forge.offworld.nexus/OffworldNexus/flocon/issues).
+
+## Recent files are missing from a copied image
+
+While Flocon runs, or after a crash, recent changes are in a second file next to the image, which ends in `-wal`. A copy
+of the image alone does not have them. Go back to the original, and follow [Backups](durability.md#backups).

@@ -24,6 +24,7 @@ nav = [
   { "Getting started" = "getting-started.md" },
   { "Virtual machines" = "virtual-machines.md" },
   { "Reference" = "reference.md" },
+  { "Troubleshooting" = "troubleshooting.md" },
   { "Durability" = "durability.md" },
   { "How it works" = "how-it-works.md" },
   { "Contributing" = [
