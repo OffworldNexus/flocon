@@ -1,0 +1,99 @@
+# Reference
+
+`flocon` has four commands. `flocon --help` lists them, and `flocon <command> --help` gives a short summary of that command's
+options.
+
+## Global options
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--log-level` | `info` | How much to say: `trace`, `debug`, `info`, `warn` or `error`. Messages go to standard error. Works before or after the command name. |
+| `-h`, `--help` | | Print help. `flocon --help` lists the commands. `flocon <command> --help`, or `flocon help <command>`, gives a command's options. |
+| `-V`, `--version` | | Print the version. Only before the command name: `flocon --version`. After it, the command line is wrong. |
+
+Exit status: `0` on success, `1` when the command fails, `2` when the command line is wrong, such as an option out of range.
+
+## mkfs
+
+```bash
+flocon mkfs [OPTIONS] <IMAGE>
+```
+
+Creates an image: a new file, with an empty filesystem whose root directory has the given mode and owner. An existing
+file that is not empty is refused with `already exists`, and nothing changes.
+
+| Argument or option | Default | Meaning |
+| --- | --- | --- |
+| `<IMAGE>` | | The file to create. |
+| `--mode` | `755` | Permissions of the root directory, in octal, such as `755` or `1777`. Up to `7777`. |
+| `--uid` | `0` | Owner of the root directory. |
+| `--gid` | `0` | Group of the root directory. |
+
+## mount
+
+```bash
+flocon mount [OPTIONS] <IMAGE> <MOUNT_POINT>
+```
+
+Mounts the image on `MOUNT_POINT`, which must be an existing directory. The command stays in the foreground, and serves
+the files until the filesystem is unmounted.
+
+To stop it:
+
+- Unmount from another terminal with `fusermount3 -u MOUNT_POINT`.
+- Or send it `SIGINT` (Ctrl+C), `SIGTERM` or `SIGHUP`. The first signal unmounts, and waits for programs that still use
+  the files. A second signal stops at once: the image is closed, and programs that still use the files get errors.
+- If the unmount fails, the filesystem stays mounted and the command goes on.
+
+| Argument or option | Default | Meaning |
+| --- | --- | --- |
+| `<IMAGE>` | | The image to mount. It must exist, and no other Flocon process may use it. |
+| `<MOUNT_POINT>` | | An existing directory. |
+| `--daemonize` | off | Return once the filesystem is mounted, and serve it in the background. Errors before the mount are shown, and the command exits with `1`. Once the mount is ready, the background process writes nothing to the terminal, so later messages, such as the unmount, are lost. |
+| `--cache` | `48` | Memory for the database pages of the image, in MiB. Values below `4` count as `4`. Half of it is for writes, and half for reads. |
+| `--threads` | `4` | Requests handled at the same time, from `1` to `64`. It also sets the number of connections that read the image. |
+
+Mounted by root, the files are visible to every user, according to their permissions. Mounted by anyone else, only that
+user sees them, and setuid programs and device files on the mount do not work. Reading a file does not update its access
+time.
+
+## virtiofs
+
+```bash
+flocon virtiofs [OPTIONS] <IMAGE> <SOCKET>
+```
+
+Serves the image to virtual machines as a virtio-fs device. Flocon creates the Unix socket at `SOCKET`, and waits for the
+hypervisor to connect to it. It serves one machine after another. When a machine leaves, Flocon syncs what it wrote, and
+waits for the next one.
+
+`SOCKET` must not be a file you need: Flocon removes whatever is at that path before it creates the socket. Give it a path
+of its own. A signal (`SIGINT`, `SIGTERM` or `SIGHUP`) stops Flocon, and it removes the socket when it stops.
+
+| Argument or option | Default | Meaning |
+| --- | --- | --- |
+| `<IMAGE>` | | The image to serve. It must exist, and no other Flocon process may use it. |
+| `<SOCKET>` | | The Unix socket that the hypervisor connects to. |
+| `--queues` | `4` | Request queues for the guest, from `1` to `63`, beside one for urgent requests. Usually one per virtual CPU. Each queue has a thread of its own. The guest may not use more queues than this. |
+| `--cache` | `48` | Memory for the database pages of the image, in MiB. Same as for `mount`. |
+| `--threads` | `4` | Threads of a pool shared by the queues, from `1` to `64`. A queue thread runs one waiting request itself and passes the others to the pool. Requests that sync data (`fsync`, `fsyncdir` and `syncfs`) always go to the pool. It also sets the number of connections that read the image. |
+
+## check
+
+```bash
+flocon check [OPTIONS] <IMAGE>
+```
+
+Verifies an image: first SQLite's own integrity check, then the directory tree, the data and the extended attributes. It
+changes nothing, apart from the recovery that SQLite does when it opens an image after a crash.
+
+The image must not be mounted or served: `check` refuses an image that is in use. It prints one line per problem on
+standard output. With no problem, it prints nothing and exits with `0`. If it finds problems, it exits with `1`, and
+prints `N problems in IMAGE` on standard error.
+
+`check` also exits with `1`, with an error on standard error and no count, when it cannot start or finish: the image is missing,
+in use, not a Flocon image, or SQLite cannot read it.
+
+| Argument | Meaning |
+| --- | --- |
+| `<IMAGE>` | The image to verify. |
