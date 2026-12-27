@@ -2,7 +2,7 @@ name	color	description
 kind:task	1d76db	One reviewed change: one worktree, one branch, one PR
 kind:bug	d73a4a	A defect, worked on like a task
 kind:epic	5319e7	Groups issues; planned into tasks, never implemented itself
-status:triage	ededed	Proposed; the owner has not released it
+status:triage	ededed	Proposed; not released yet (the owner, or the conductor in an open milestone, releases it)
 status:ready	0e8a16	Released: admitted when its blockers are closed and a lane is free
 status:active	1d76db	Work is in progress in its worktree
 status:review	c5def5	PR open, waiting on checks, the reviewer or the owner

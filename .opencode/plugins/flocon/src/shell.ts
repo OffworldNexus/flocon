@@ -1,11 +1,51 @@
 /** Reading shell commands well enough to judge them. Literal and conservative: what cannot be read is refused by callers. */
 
-/** Keywords and wrappers that stand before the command that really runs. */
-const PREFIX = /^(?:(?:do|then|else|time|!|nohup|exec|command|builtin)\s+|(?:timeout|nice|ionice|env|sudo|stdbuf|setsid|xargs)\s+(?:-\S+\s+(?:\d+\s+)?)*(?:\d+\S*\s+)?|[A-Za-z_][A-Za-z0-9_]*=\S*\s+)/
+/** Keywords and wrappers that stand before the command that really runs, and a shell that runs a script. */
+const PREFIX = /^(?:(?:do|then|else|elif|if|while|until|time|!|nohup|exec|command|builtin)\s+|(?:timeout|nice|ionice|env|sudo|stdbuf|setsid|xargs)\s+(?:-\S+\s+(?:\d+\s+)?)*(?:\d+\S*\s+)?|(?:\S*\/)?(?:ba|da|z|k)?sh\s+(?:-[a-bd-zA-Z]+\s+)*(?=[^\s-])|[A-Za-z_][A-Za-z0-9_]*=\S*\s+)/
+
+const SHELL = "(?:\\S*\\/)?(?:ba|da|z|k)?sh"
+/** A shell started with a command string: `bash -lc '…'`, `sh -c "…"`, `zsh -c …`. */
+const SHELL_C = new RegExp(`(^|[\\s;&|(])${SHELL}(?:\\s+-[a-zA-Z]+)*?\\s+-[a-zA-Z]*c[a-zA-Z]*\\s+(?:'([^']*)'|"([^"]*)"|([^\\s'"]+))`, "g")
+const SHELL_C_WORD = new RegExp(`(^|\\s)${SHELL}(?:\\s+-[a-zA-Z]+)*\\s+-[a-zA-Z]*c[a-zA-Z]*(\\s|$)`)
+
+/** Whether a simple command is a shell started with a command string that could not be read: such a string is refused. */
+export const isShellC = (segment: string): boolean => SHELL_C_WORD.test(segment) && !inContainer(segment)
+
+/**
+ * A command run inside one of this machine's flocon-* containers, which is the container's business: its shell string is
+ * not a host command, so it is neither unwrapped nor refused for a variable. The container is named by `docker exec`, and
+ * only flocon-* containers can be exec'd into (docker in policy.ts).
+ */
+const CONTAINER_EXEC = /^(?:(?:if|then|else|elif|while|until|do|!)\s+)*(?:\S*\/)?docker\s+(?:-\S+\s+)*(?:container\s+)?exec\s+(?:-\S+\s+)*flocon-[\w.-]+(\s|$)/
+export const inContainer = (simple: string): boolean => CONTAINER_EXEC.test(simple.trim())
+
+const SEPARATOR = /\n|&&|\|\||;|\||&/
+
+/**
+ * Replaces a shell's command string by the command itself, so that it is judged like one typed in the line. A string with
+ * a variable, a substitution or a backslash stays as it is, and `isShellC` refuses it: nothing can read it here.
+ */
+export function unwrapShellC(command: string): string {
+  let out = command
+  for (let round = 0; round < 5; round++) {
+    const next = out.replace(
+      SHELL_C,
+      (match: string, lead: string, single: string | undefined, double: string | undefined, bare: string | undefined, offset: number, whole: string) => {
+        const inner = single ?? double ?? bare ?? ""
+        const simple = whole.slice(0, offset).split(SEPARATOR).at(-1) ?? ""
+        if (inContainer(simple)) return match
+        return /[$`\\]/.test(inner) ? match : `${lead}; ${inner}; `
+      },
+    )
+    if (next === out) break
+    out = next
+  }
+  return out
+}
 
 /** The simple commands of a shell line, without harmless redirections, grouping, wrappers and variable prefixes. */
 export function segments(command: string): string[] {
-  return command
+  return unwrapShellC(command)
     .replace(/\s*\d?>>?\s*\/dev\/null/g, " ")
     .replace(/\s*&>>?\s*\/dev\/null/g, " ")
     .replace(/\s*\d?>&\d/g, " ")
@@ -13,7 +53,8 @@ export function segments(command: string): string[] {
     .map((s) => {
       let out = s.trim().replace(/^[({]\s*/, "").replace(/\s*[)}]$/, "")
       for (let next = out.replace(PREFIX, ""); next !== out; next = out.replace(PREFIX, "")) out = next
-      return out.trim()
+      // `"gh" auth token` and `\gh auth token` run gh: quotes and backslashes in the program word name the same program.
+      return out.trim().replace(/^\S+/, (word) => word.replace(/["'\\]/g, ""))
     })
     .filter(Boolean)
 }

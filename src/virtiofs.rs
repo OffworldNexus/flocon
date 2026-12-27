@@ -6,6 +6,8 @@
 //! `fsync` does not delay the reads behind it.
 
 use std::io;
+use std::os::unix::fs::FileTypeExt;
+use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -234,11 +236,52 @@ impl VhostUserBackend for Device {
     }
 }
 
+/// Says whether the socket path may be bound. Returns true when a stale socket is
+/// there, which a previous run left behind and which may be replaced. Anything
+/// else is refused with an error, and is left as it is.
+///
+/// The check does not follow links, and refuses a link even when it points at a
+/// socket: the link itself is not a socket, and removing it would delete a file
+/// that is not one. The decision is made on the file at the path, not on its name:
+/// the image may be reached by a hard link or a symlink, and both are refused.
+pub fn check_socket_path(path: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() => Ok(true),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "{} exists and is not a socket, so it is not replaced",
+                path.display()
+            ),
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Removes the socket on exit, but only if it is still a socket: the path may have
+/// been given to another file while the machines were served.
+pub fn remove_socket(path: &Path) {
+    if let Ok(true) = check_socket_path(path) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// Serves one virtual machine after another, for ever. A machine that restarts
 /// with a new process connects again.
 pub fn serve(store: Arc<Store>, socket: &Path, queues: usize, threads: usize) -> io::Result<()> {
-    // Leftover of a previous run. Anything but a socket is not ours to delete.
-    let mut listener = Listener::new(socket, true).map_err(io::Error::other)?;
+    // The stale socket is removed here, after the check; it is the only thing
+    // removed. The directory of the socket must be private to its owner, as
+    // /run/user/$UID is: anyone who can write there could replace the socket between
+    // the two.
+    if check_socket_path(socket)? {
+        std::fs::remove_file(socket)?;
+    }
+    // Not `Listener::new`: that listener removes its path when it is dropped, and
+    // this function returns an error after the bind, at any time. By then the path
+    // may hold a file that is not a socket. A socket left by such an exit is
+    // replaced by the next run.
+    let mut listener = Listener::from(UnixListener::bind(socket)?);
     loop {
         let shared = Arc::new(Shared {
             server: Server::new(Fuse(store.clone())),

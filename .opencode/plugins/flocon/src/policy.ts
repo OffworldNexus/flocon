@@ -15,8 +15,9 @@
 import { basename, resolve } from "node:path"
 import { BASE_BRANCH, CONDUCTOR, FORGE_HOST, PROTECTED_BRANCHES, READERS, WRITERS } from "./config.ts"
 import { dispatch, inside, type WorktreeOwner } from "./dispatch.ts"
+import { githubRead, mentionsGh } from "./github.ts"
 import { type ForgeCommand, forgeCommand, judgeWrite, type Target } from "./forge-command.ts"
-import { type Git, isReadOnly, parseGit, segments, UNRESOLVED, waits } from "./shell.ts"
+import { type Git, isReadOnly, isShellC, parseGit, segments, UNRESOLVED, waits } from "./shell.ts"
 
 export interface Call {
   tool: string
@@ -58,7 +59,7 @@ const WAIT = "No waiting inside a model turn: no sleep, watch, wait or polling l
 const CREDENTIAL = "Do not read, print or pass credentials."
 /** Tokens, keys and environment files: fj's store, OpenCode's login and server files, ssh, netrc, `.env`. */
 const CREDENTIALS =
-  /forgejo-cli|\bkeys\.json\b|\.local\/share\/?[^\s'"/]*[*?[]|\.ssh(\/|\b)|\.netrc\b|\.credentials|opencode\/(auth|service)|\bservice(-[\w.-]+)?\.json\b|[A-Z]+_(TOKEN|API_KEY)\b|\/proc\/\S*environ|(^|[\s/'"=<])\.env(?!\.example)(\.[\w.-]+)?(?=$|[\s'";|&)])/
+  /forgejo-cli|\bkeys\.json\b|\.local\/share\/?[^\s'"/]*[*?[]|\.ssh(\/|\b)|\.netrc\b|\.credentials|\.config\/gh(\/|\b)|opencode\/(auth|service)|\bservice(-[\w.-]+)?\.json\b|[A-Z]+_(TOKEN|API_KEY)\b|\/proc\/\S*environ|(^|[\s/'"=<])\.env(?!\.example)(\.[\w.-]+)?(?=$|[\s'";|&)])/
 /** A recursive search from the home directory or above passes through all of them. */
 const HOME_ROOT = /^(~|\$HOME|\$\{HOME\})(\/\.(config|local)(\/share)?)?\/?$|^\/(home|root)?(\/[^/]+)?(\/\.(config|local)(\/share)?)?\/?$/
 const isHomeRoot = (path: string) => path === "/" || (/^(~|\$|\/home|\/root)/.test(path) && HOME_ROOT.test(path))
@@ -124,6 +125,8 @@ function universal(call: Call, command: string | undefined, forge: ForgeCommand 
 function universalSegment(segment: string, call: Call, facts: Facts): Reason {
   const [program = "", ...args] = segment.split(/\s+/).map((w) => w.replace(/^["']|["']$/g, ""))
   const name = basename(program)
+  if (name === "eval") return "eval runs a string that nobody reads here: write the command out."
+  if (isShellC(segment)) return "A shell's -c string is judged only when it is written out: no variable, escape or substitution in it."
   if (/^python[\d.]*$/.test(name) || /^pip[\d.]*$/.test(name)) return "Run Python through `uv run`, never bare python or pip."
   if (name === "opencode" || name === "claude") return "Agents do not start other agent sessions; dispatch through the subagent tool."
   if (name === "forge-merge") return "The merge call runs only inside bin/merge-pr, after its checks."
@@ -150,6 +153,10 @@ function docker(args: string[]): Reason {
   const grouped = ["container", "volume", "image", "network", "system", "builder", "buildx", "compose"].includes(first)
   const verb = grouped ? second : first
   if (verb === "prune") return "Never prune docker on this shared machine: other projects' data is in it."
+  if (verb === "exec") {
+    const container = verbs[grouped ? 2 : 1]
+    return container !== undefined && /^flocon-[\w.-]+$/.test(container) ? undefined : "This machine is shared: exec only into containers named `flocon-*`, and a shell there is the container's business."
+  }
   if (!["rm", "stop", "kill", "restart", "pause", "rename", "remove"].includes(verb) || first === "compose" || first === "image") return undefined
   const names = verbs.slice(grouped ? 2 : 1)
   return names.length > 0 && names.every((n) => /^flocon-[\w.-]+$/.test(n)) ? undefined : "This machine is shared: stop or remove only containers and volumes named `flocon-*`, by name."
@@ -211,7 +218,11 @@ function role(call: Call, command: string | undefined, forge: ForgeCommand | und
   if (command !== undefined) {
     const parts = segments(command)
     if (parts.some((s) => HEAVY_CARGO.test(s))) return "This machine is shared: run builds, tests and benchmarks through `bin/heavy`, for example `bin/heavy cargo test`."
-    if (parts.some((s) => /^gh(\s|$)/.test(s))) return "GitHub only mirrors this repository. Issues, PRs and checks are on the forge."
+    if (mentionsGh(command, parts) && !(agent === CONDUCTOR && githubRead(command))) {
+      return agent === CONDUCTOR
+        ? "GitHub only mirrors this repository. The conductor reads its packaging runs and nothing else: `gh run list -R OffworldNexus/flocon --event push --branch develop --workflow packages.yml`, then `gh run view <id> -R OffworldNexus/flocon` on an id from that list, with no log, no browser and no other option."
+        : "GitHub only mirrors this repository. Issues, PRs and checks are on the forge."
+    }
   }
   if (agent === CONDUCTOR) return conductor(call, command, forge, facts)
   if (WRITERS.has(agent)) return writer(call, command, forge, facts)

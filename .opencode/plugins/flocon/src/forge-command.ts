@@ -16,7 +16,7 @@ export type ForgeCommand =
   | { kind: "read" }
   | {
       kind: "write"
-      action: "create" | "comment" | "labels" | "title" | "body" | "close" | "depend"
+      action: "create" | "comment" | "labels" | "title" | "body" | "close" | "depend" | "milestone"
       on: "issue" | "pr"
       /** The issue or PR written to; undefined for a new one. */
       target?: number
@@ -25,13 +25,15 @@ export type ForgeCommand =
       removeLabels: string[]
       /** For a new PR. */
       head?: string
+      /** For `milestone`: the id of the milestone the issue is given. */
+      milestone?: number
     }
   | { kind: "refused"; why: string }
 
 const refused = (why: string): ForgeCommand => ({ kind: "refused", why })
 const NUMBER = /^[1-9]\d*$/
 
-const SHAPES = `Allowed, one per command, with -H ${FORGE_HOST} and -R origin: issue create|comment|close|depend|edit, issue depend list, pr create|comment|close|edit|status. See the forge section of the flocon-workflow skill.`
+const SHAPES = `Allowed, one per command, with -H ${FORGE_HOST} and -R origin: issue create|comment|close|depend|edit, issue depend list, pr create|comment|close|edit|status; and .opencode/bin/forge-milestone <issue> <milestone id>. See the forge section of the flocon-workflow skill.`
 const READ_TOOL = "Read issues and PRs with the flocon_read tool, and lists with flocon_status: they leave out what people outside APPROVERS wrote."
 
 /** Endpoints with nothing a stranger can write in them. */
@@ -39,6 +41,20 @@ const API_READS = new RegExp(`^/user$|^/repos/${REPO}/(commits/[\\w.-]+/status|l
 
 const callsFj = (segment: string) => /^(\S*\/)?fj(\s|$)/.test(segment)
 const callsApi = (segment: string) => /^(\S*\/)?forge-api(\s|$)/.test(segment)
+const callsMilestone = (segment: string) => /^(\S*\/)?forge-milestone(\s|$)/.test(segment)
+const MILESTONE = "forge-milestone takes an issue number and a milestone id, both positive, and nothing else on the line: `.opencode/bin/forge-milestone 12 13`."
+
+/** `forge-milestone <issue> <milestone id>`, alone on its line: the one way to set a milestone (fj has no working option). */
+function milestone(command: string, parts: readonly string[]): ForgeCommand {
+  const line = words(command)
+  const [program, issue, id, ...rest] = line ?? []
+  const number = (w: unknown) => (typeof w === "string" && NUMBER.test(w) ? Number(w) : undefined)
+  const target = number(issue)
+  const milestoneId = number(id)
+  if (parts.length !== 1 || typeof program !== "string" || !/(^|\/)forge-milestone$/.test(program) || rest.length > 0) return refused(MILESTONE)
+  if (target === undefined || milestoneId === undefined) return refused(MILESTONE)
+  return { kind: "write", action: "milestone", on: "issue", target, milestone: milestoneId, addLabels: [], removeLabels: [] }
+}
 
 /** The forge command a shell line makes, or undefined when it makes none. */
 export function forgeCommand(command: string): ForgeCommand | undefined {
@@ -47,6 +63,7 @@ export function forgeCommand(command: string): ForgeCommand | undefined {
     const path = words(part)?.[1]
     if (typeof path !== "string" || !API_READS.test(path)) return refused(`Through forge-api, agents read only commit statuses, labels, branches and milestones. ${READ_TOOL}`)
   }
+  if (parts.some(callsMilestone)) return milestone(command, parts)
   // Also behind `bash -c`, a substitution or a quote. A search for the words is told apart by its own command.
   const hidden = /(?:-c\s+["']|\$\(|`)\s*(?:\S*\/)?fj\s/.test(command)
   if (!parts.some(callsFj) && !hidden) return parts.some(callsApi) ? { kind: "read" } : undefined
@@ -91,9 +108,10 @@ function parse(line: readonly Word[]): ForgeCommand {
   if (action === "create") {
     const bodyFile = value("--body-file")
     if (args.length !== 1 || typeof args[0] !== "string" || bodyFile === undefined) return refused(`fj ${on} create takes --body-file <absolute path> and one quoted title.`)
-    if (on === "issue") return only("--body-file", "--milestone") ? write({ action, bodyFile }) : refused(SHAPES)
+    // No --milestone: the installed fj drops it without an error. The conductor sets a milestone with forge-milestone.
+    if (on === "issue") return only("--body-file") ? write({ action, bodyFile }) : refused(SHAPES)
     const head = value("--head")
-    if (!only("--body-file", "--base", "--head", "--milestone") || value("--base") !== BASE_BRANCH || head === undefined) return refused(`fj pr create takes --base ${BASE_BRANCH} --head <branch> --body-file <absolute path> "<title>".`)
+    if (!only("--body-file", "--base", "--head") || value("--base") !== BASE_BRANCH || head === undefined) return refused(`fj pr create takes --base ${BASE_BRANCH} --head <branch> --body-file <absolute path> "<title>".`)
     return write({ action, bodyFile, head })
   }
 
@@ -131,6 +149,8 @@ function parse(line: readonly Word[]): ForgeCommand {
 /** What the forge says about the issue or PR a command or a dispatch is about, read just before deciding. */
 export interface Target {
   trusted: boolean
+  /** A pull request, which is not given a milestone. */
+  pull?: boolean
   labels: string[]
   /** An agent asked on it (its body carries the marker) and a human commented since. */
   answered: boolean
@@ -164,6 +184,7 @@ export function judgeWrite(write: Extract<ForgeCommand, { kind: "write" }>, fact
   const { target } = facts
   if (!target) return `#${write.target} cannot be read from the forge, so nothing is written to it. Go on with other work.`
   if (!target.trusted) return `#${write.target} was opened by someone outside APPROVERS. Agents do not act on it: the owner sees it in /human.`
+  if (write.action === "milestone" && target.pull) return `#${write.target} is a pull request: a milestone is set on its issue, never on a pull request.`
   const kept = write.removeLabels.filter((l) => HUMAN_ONLY_LABELS.has(l))
   if (kept.length > 0) return `Only a human removes ${kept.join(", ")}.`
   if (write.action === "close" && target.labels.includes(LABEL_HUMAN) && !target.answered) {

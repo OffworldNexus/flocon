@@ -189,7 +189,7 @@ export class Autopilot {
     const issue = approvers && (await this.forge.issue(number, approvers))
     if (!approvers || !issue) return undefined
     const asked = voice(issue, approvers) === "agent"
-    return { trusted: isTrusted(issue.author, approvers), labels: issue.labels, answered: asked && issue.comments.some((c) => voice(c, approvers) === "human") }
+    return { trusted: isTrusted(issue.author, approvers), pull: issue.isPull, labels: issue.labels, answered: asked && issue.comments.some((c) => voice(c, approvers) === "human") }
   }
 
   private facts(sessionID: string, target: Target | undefined): Facts {
