@@ -211,7 +211,8 @@ fn mount(image: &Path, mount_point: &Path, background: bool, tuning: &Tuning) ->
 
 /// Serves virtual machines until a signal.
 fn virtiofs(image: &Path, socket: &Path, queues: u8, tuning: &Tuning) -> AnyResult<()> {
-    // Before the image is opened: the socket path may be the image, reached by another name.
+    // Before the image is opened: the socket path may be the image, reached by another
+    // name, and a socket that another process serves is refused without touching the image.
     flocon::virtiofs::check_socket_path(socket)?;
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
     let store = tuning.open(image)?;
