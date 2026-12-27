@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, symlink};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -292,6 +293,52 @@ fn refuses_a_socket_another_process_serves() {
         "the first flocon virtiofs stopped"
     );
     assert_serves(&socket);
+    stop(&mut serving);
+}
+
+/// A listener whose queue of pending connections is full: its server is busy, and
+/// a connect to it would wait. The queue holds one connection, which nobody accepts.
+/// The command must refuse, not wait for it.
+#[test]
+fn refuses_a_socket_whose_queue_is_full() {
+    let scratch = scratch();
+    let image = image_in(scratch.path());
+    let socket = scratch.path().join("busy.sock");
+    let listener = {
+        let _forking = forking();
+        UnixListener::bind(&socket).unwrap()
+    };
+    // SAFETY: the descriptor is that of a listening socket, open while `listener` lives.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+    let _queued = UnixStream::connect(&socket).unwrap();
+    let refusal = run(&image, &socket);
+    assert!(
+        fs::symlink_metadata(&socket)
+            .unwrap()
+            .file_type()
+            .is_socket()
+    );
+    refusal.assert_refused_because("cannot tell whether");
+}
+
+/// A machine is connected to the first server while a second one is started on the
+/// same socket. The second is refused, and the machine is served all the same.
+#[test]
+fn refuses_a_socket_while_a_machine_is_connected() {
+    let scratch = scratch();
+    let image = image_in(scratch.path());
+    let other = scratch.path().join("other");
+    fs::create_dir(&other).unwrap();
+    let other_image = image_in(&other);
+    let socket = scratch.path().join("flocon.sock");
+    let mut serving = Serving(spawn(&image, &socket));
+    wait_until_serving(&mut serving, &socket);
+    let machine = Frontend::connect(&socket, 1).unwrap();
+    machine.get_features().unwrap();
+    let refusal = run(&other_image, &socket);
+    refusal.assert_refused_because("another process listens on");
+    machine.get_features().unwrap();
+    drop(machine);
     stop(&mut serving);
 }
 

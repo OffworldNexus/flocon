@@ -6,6 +6,8 @@
 //! `fsync` does not delay the reads behind it.
 
 use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
@@ -279,9 +281,11 @@ pub fn check_socket_path(path: &Path) -> io::Result<bool> {
 /// the server as a machine that leaves at once: it reads the end of the connection
 /// and goes back to waiting, and no machine is disturbed. A waiting server takes
 /// the connect at its next accept; a serving one takes it after the machine
-/// leaves. Any other error is taken as a live socket, and refused.
+/// leaves. A connect that would wait, because the server's queue is full, fails
+/// with `WouldBlock`: a busy server is a live one. Any other error is taken as a
+/// live socket too, and refused.
 fn listened_to(path: &Path) -> io::Result<bool> {
-    match UnixStream::connect(path) {
+    match connect_now(path) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => Ok(false),
         Err(e) => Err(io::Error::new(
@@ -292,6 +296,46 @@ fn listened_to(path: &Path) -> io::Result<bool> {
             ),
         )),
     }
+}
+
+/// Connects without waiting. `UnixStream::connect` waits while the listener's queue
+/// of pending connections is full, and a busy server may never empty it: a probe
+/// would hang the command. Here a full queue is `WouldBlock`.
+fn connect_now(path: &Path) -> io::Result<UnixStream> {
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: a zeroed `sockaddr_un` is valid: it holds only integers and arrays of them.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.len() >= addr.sun_path.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is too long for a socket path", path.display()),
+        ));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (to, from) in addr.sun_path.iter_mut().zip(bytes) {
+        *to = *from as libc::c_char;
+    }
+    // SAFETY: socket takes no pointers. A negative result is an error, checked below.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fd is a new descriptor, and nothing else owns it.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+    // SAFETY: fd is an open socket, and addr is a sockaddr_un of `len` bytes that lives
+    // across the call. The kernel reads it and keeps no pointer to it.
+    let rc = unsafe { libc::connect(fd.as_raw_fd(), std::ptr::from_ref(&addr).cast(), len) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(UnixStream::from(fd))
 }
 
 /// Removes the socket on exit, but only if it is still a socket: the path may have
