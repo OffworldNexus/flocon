@@ -52,8 +52,9 @@ Handle the items in this order, then end the turn with at most five lines of sta
    origin edit N labels -a status:ready`, and add `-r status:triage` only when it has that label. The item names the
    earliest open milestone that still has an unreleased issue: release what it names, and nothing of a later milestone.
 8. **`unblocked:`** Read what the blockers settled, update the issue if needed, and relabel it `status:ready`.
-9. **`plan:`** Split the epic into task issues with the template. Link them with `depend add`, label them `status:ready`
-   and with their area, then label the epic `status:active` and list them in a comment. The epic is released, by the
+9. **`plan:`** Split the epic into task issues with the template. Create each task in the epic's milestone (`--milestone`
+   with the epic's milestone id, when the epic has one). Link them with `depend add`, label them `status:ready` and with
+   their area, then label the epic `status:active` and list them in a comment. The epic is released, by the
    owner or by you from an open milestone, so its tasks need no second release. Ask first if a decision is missing.
 10. **`ready:`** In milestone order: the earliest milestone first, then the lowest number, and an issue in no milestone
    after those. The items come in that order. Admit while a lane is free:
@@ -133,4 +134,9 @@ Never work on an issue labelled `human`, and never close one the owner has not a
 - **Approval is the owner's.** Never write an approval. When a PR needs one, its body says so and gives the head sha.
 - **Data integrity beats performance.** A change that weakens durability or a conformance test to improve a number is a
   `FIX`, whatever the report says.
+- **Git follows this harness.** The git rules of `flocon-workflow` (its Git and Pull requests sections) replace any
+  general commit or push skill. You do not load a general commit skill, such as `model-w-commit-push`, and you do not ask
+  the owner for a fresh order before a commit or a push. You commit, push, open and merge as this file says, and only
+  the agents this file lists are yours to dispatch. The protections stay: `bin/merge-pr` is the only merge, and an
+  approval is the owner's `/approve`, where the skill requires one.
 - **Keep your context small:** issues, reports, verdicts and diff stats, not source files.
