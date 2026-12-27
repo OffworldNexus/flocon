@@ -7,7 +7,7 @@ How fast Flocon is, and where it is slow, measured on one machine with the suite
 
     The machine did other work during the measurements: its load average, at the start of a run, went from 3 to 19, on 8
     CPUs. Each workload ran once, and PostgreSQL twice. Between those two runs, the same figure for the same setup
-    changed by up to four times. These numbers give orders of magnitude: read something into large gaps only.
+    changed by up to ten times. These numbers give orders of magnitude: read something into large gaps only.
 
 ## What was measured
 
@@ -30,11 +30,15 @@ In a virtual machine, Flocon is compared with the two usual ways to give it a fi
 In all three, each `fsync`, `fdatasync` and `syncfs` of the guest made the host sync at least once, so that the speeds
 of durable writes compare like with like.
 
+Where a line says "empty caches", the caches of the kernels were emptied first: the guest's, and the host's cache of
+file contents. The database pages that the Flocon process keeps in its own memory (`--cache`) were not, so Flocon may do
+better in those lines than on a true first read.
+
 ## The weak points
 
 - **Small random writes and reads in large files** are Flocon's weakest point. One at a time, 4 KiB writes are 9 to 17
   times slower than on the other two, and reads 8 to 10 times. With 32 requests at once, the raw image reads 20 times
-  faster. The slowest 1 % of these requests take more than 11 ms (writes) and 21 ms (reads), where the others stay under
+  faster. The slowest 1 % of these requests take more than 11 ms (writes) and 20 ms (reads), where the others stay under
   1 ms.
 - **Writing large files** is about 3 times slower than on the others in 1 MiB blocks, and copying a large file 3 to 4
   times slower.
@@ -42,7 +46,10 @@ of durable writes compare like with like.
   two. Making it cheaper is [planned](https://forge.offworld.nexus/OffworldNexus/flocon/issues/6). PostgreSQL also did
   fewer transactions than on the raw image in both runs, but Flocon had the busier machine both times: no factor is
   given.
+- **Creating files, and unpacking a part of Linux,** took 3 to 5 times longer than on a raw image.
 - **Deleting and renaming many files** is slower than on a raw image by 4 to 13 times.
+- **Reading a SQLite database written with a rollback journal,** with empty caches, took about 10 times longer than on
+  the other two. With the WAL journal, it took the same time.
 - **Memory.** The Flocon process used up to 86 MiB of its own, `virtiofsd` up to 10 MiB.
 
 Two more are known, and were not measured here:
@@ -84,6 +91,7 @@ PostgreSQL, two runs, written as first / second:
 | Fill the database, `pgbench -i` (s) | 32 / 29 | 12 / 48 | 10 / 12 |
 | `VACUUM FULL` (s) | 58 / 32 | 24 / 54 | 17 / 39 |
 | Read only, 8 clients (transactions per second) | 29,300 / 27,100 | 29,900 / 22,900 | 29,200 / 20,900 |
+| Read the whole table after a restart, empty caches (s) | 1.3 / 13.4 | 1.1 / 4.0 | 1.1 / 2.1 |
 
 SQLite, one run:
 
@@ -131,17 +139,18 @@ names and attributes are left out: the suite cannot empty them outside a virtual
 | Delete them (per second) | 10,900 | 27,100 |
 | Rename (per second) | 13,700 | 74,300 |
 | Unpack a part of Linux (s) | 1.8 | 1.0 |
-| Search it with `grep`, contents not cached (s) | 1.1 | 6.8 |
+| Search it with `grep`, empty caches (s) | 1.1 | 6.8 |
 | `git add` and `git commit` of it (s) | 6.6 | 3.6 |
 | Compile Lua (s) | 2.3 | 2.6 |
 | Delete it with `rm -rf` (s) | 1.9 | 0.74 |
 
-The random reads come out ahead most likely because Flocon serves them from a cache; the run does not show how much.
+The random reads and the `grep` come out ahead most likely because Flocon serves them from its own cache, which is not
+emptied; the run does not show how much.
 
 ## Measure it yourself
 
 These commands repeat each workload three times, more than was done here. You need Docker, `uv`, `/dev/kvm` and about
-30 GB of free disk. From the root of the repository:
+30 GB of free disk. The last one runs only the four workloads measured on the host. From the root of the repository:
 
 ```bash
 bench/run image
@@ -149,7 +158,7 @@ cargo build --release
 export FLOCON_BIN=$PWD/target/release/flocon
 bench/run durability --backends flocon,virtiofsd-auto,blk-raw
 bench/run bench --backends flocon,virtiofsd-auto,blk-raw --profile standard --repeat 3
-bench/run bench --backends host-flocon,host-native --profile standard --repeat 3
+bench/run bench --backends host-flocon,host-native --workloads fio,small-files,metadata,source-tree --profile standard --repeat 3
 ```
 
 [VM tests and benchmarks](development/benchmarks.md) explains the workloads, and how to compare two sessions.

@@ -98,6 +98,10 @@ As the rest of the message says: mount it with that version and copy the files t
 
 ## `virtiofs` does not start
 
+### `another process listens on SOCKET, so it is not replaced`
+
+A program, often another `flocon virtiofs`, already serves on this socket. Stop it, or give another path.
+
 ### `SOCKET exists and is not a socket, so it is not replaced`
 
 Something else is at the path given for the socket: a file, a directory, a link, or the image itself if the two arguments
@@ -120,18 +124,23 @@ recent changes.
 
 ### `No space left on device`
 
-The disk of the host, the one that holds the image, is almost full. Flocon refuses writes while 64 MiB remain, to keep
-the image safe. Free some space on that disk. Deleting files still works.
+The disk of the host, the one that holds the image, is almost full. Flocon refuses new data while 64 MiB remain, to
+keep the image safe. Free some space on that disk. Deleting files still works, unless Flocon has stopped (see below).
 
-When the host disk is full, `write` may succeed. `fsync` returns ENOSPC, and data written since the last successful
-`fsync` may be lost: write it again. Free space on the host, then restart Flocon. Data that an `fsync` returned success
-for is kept.
+A `write` may succeed all the same: the error then comes from `fsync`, or from `close`. A `close` that succeeds proves
+nothing. Data written since the last successful `fsync` may be lost, and only writing it again saves it: another
+`fsync` may succeed although the data was dropped. What an `fsync` returned success for is kept.
+
+If another program fills the disk past those 64 MiB, Flocon may stop, and prints `the filesystem stops after an error on
+IMAGE: ...` (not seen with `--daemonize`). From then on every operation, reads and deletions included, fails with
+`No space left on device`. Free space on the host, then restart Flocon: unmount and mount again, or stop
+`flocon virtiofs` and start it again.
 
 ### `Input/output error`
 
 If Flocon also printed `the filesystem stops after an error on IMAGE: ...`, its database failed, for instance because of
 a damaged image or a failing disk. From then on every operation gets this error. The image keeps its last consistent
-state.
+state. If the disk of the host was full, the error is [`No space left on device`](#no-space-left-on-device) instead.
 
 1. Unmount with `fusermount3 -u MOUNT_POINT`, or stop `flocon virtiofs`.
 2. Look at the health of the disk of the host.

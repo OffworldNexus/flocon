@@ -23,6 +23,14 @@ through FUSE, or give it to a virtual machine through virtio-fs.
 
     Share an image with QEMU, or boot from it.
 
+- **[Reference](reference.md)**
+
+    Every command and option.
+
+- **[Troubleshooting](troubleshooting.md)**
+
+    Error messages, and what to do about them.
+
 - **[Durability](durability.md)**
 
     What survives a crash, and how to back up.
