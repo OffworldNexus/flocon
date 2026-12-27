@@ -35,6 +35,10 @@ const VIRTIO_F_VERSION_1: u32 = 32;
 const VIRTIO_RING_F_INDIRECT_DESC: u32 = 28;
 const VIRTIO_RING_F_EVENT_IDX: u32 = 29;
 const QUEUE_SIZE: usize = 1024;
+/// Request queues, beside the urgent one. The device offers all of them, and the
+/// machine's QEMU sets how many it uses. The most is 63: each queue has a bit in the
+/// `u64` mask of `queues_per_thread`, so the urgent queue and these make 64 bits.
+const REQUEST_QUEUES: usize = 63;
 
 /// Requests that wait for the disk.
 const FUSE_FSYNC: u32 = 20;
@@ -130,8 +134,6 @@ struct Device {
     shared: Arc<Shared>,
     pool: Pool,
     memory: RwLock<GuestMemoryAtomic<GuestMemoryMmap>>,
-    /// Requests queues, in addition to the urgent one.
-    queues: usize,
 }
 
 impl Device {
@@ -173,7 +175,7 @@ impl VhostUserBackend for Device {
     type Vring = Vring;
 
     fn num_queues(&self) -> usize {
-        1 + self.queues
+        1 + REQUEST_QUEUES
     }
 
     fn max_queue_size(&self) -> usize {
@@ -351,7 +353,7 @@ pub fn remove_socket(path: &Path) {
 
 /// Serves one virtual machine after another, for ever. A machine that restarts
 /// with a new process connects again.
-pub fn serve(store: Arc<Store>, socket: &Path, queues: usize, threads: usize) -> io::Result<()> {
+pub fn serve(store: Arc<Store>, socket: &Path, threads: usize) -> io::Result<()> {
     // The stale socket is removed here, after the check; it is the only thing
     // removed. The directory of the socket must be private to its owner, as
     // /run/user/$UID is: anyone who can write there could replace the socket between
@@ -375,7 +377,6 @@ pub fn serve(store: Arc<Store>, socket: &Path, queues: usize, threads: usize) ->
             pool: Pool::new(threads, &shared)?,
             shared,
             memory: RwLock::new(memory.clone()),
-            queues,
         };
         let mut daemon = VhostUserDaemon::new("flocon".into(), Arc::new(device), memory)
             .map_err(|e| other(&e))?;
