@@ -165,20 +165,22 @@ fn wait_until_serving(serving: &mut Serving, socket: &Path) {
 }
 
 /// A machine connects and gets an answer: the server serves, it is not only bound.
-fn assert_serves(socket: &Path) {
+/// The machine is returned, still connected. A test must keep it until its server
+/// has been stopped: dropping it at once lets the server leave the session while
+/// SIGTERM arrives, and a server that then syncs after its store closed exits with
+/// an error.
+fn assert_serves(socket: &Path) -> Frontend {
     let path = socket.to_owned();
     let (done, answered) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let features = Frontend::connect(&path, 1).and_then(|frontend| frontend.get_features());
-        let _ = done.send(features);
+        let answer =
+            Frontend::connect(&path, 1).and_then(|machine| machine.get_features().map(|_| machine));
+        let _ = done.send(answer);
     });
-    let features = answered
+    let answer = answered
         .recv_timeout(PATIENCE)
         .expect("the server did not answer a machine");
-    assert!(
-        features.is_ok(),
-        "the server did not answer a machine: {features:?}"
-    );
+    answer.unwrap_or_else(|e| panic!("the server did not answer a machine: {e:?}"))
 }
 
 fn stop(serving: &mut Serving) {
@@ -264,6 +266,7 @@ fn replaces_a_stale_socket_left_by_an_earlier_run() {
     stale_socket(&socket);
     let mut serving = Serving(spawn(&image, &socket));
     wait_until_serving(&mut serving, &socket);
+    let _machine = assert_serves(&socket);
     stop(&mut serving);
 }
 
@@ -292,7 +295,7 @@ fn refuses_a_socket_another_process_serves() {
         serving.0.try_wait().unwrap().is_none(),
         "the first flocon virtiofs stopped"
     );
-    assert_serves(&socket);
+    let _machine = assert_serves(&socket);
     stop(&mut serving);
 }
 
@@ -339,6 +342,7 @@ fn refuses_a_socket_while_a_machine_is_connected() {
     refusal.assert_refused_because("another process listens on");
     machine.get_features().unwrap();
     drop(machine);
+    let _machine = assert_serves(&socket);
     stop(&mut serving);
 }
 
