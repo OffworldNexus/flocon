@@ -51,4 +51,4 @@ a mirror. See [Contributing](https://offworldnexus.github.io/flocon/contributing
 
 ## Licence
 
-[WTFPL](LICENSE).
+[Apache 2.0](LICENSE).

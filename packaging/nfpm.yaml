@@ -10,7 +10,7 @@ priority: optional
 maintainer: Offworld Nexus <packages@offworld.nexus>
 vendor: Offworld Nexus
 homepage: https://offworldnexus.github.io/flocon/
-license: WTFPL
+license: Apache-2.0
 description: |-
   Filesystem in a single SQLite file
   Flocon stores a complete Linux filesystem in one file. Mount it through FUSE,
