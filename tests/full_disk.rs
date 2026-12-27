@@ -27,6 +27,10 @@ const SMALL_DISK: u64 = 96 << 20;
 const BLOCK: usize = 64 << 10;
 /// What Flocon keeps back from a full disk, for its log and for deletions.
 const RESERVE: u64 = 64 << 20;
+/// Room above `RESERVE` that fits a 4 KiB write (its reservation is 72 KiB) and not
+/// a 64 KiB one (192 KiB), so that a large write is refused and a small one after it
+/// is accepted.
+const SMALL_ROOM: u64 = 128 << 10;
 
 /// Runs `body` on a small disk. The test binary runs again inside a private user
 /// and mount namespace, with a tmpfs of `SMALL_DISK` mounted on a directory, and
@@ -46,7 +50,7 @@ fn on_small_disk(test: &str, body: fn(&Path)) {
             "-Urm",
             "sh",
             "-c",
-            r#"mount -t tmpfs -o size="$3" tmpfs "$1" && FLOCON_SMALL_DISK="$1" exec "$2" --exact "$4" --nocapture"#,
+            r#"mount -t tmpfs -o size="$3" tmpfs "$1" && FLOCON_SMALL_DISK="$1" exec "$2" --exact "$4" --ignored --nocapture"#,
             "sh",
         ])
         .arg(dir.path())
@@ -57,6 +61,13 @@ fn on_small_disk(test: &str, body: fn(&Path)) {
         .expect("unshare is needed to make a small disk: user namespaces must be allowed");
     report(&out);
     assert!(out.status.success(), "{test} failed on its small disk");
+    // Without --ignored the inner run skips the body and still exits 0: the one test
+    // of the inner run must have passed, or this test has checked nothing.
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("test result: ok. 1 passed; 0 failed"),
+        "{test} did not run its body on its small disk"
+    );
 }
 
 fn report(out: &Output) {
@@ -297,18 +308,33 @@ fn errno<T>(r: &io::Result<T>) -> Option<i32> {
     r.as_ref().err().and_then(|e| e.raw_os_error())
 }
 
-/// After a crash and a restart, the file is what the last successful fsync covered:
-/// nothing beyond that size, and all the bytes up to it are there.
-fn assert_cut_to_synced(mount: &Mount, synced: usize) {
+/// After a crash and a restart, what the last successful fsync covered (the first
+/// `synced` bytes) is all there. Beyond it, the file may hold later writes in full,
+/// in part (zeros where a refused write was), or not at all: a commit that ran in
+/// the background may have kept them. Returns the whole file.
+fn contents_after_restart(mount: &Mount, synced: usize) -> Vec<u8> {
     let file = File::open(mount.file()).expect("the file is there after the restart");
-    let size = file.metadata().unwrap().len();
-    assert_eq!(
-        size, synced as u64,
-        "the file is cut back to what fsync covered"
-    );
-    let mut buf = vec![0u8; synced];
+    let size = file.metadata().unwrap().len() as usize;
+    assert!(size >= synced, "fsynced data was cut: {size} < {synced}");
+    let mut buf = vec![0u8; size];
     file.read_exact_at(&mut buf, 0).unwrap();
-    assert!(buf.iter().all(|&b| b == 7), "fsynced data is missing");
+    assert!(
+        buf[..synced].iter().all(|&b| b == 7),
+        "fsynced data is missing"
+    );
+    buf
+}
+
+/// For the tests whose later commit failed: the store stopped, so nothing that came
+/// after the last successful fsync was committed, and the file is exactly that size.
+fn assert_cut_to_synced(mount: &Mount, synced: usize) {
+    let size = contents_after_restart(mount, synced).len();
+    assert_eq!(size, synced, "the file is cut back to what fsync covered");
+}
+
+/// Opens the file for writing, without truncating it.
+fn open_for_writing(path: &Path) -> File {
+    OpenOptions::new().write(true).open(path).unwrap()
 }
 
 /// The disk fills before the program writes. Every write is refused, the fsync
@@ -321,13 +347,14 @@ fn margin_is_reported_by_fsync() {
         let file = create(&mount.file());
         assert!(write_blocks(&file, 0, 16).is_empty());
         file.sync_all().expect("fsync before the disk fills");
-        // Exactly what Flocon keeps back: every write is then refused, whatever the
-        // timing of the commits. (With room above it, the data of the open transaction
-        // is not counted against that room, so the writes may still be committed.)
+        // Exactly what Flocon keeps back. The kernel holds the writes, so write returns
+        // success; the refusal comes back from the fsync that sends them.
         fill(dir, RESERVE);
         let writes = write_blocks(&file, 16, 64);
+        println!("margin: write errors {writes:?}");
+        assert!(writes.is_empty(), "write returns success on a full disk");
         let fsync = file.sync_all();
-        println!("margin: write errors {writes:?}, fsync {fsync:?}");
+        println!("margin: fsync {fsync:?}");
         assert_eq!(
             errno(&fsync),
             Some(libc::ENOSPC),
@@ -337,7 +364,7 @@ fn margin_is_reported_by_fsync() {
         println!("margin: close {closed:?}");
         mount.crash();
         mount.restart();
-        assert_cut_to_synced(&mount, 16 * BLOCK);
+        contents_after_restart(&mount, 16 * BLOCK);
         mount.check();
     });
 }
@@ -437,6 +464,7 @@ fn close_reports_a_refused_write() {
         fill(dir, RESERVE);
         let writes = write_blocks(&file, 16, 32);
         println!("refused: write errors {writes:?}");
+        assert!(writes.is_empty(), "write returns success on a full disk");
         let closed = close(file);
         println!("refused: close {closed:?}");
         assert_eq!(
@@ -446,7 +474,7 @@ fn close_reports_a_refused_write() {
         );
         mount.crash();
         mount.restart();
-        assert_cut_to_synced(&mount, 16 * BLOCK);
+        contents_after_restart(&mount, 16 * BLOCK);
         mount.check();
     });
 }
@@ -477,6 +505,110 @@ fn close_is_ok_when_the_commit_fails_later() {
         mount.crash();
         mount.restart();
         assert_cut_to_synced(&mount, 16 * BLOCK);
+        mount.check();
+    });
+}
+
+/// Synced data, then room for a small write only, then a fresh daemon (it has no
+/// room counted, so its first write asks the host) and a new descriptor: blocks
+/// 16..32 are written, as one large write, then a 4 KiB write at block 32. The
+/// kernel holds both, so both writes return success. Returns the descriptor, open.
+fn partial_writes(dir: &Path, mount: &Mount) -> File {
+    let file = create(&mount.file());
+    assert!(write_blocks(&file, 0, 16).is_empty());
+    file.sync_all().expect("fsync before the disk fills");
+    close(file).expect("close after a successful fsync");
+    fill(dir, RESERVE + SMALL_ROOM);
+    mount.stop();
+    mount.start();
+    let file = open_for_writing(&mount.file());
+    let big = write_blocks(&file, 16, 32);
+    assert!(big.is_empty(), "write returns success for the large write");
+    let small = file.write_all_at(&[7; 4096], (32 * BLOCK) as u64);
+    assert!(small.is_ok(), "write returns success for the small write");
+    file
+}
+
+/// What a partial write leaves: the synced part is intact (checked by
+/// `contents_after_restart`), and the bytes after it are the program's data, or zeros
+/// where a refused write was. Nothing beyond what the program wrote is there. Which
+/// writes are kept depends on the commits and on the kernel's requests, so the test
+/// does not fix them.
+fn assert_later_bytes(kept: &[u8], synced: usize) {
+    assert!(
+        kept.len() <= 32 * BLOCK + 4096,
+        "bytes beyond what was written"
+    );
+    assert!(
+        kept[synced..].iter().all(|&b| b == 0 || b == 7),
+        "a later byte is neither the program's data nor a hole"
+    );
+}
+
+/// A large write is refused and a smaller one after it is accepted: the file then has
+/// its full size, with a hole where the refused data should be. fsync reports the
+/// refusal, since the kernel keeps the error of a write it could not flush.
+#[test]
+#[ignore = "needs a user namespace, a mount and /dev/fuse: run by tests/conformance/run"]
+fn partial_write_is_reported_by_fsync() {
+    on_small_disk("partial_write_is_reported_by_fsync", |dir| {
+        let mount = Mount::new(dir);
+        let file = partial_writes(dir, &mount);
+        let fsync = file.sync_all();
+        println!("partial: fsync {fsync:?}");
+        assert_eq!(
+            errno(&fsync),
+            Some(libc::ENOSPC),
+            "fsync must report the refused write"
+        );
+        // The store is alive: a lookup of a missing name is answered, not refused.
+        let absent = fs::metadata(mount.mnt.join("absent"));
+        assert_eq!(errno(&absent), Some(libc::ENOENT), "the store did not stop");
+        // fsync has reported the error already. A close after it may report it again or
+        // not: ENOSPC was seen on the host, success in the container. Both are right, and
+        // neither is silent.
+        let closed = close(file);
+        println!("partial: close after the fsync {closed:?}");
+        assert!(
+            matches!(errno(&closed), None | Some(libc::ENOSPC)),
+            "close returns success or ENOSPC: {closed:?}"
+        );
+        // A clean stop commits the open transaction (`Store::close`, from `destroy`).
+        // Without the ballast there is room for that commit, so what Flocon accepted
+        // is kept.
+        fs::remove_file(dir.join("ballast")).unwrap();
+        mount.stop();
+        mount.start();
+        let kept = contents_after_restart(&mount, 16 * BLOCK);
+        println!(
+            "partial: after the clean stop the file is {} bytes",
+            kept.len()
+        );
+        assert_later_bytes(&kept, 16 * BLOCK);
+        mount.check();
+    });
+}
+
+/// The same partial write, closed without an fsync: close flushes what the kernel
+/// holds and reports the refusal.
+#[test]
+#[ignore = "needs a user namespace, a mount and /dev/fuse: run by tests/conformance/run"]
+fn partial_write_is_reported_by_close() {
+    on_small_disk("partial_write_is_reported_by_close", |dir| {
+        let mount = Mount::new(dir);
+        let file = partial_writes(dir, &mount);
+        let closed = close(file);
+        println!("partial: close {closed:?}");
+        assert_eq!(
+            errno(&closed),
+            Some(libc::ENOSPC),
+            "close must report the refused write"
+        );
+        mount.crash();
+        mount.restart();
+        let kept = contents_after_restart(&mount, 16 * BLOCK);
+        println!("partial: after the crash the file is {} bytes", kept.len());
+        assert_later_bytes(&kept, 16 * BLOCK);
         mount.check();
     });
 }

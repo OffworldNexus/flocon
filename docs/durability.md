@@ -41,9 +41,23 @@ A program that writes to a file on a full disk sees this:
   took the data into the open transaction; the commit that would have put it on the disk failed later, when another
   program had taken the room. This is what `close_is_ok_when_the_commit_fails_later` tests.
 
-In both cases the file is cut back after a crash and a restart to the size that the last successful `fsync` covered, and
-the bytes up to that size are all there. Nothing beyond it is kept. Before the crash, the kernel may still show the full
-size and the data from its own cache: that is the "full size with data missing" of a program that did not `fsync`.
+After a crash and a restart, what the last successful `fsync` covered is kept: all the bytes up to its end are there.
+Writes after it are not promised. Flocon decides request by request whether there is room for each one, and commits in
+the background, so a later write may be kept in full, in part, or not at all. A large write can be refused while a
+smaller one after it is accepted.
+
+The tests `partial_write_is_reported_by_fsync` and `partial_write_is_reported_by_close` show this. In both, a large write
+is refused and a 4 KiB write after it is accepted by the kernel, then:
+
+- `fsync` returns `ENOSPC`. A `close` after it may return `ENOSPC` again or success, since `fsync` has already reported the
+  error. Nothing is reported silently.
+- `close` without `fsync` returns `ENOSPC`.
+- After a crash, the file holds only the synced part. After a clean stop, it holds the synced part and a prefix of the
+  pieces Flocon accepted: shorter than what the program wrote.
+
+The "full size with data missing" of a program that did not `fsync` is therefore possible in another form: a later piece
+accepted after a refused one leaves zeros where the refused data should be, at the full size. The tests do not reproduce
+that case, since the kernel decides the order and size of the requests. What `fsync` covered is kept in every case.
 
 Everything that an `fsync` returned for successfully survives a crash of Flocon: it is on the host's disk, and the image
 still passes `flocon check`.
