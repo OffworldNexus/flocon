@@ -31,6 +31,9 @@ const RESERVE: u64 = 64 << 20;
 /// a 64 KiB one (192 KiB), so that a large write is refused and a small one after it
 /// is accepted.
 const SMALL_ROOM: u64 = 128 << 10;
+/// Where the small write goes: past a gap after the large one, so that the kernel
+/// cannot send both in one request.
+const SMALL_AT: usize = 40 * BLOCK;
 
 /// Runs `body` on a small disk. The test binary runs again inside a private user
 /// and mount namespace, with a tmpfs of `SMALL_DISK` mounted on a directory, and
@@ -325,8 +328,9 @@ fn contents_after_restart(mount: &Mount, synced: usize) -> Vec<u8> {
     buf
 }
 
-/// For the tests whose later commit failed: the store stopped, so nothing that came
-/// after the last successful fsync was committed, and the file is exactly that size.
+/// For the tests where nothing that came after the last successful fsync was
+/// committed (every write was refused, or the store stopped on a failed commit):
+/// the file is exactly the size that fsync covered.
 fn assert_cut_to_synced(mount: &Mount, synced: usize) {
     let size = contents_after_restart(mount, synced).len();
     assert_eq!(size, synced, "the file is cut back to what fsync covered");
@@ -347,6 +351,11 @@ fn margin_is_reported_by_fsync() {
         let file = create(&mount.file());
         assert!(write_blocks(&file, 0, 16).is_empty());
         file.sync_all().expect("fsync before the disk fills");
+        let other = mount.mnt.join("other");
+        let held = create(&other);
+        assert!(write_blocks(&held, 0, 1).is_empty());
+        held.sync_all().expect("fsync before the disk fills");
+        close(held).expect("close after a successful fsync");
         // Exactly what Flocon keeps back. The kernel holds the writes, so write returns
         // success; the refusal comes back from the fsync that sends them.
         fill(dir, RESERVE);
@@ -362,9 +371,10 @@ fn margin_is_reported_by_fsync() {
         );
         let closed = close(file);
         println!("margin: close {closed:?}");
+        fs::remove_file(&other).expect("deleting a file still works on a full disk");
         mount.crash();
         mount.restart();
-        contents_after_restart(&mount, 16 * BLOCK);
+        assert_cut_to_synced(&mount, 16 * BLOCK);
         mount.check();
     });
 }
@@ -474,7 +484,7 @@ fn close_reports_a_refused_write() {
         );
         mount.crash();
         mount.restart();
-        contents_after_restart(&mount, 16 * BLOCK);
+        assert_cut_to_synced(&mount, 16 * BLOCK);
         mount.check();
     });
 }
@@ -511,8 +521,8 @@ fn close_is_ok_when_the_commit_fails_later() {
 
 /// Synced data, then room for a small write only, then a fresh daemon (it has no
 /// room counted, so its first write asks the host) and a new descriptor: blocks
-/// 16..32 are written, as one large write, then a 4 KiB write at block 32. The
-/// kernel holds both, so both writes return success. Returns the descriptor, open.
+/// 16..32 are written, then 4 KiB at `SMALL_AT`. The kernel holds both, so every
+/// write returns success. Returns the descriptor, open.
 fn partial_writes(dir: &Path, mount: &Mount) -> File {
     let file = create(&mount.file());
     assert!(write_blocks(&file, 0, 16).is_empty());
@@ -524,7 +534,7 @@ fn partial_writes(dir: &Path, mount: &Mount) -> File {
     let file = open_for_writing(&mount.file());
     let big = write_blocks(&file, 16, 32);
     assert!(big.is_empty(), "write returns success for the large write");
-    let small = file.write_all_at(&[7; 4096], (32 * BLOCK) as u64);
+    let small = file.write_all_at(&[7; 4096], SMALL_AT as u64);
     assert!(small.is_ok(), "write returns success for the small write");
     file
 }
@@ -536,7 +546,7 @@ fn partial_writes(dir: &Path, mount: &Mount) -> File {
 /// does not fix them.
 fn assert_later_bytes(kept: &[u8], synced: usize) {
     assert!(
-        kept.len() <= 32 * BLOCK + 4096,
+        kept.len() <= SMALL_AT + 4096,
         "bytes beyond what was written"
     );
     assert!(
@@ -545,8 +555,8 @@ fn assert_later_bytes(kept: &[u8], synced: usize) {
     );
 }
 
-/// A large write is refused and a smaller one after it is accepted: the file then has
-/// its full size, with a hole where the refused data should be. fsync reports the
+/// A large write is refused and a smaller one further on is accepted: the file then
+/// has its full size, with zeros where refused data should be. fsync reports the
 /// refusal, since the kernel keeps the error of a write it could not flush.
 #[test]
 #[ignore = "needs a user namespace, a mount and /dev/fuse: run by tests/conformance/run"]
@@ -585,6 +595,15 @@ fn partial_write_is_reported_by_fsync() {
             kept.len()
         );
         assert_later_bytes(&kept, 16 * BLOCK);
+        assert_eq!(kept.len(), SMALL_AT + 4096, "the small write is kept");
+        assert!(
+            kept[SMALL_AT..].iter().all(|&b| b == 7),
+            "the small write is kept whole"
+        );
+        assert!(
+            kept[16 * BLOCK..32 * BLOCK].contains(&0),
+            "the refused data leaves zeros"
+        );
         mount.check();
     });
 }

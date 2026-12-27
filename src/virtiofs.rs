@@ -6,8 +6,10 @@
 //! `fsync` does not delay the reads behind it.
 
 use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -244,25 +246,105 @@ impl VhostUserBackend for Device {
 /// socket: the link itself is not a socket, and removing it would delete a file
 /// that is not one. The decision is made on the file at the path, not on its name:
 /// the image may be reached by a hard link or a symlink, and both are refused.
+///
+/// A socket that a process listens on is refused too: replacing it would take the
+/// machines of a running server away from it. See `listened_to`.
 pub fn check_socket_path(path: &Path) -> io::Result<bool> {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_socket() => Ok(true),
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
+        Ok(meta) if meta.file_type().is_socket() => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "{} exists and is not a socket, so it is not replaced",
+                    path.display()
+                ),
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    if listened_to(path)? {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
             format!(
-                "{} exists and is not a socket, so it is not replaced",
+                "another process listens on {}, so it is not replaced",
+                path.display()
+            ),
+        ));
+    }
+    Ok(true)
+}
+
+/// Says whether a process listens on the socket. Nothing listens on a stale
+/// socket, so a connect to it is refused. A connect that gets through is taken by
+/// the server as a machine that leaves at once: it reads the end of the connection
+/// and goes back to waiting, and no machine is disturbed. A waiting server takes
+/// the connect at its next accept; a serving one takes it after the machine
+/// leaves. A connect that would wait, because the server's queue is full, fails
+/// with `WouldBlock`: a busy server is a live one. Any other error is taken as a
+/// live socket too, and refused.
+fn listened_to(path: &Path) -> io::Result<bool> {
+    match connect_now(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => Ok(false),
+        Err(e) => Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            format!(
+                "cannot tell whether {} is in use, so it is not replaced: {e}",
                 path.display()
             ),
         )),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
     }
 }
 
+/// Connects without waiting. `UnixStream::connect` waits while the listener's queue
+/// of pending connections is full, and a busy server may never empty it: a probe
+/// would hang the command. Here a full queue is `WouldBlock`.
+fn connect_now(path: &Path) -> io::Result<UnixStream> {
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: a zeroed `sockaddr_un` is valid: it holds only integers and arrays of them.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.len() >= addr.sun_path.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is too long for a socket path", path.display()),
+        ));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (to, from) in addr.sun_path.iter_mut().zip(bytes) {
+        *to = *from as libc::c_char;
+    }
+    // SAFETY: socket takes no pointers. A negative result is an error, checked below.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fd is a new descriptor, and nothing else owns it.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+    // SAFETY: fd is an open socket, and addr is a sockaddr_un of `len` bytes that lives
+    // across the call. The kernel reads it and keeps no pointer to it.
+    let rc = unsafe { libc::connect(fd.as_raw_fd(), std::ptr::from_ref(&addr).cast(), len) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(UnixStream::from(fd))
+}
+
 /// Removes the socket on exit, but only if it is still a socket: the path may have
-/// been given to another file while the machines were served.
+/// been given to another file while the machines were served. It does not probe:
+/// the server is still listening here, and would take the probe for a machine.
 pub fn remove_socket(path: &Path) {
-    if let Ok(true) = check_socket_path(path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_socket()
+    {
         let _ = std::fs::remove_file(path);
     }
 }
@@ -273,7 +355,8 @@ pub fn serve(store: Arc<Store>, socket: &Path, queues: usize, threads: usize) ->
     // The stale socket is removed here, after the check; it is the only thing
     // removed. The directory of the socket must be private to its owner, as
     // /run/user/$UID is: anyone who can write there could replace the socket between
-    // the two.
+    // the two. Two servers started on one path at the same instant can both find it
+    // stale: the check and the removal are not one step.
     if check_socket_path(socket)? {
         std::fs::remove_file(socket)?;
     }
