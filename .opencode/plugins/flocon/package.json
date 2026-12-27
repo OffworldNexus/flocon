@@ -1,0 +1,19 @@
+{
+  "name": "flocon-harness",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Flocon's development harness for OpenCode: policy guard, lanes, and event-driven wakeups of the conductor.",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "scripts": {
+    "test": "bun test --timeout 60000",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "2.5.1",
+    "@types/bun": "1.3.4",
+    "typescript": "5.9.3"
+  }
+}

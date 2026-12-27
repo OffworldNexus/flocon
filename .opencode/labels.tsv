@@ -1,0 +1,20 @@
+name	color	description
+kind:task	1d76db	One reviewed change: one worktree, one branch, one PR
+kind:bug	d73a4a	A defect, worked on like a task
+kind:epic	5319e7	Groups issues; planned into tasks, never implemented itself
+status:triage	ededed	Proposed; the owner has not released it
+status:ready	0e8a16	Released: admitted when its blockers are closed and a lane is free
+status:active	1d76db	Work is in progress in its worktree
+status:review	c5def5	PR open, waiting on checks, the reviewer or the owner
+status:blocked	b60205	Waits on another issue or on the owner
+area:engine	006b75	Storage engine and SQLite schema
+area:fuse	006b75	FUSE front end
+area:virtiofs	006b75	virtio-fs vhost-user front end
+area:conformance	006b75	POSIX and crash-consistency conformance
+area:bench	006b75	Benchmarks
+area:docs	006b75	Documentation
+area:packaging	006b75	Packages and releases
+area:harness	006b75	The agentic development harness
+area:ci	006b75	Continuous integration
+human	fbca04	Intended for a human: no agent works on it or closes it on its own
+needs-approval	fbca04	The PR merges only after an approver comments /approve with its head sha

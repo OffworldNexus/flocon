@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# The merge call itself, for bin/merge-pr only: every condition is checked there, before this runs.
+#   forge-merge <pr number> <40-character head sha>
+# It calls the REST endpoint rather than `fj pr merge` because the endpoint takes head_commit_id: the forge refuses the
+# merge when the branch moved after the checks were read. fj has no such option.
+set -euo pipefail
+# shellcheck disable=SC2034  # read by forge-request.sh
+forge_tool="forge-merge"
+[[ $# -eq 2 && "$1" =~ ^[0-9]+$ && "$2" =~ ^[0-9a-f]{40}$ ]] || { echo "usage: forge-merge <pr> <head sha>" >&2; exit 2; }
+# shellcheck source=.opencode/bin/forge-request.sh
+source "$(dirname "${BASH_SOURCE[0]}")/forge-request.sh"
+
+forge_request POST "/repos/OffworldNexus/flocon/pulls/$1/merge" "{\"Do\":\"merge\",\"head_commit_id\":\"$2\"}"
+if [[ "$status" -ge 300 ]]; then
+  echo "forge-merge: HTTP $status" >&2
+  exit 1
+fi

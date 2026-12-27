@@ -1,0 +1,52 @@
+# A whole filesystem in one SQLite file
+
+![A snow bunting, Flocon's mascot](brand/mascot.svg){ width=260 align=right }
+
+Flocon ("snowflake" in French) stores a complete Linux filesystem in a single SQLite database. Mount it on your machine
+through FUSE, or give it to a virtual machine through virtio-fs.
+
+<div class="grid cards" markdown>
+
+- **[Getting started](getting-started.md)**
+
+    Build Flocon, create an image, mount it.
+
+- **[Virtual machines](virtual-machines.md)**
+
+    Share an image with QEMU, or boot from it.
+
+- **[Durability](durability.md)**
+
+    What survives a crash, and how to back up.
+
+- **[How it works](how-it-works.md)**
+
+    The schema, the transactions, the caches.
+
+</div>
+
+## Why
+
+A directory full of files is slow to copy, awkward to snapshot and hard to move between machines. A disk image is one
+file, but its size is fixed and only a kernel can read it.
+
+A Flocon image is one file too. It grows and shrinks with its content, is always consistent, and any SQLite client can
+look inside:
+
+```console
+$ sqlite3 disk.flocon "select cast(name as text), size from dirent join inode on inode.id = child limit 3"
+etc|0
+hostname|7
+usr|0
+```
+
+Look, but don't write: Flocon relies on rules that SQLite does not know about.
+
+## Limits
+
+- Linux only.
+- One Flocon process per image, so one host or one virtual machine at a time.
+- A file can reach 128 TiB, and an image can hold 4 billion files.
+- Access times are those of the last explicit change, as with `noatime`.
+- `fallocate` extends a file but does not reserve space.
+- The format may change before 1.0. A version refuses the images it cannot read.

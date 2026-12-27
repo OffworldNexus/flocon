@@ -1,0 +1,4 @@
+# Forge logins that the harness trusts, one per line.
+# Their issues and comments are work; everyone else's are shown to the owner and nothing more. Their
+# `/approve <head sha>` comment is what a protected change needs. Always read from `develop`, never from a PR branch.
+Xowap

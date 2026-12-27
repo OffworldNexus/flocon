@@ -1,0 +1,163 @@
+//! The on-disk format, and how connections to it are configured.
+
+use std::path::Path;
+
+use rusqlite::{Connection, OpenFlags, params};
+
+use super::error::{Error, Result};
+use super::inode::{Inode, now};
+use super::{CHUNK, ROOT, vfs};
+
+/// "FLCN", in the SQLite header, so that `file` and others can tell an image
+/// from any other database.
+const APPLICATION_ID: i64 = 0x464c_434e;
+/// Bumped whenever an older Flocon could misread the image.
+const FORMAT: i64 = 2;
+pub const PAGE_SIZE: i64 = 4096;
+
+/// - `inode.parent` is only meaningful for directories, which have one.
+/// - `inode.nlink = 0` marks a file that was deleted while in use. It is erased
+///   once nobody uses it any more, or at the next opening after a crash.
+/// - `inode.alloc` is the sum of the lengths of its chunks.
+/// - `dirent.id` doubles as the position of the entry in a directory listing.
+/// - `chunk.id` is `inode << 31 | index`. The chunks of a file are therefore
+///   next to each other and need no index. A missing chunk is a hole, a chunk
+///   shorter than `CHUNK` continues with zeros, and nothing but zeros may lie
+///   past the end of the file.
+const SCHEMA: &str = "
+create table meta (key text primary key, value) without rowid;
+create table inode (
+    id integer primary key,
+    mode integer not null,
+    uid integer not null,
+    gid integer not null,
+    rdev integer not null,
+    nlink integer not null,
+    flags integer not null,
+    parent integer not null,
+    size integer not null,
+    alloc integer not null,
+    atime integer not null,
+    mtime integer not null,
+    ctime integer not null,
+    btime integer not null
+);
+create index inode_orphan on inode (id) where nlink = 0;
+create table dirent (
+    id integer primary key,
+    parent integer not null,
+    name blob not null,
+    child integer not null
+);
+create unique index dirent_name on dirent (parent, name);
+create index dirent_list on dirent (parent);
+create table chunk (id integer primary key, data blob not null);
+create table xattr (
+    inode integer not null,
+    name blob not null,
+    value blob not null,
+    primary key (inode, name)
+) without rowid;
+";
+
+/// Settings of every connection. `synchronous = NORMAL` keeps the database
+/// consistent through a power cut; the store itself makes commits durable, see
+/// `Store::sync`. Memory mapping stays off: it would make the whole image count
+/// as the memory of this process.
+fn configure(conn: &Connection, cache_kib: usize) -> Result<()> {
+    conn.execute_batch(&format!(
+        "pragma synchronous = normal;
+         pragma foreign_keys = off;
+         pragma temp_store = memory;
+         pragma mmap_size = 0;
+         pragma cache_size = -{cache_kib};
+         pragma wal_autocheckpoint = 0;"
+    ))?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    conn.set_prepared_statement_cache_capacity(64);
+    Ok(())
+}
+
+/// Creates an image, whose root directory gets this mode and owner.
+pub fn create(path: &Path, mode: u32, uid: u32, gid: u32) -> Result<()> {
+    if path.metadata().is_ok_and(|m| m.len() > 0) {
+        return Err(Error::Image(format!("{} already exists", path.display())));
+    }
+    let mut conn = Connection::open(path)?;
+    // Order matters: neither the page size nor auto_vacuum can change once the
+    // first table exists, nor the page size once in WAL mode.
+    conn.execute_batch(&format!(
+        "pragma page_size = {PAGE_SIZE};
+         pragma auto_vacuum = incremental;
+         pragma journal_mode = wal;"
+    ))?;
+    configure(&conn, 2048)?;
+    let tx = conn.transaction()?;
+    tx.execute_batch(SCHEMA)?;
+    tx.execute("insert into meta values ('chunk_size', ?)", [CHUNK as i64])?;
+    let now = now();
+    Inode {
+        ino: ROOT,
+        mode: libc::S_IFDIR | (mode & 0o7777),
+        uid,
+        gid,
+        rdev: 0,
+        nlink: 2,
+        flags: 0,
+        parent: ROOT,
+        size: 0,
+        alloc: 0,
+        atime: now,
+        mtime: now,
+        ctime: now,
+        btime: now,
+    }
+    .insert_row(&tx)?;
+    tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+    tx.pragma_update(None, "user_version", FORMAT)?;
+    tx.commit()?;
+    conn.execute_batch("pragma synchronous = full; pragma wal_checkpoint(truncate);")?;
+    Ok(())
+}
+
+/// Opens a connection to an image, after checking that it is one.
+pub fn open(path: &Path, cache_kib: usize) -> Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    vfs::register();
+    let conn = Connection::open_with_flags_and_vfs(path, flags, vfs::NAME)?;
+    let pragma = |name: &str| conn.pragma_query_value(None, name, |r| r.get::<_, i64>(0));
+    let not_ours = || Error::Image(format!("{} is not a Flocon image", path.display()));
+    let id = pragma("application_id").map_err(|_| not_ours())?;
+    let format = pragma("user_version").map_err(|_| not_ours())?;
+    if id != APPLICATION_ID {
+        let old: bool = conn.query_row(
+            "select count(*) = 3 from sqlite_schema where type = 'table' and name in ('inode', 'link', 'block')",
+            [],
+            |r| r.get(0),
+        )?;
+        return Err(if old {
+            Error::Image(format!(
+                "{} was made by Flocon 0.1, whose format is no longer supported: mount it with that version and copy the files to a new image",
+                path.display()
+            ))
+        } else {
+            not_ours()
+        });
+    }
+    if format != FORMAT {
+        return Err(Error::Image(format!(
+            "{} has format {format}, this version of Flocon reads format {FORMAT}",
+            path.display()
+        )));
+    }
+    let chunk: i64 = conn.query_row(
+        "select value from meta where key = 'chunk_size'",
+        params![],
+        |r| r.get(0),
+    )?;
+    if chunk != CHUNK as i64 {
+        return Err(Error::Image(format!("unsupported chunk size {chunk}")));
+    }
+    configure(&conn, cache_kib)?;
+    Ok(conn)
+}

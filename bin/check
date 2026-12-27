@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Every check CI runs, in one command, from the main checkout or any worktree.
+# Usage: bin/check             everything
+#        bin/check --harness   only the harness: scripts, plugin, prompts, and the leak check
+# Silent on success. On failure the full log is kept and its tail is printed.
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+plugin="$root/.opencode/plugins/flocon"
+case "${1:-}" in
+  "" | --harness) ;;
+  *) echo "usage: bin/check [--harness]" >&2; exit 2 ;;
+esac
+
+mkdir -p "$root/.opencode/state"
+log="$(mktemp "$root/.opencode/state/check-XXXXXX.log")"
+cd "$root"
+
+step() {
+  local name=$1
+  shift
+  echo "== $name" >>"$log"
+  if ! "$@" >>"$log" 2>&1; then
+    tail -n 60 "$log" >&2
+    echo "bin/check: FAILED at: $name (full log: $log)" >&2
+    exit 1
+  fi
+}
+in_plugin() { (cd "$plugin" && nice -n 19 "$@"); }
+cargo_step() { "$root/bin/heavy" cargo "$@"; }
+
+if command -v shellcheck >/dev/null 2>&1; then
+  step "shellcheck" shellcheck -x "$root"/bin/* "$root"/.opencode/bin/*
+fi
+step "plugin dependencies" in_plugin bun install --frozen-lockfile
+step "plugin typecheck" in_plugin bun x tsc --noEmit
+step "plugin tests" in_plugin bun test --timeout 60000
+step "harness lint" in_plugin bun src/lint.ts "$root"
+step "leaks (private names, machine paths)" in_plugin bun src/leaks.ts "$root"
+
+if [[ "${1:-}" != --harness ]]; then
+  step "cargo fmt" cargo_step fmt --all --check
+  step "cargo clippy" cargo_step clippy --all-targets -- -D warnings
+  step "cargo test" cargo_step test
+  if [[ -f "$root/deny.toml" ]]; then step "cargo deny" cargo_step deny check; fi
+fi
+
+rm -f "$log"
