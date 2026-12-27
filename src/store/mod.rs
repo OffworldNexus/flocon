@@ -27,7 +27,7 @@ mod usage;
 mod vfs;
 mod xattr;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
@@ -92,6 +92,8 @@ impl Default for Options {
 struct Tx<'a> {
     conn: &'a Connection,
     touched: RefCell<Vec<Ino>>,
+    /// Every number below this one is in use. See `Writer::first_gap`.
+    first_gap: &'a Cell<Ino>,
 }
 
 impl Tx<'_> {
@@ -108,6 +110,10 @@ struct Writer {
     since: Option<Instant>,
     /// Data written by the open transaction.
     bytes: u64,
+    /// Every number below this one is in use, so the search for a free number
+    /// starts here. It starts at 2, the first number after the root, which is
+    /// vacuously true; an erased file brings it down to its number.
+    first_gap: Cell<Ino>,
 }
 
 /// What readers cannot see yet.
@@ -229,6 +235,7 @@ impl Store {
                 conn,
                 since: None,
                 bytes: 0,
+                first_gap: Cell::new(2),
             }),
             readers: Mutex::new(pool),
             reader_back: Condvar::new(),
@@ -399,6 +406,7 @@ impl Store {
         let tx = Tx {
             conn: &w.conn,
             touched: RefCell::default(),
+            first_gap: &w.first_gap,
         };
         let r = f(&tx);
         let touched = tx.touched.into_inner();

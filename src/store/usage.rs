@@ -19,13 +19,19 @@ pub struct Usage {
     refs: HashMap<Ino, u64>,
     /// Inodes without a name.
     orphans: HashSet<Ino>,
+    /// Inodes waiting for the janitor, from the moment they are queued until they
+    /// are erased. Each is queued once: an erased number may be given to a new
+    /// file at once, and a second entry would erase that file.
+    queued: HashSet<Ino>,
 }
 
 impl Usage {
+    /// `orphans` are queued already: the store queues them when it opens.
     pub fn new(orphans: &[Ino]) -> Usage {
         Usage {
             refs: HashMap::new(),
             orphans: orphans.iter().copied().collect(),
+            queued: orphans.iter().copied().collect(),
         }
     }
 }
@@ -83,23 +89,39 @@ impl Store {
         lock(&self.usage).orphans.remove(&ino);
     }
 
-    /// Leaves inodes to the janitor, which erases them.
-    fn reap(&self, mut inodes: Vec<Ino>) {
-        if !inodes.is_empty() {
-            lock(&self.signals).reap.append(&mut inodes);
+    /// Leaves inodes to the janitor, which erases them. Those already queued are
+    /// skipped.
+    fn reap(&self, inodes: Vec<Ino>) {
+        let fresh: Vec<Ino> = {
+            let mut usage = lock(&self.usage);
+            inodes
+                .into_iter()
+                .filter(|&ino| usage.queued.insert(ino))
+                .collect()
+        };
+        if !fresh.is_empty() {
+            lock(&self.signals).reap.extend(fresh);
             self.wake.notify_all();
         }
     }
 
     /// Erases part of a file without a name. Returns true when nothing is left.
     pub(super) fn erase_some(&self, ino: Ino) -> Result<bool> {
-        let done = self.mutate(0, |tx| {
-            // It may have been queued twice, or have a name again.
-            let mut query = tx.conn.prepare_cached("select nlink from inode where id = ?")?;
-            let mut rows = query.query([ino as i64])?;
-            match rows.next()? {
-                Some(r) if r.get::<_, u32>(0)? == 0 => {}
-                _ => return Ok(true),
+        self.mutate(0, |tx| {
+            // It may have a name again. Then it is not erased, and not queued either.
+            let orphan = {
+                let mut query = tx.conn.prepare_cached("select nlink from inode where id = ?")?;
+                let mut rows = query.query([ino as i64])?;
+                match rows.next()? {
+                    Some(r) => r.get::<_, u32>(0)? == 0,
+                    None => false,
+                }
+            };
+            if !orphan {
+                let mut usage = lock(&self.usage);
+                usage.queued.remove(&ino);
+                usage.orphans.remove(&ino);
+                return Ok(true);
             }
             let first = (ino << CHUNK_BITS) as i64;
             let last = first | ((1 << CHUNK_BITS) - 1);
@@ -115,12 +137,19 @@ impl Store {
             tx.conn.prepare_cached("delete from xattr where inode = ?")?.execute([ino as i64])?;
             tx.conn.prepare_cached("delete from inode where id = ?")?.execute([ino as i64])?;
             tx.touch(ino);
+            // Still under the writer lock: the number is free from now on, and no
+            // entry may refer to it any more. Nothing below it is free, so the search
+            // for a free number may start here.
+            {
+                let mut usage = lock(&self.usage);
+                usage.queued.remove(&ino);
+                usage.orphans.remove(&ino);
+            }
+            if ino < tx.first_gap.get() {
+                tx.first_gap.set(ino);
+            }
             Ok(true)
-        })?;
-        if done {
-            lock(&self.usage).orphans.remove(&ino);
-        }
-        Ok(done)
+        })
     }
 
     /// Whether the store still holds an inode, for tests.

@@ -109,7 +109,7 @@ impl Inode {
             // free one instead. Only when every number is in use is the row removed
             // and the creation refused: the one refusal after a change, and it needs
             // about 4 billion inodes in the image.
-            let Some(free) = lowest_free(tx.conn)? else {
+            let Some(free) = lowest_free(tx.conn, tx.first_gap.get())? else {
                 tx.conn
                     .execute("delete from inode where id = ?", [ino as i64])?;
                 return refuse(libc::ENOSPC);
@@ -119,6 +119,8 @@ impl Inode {
                 "update inode set id = ? where id = ?",
                 [free as i64, ino as i64],
             )?;
+            // Every number up to `free` is in use now.
+            tx.first_gap.set(free + 1);
             ino = free;
         }
         tx.touch(ino);
@@ -211,17 +213,21 @@ impl Inode {
     }
 }
 
-/// The lowest number from 2 on that no inode has. Root is 1, and 0 asks for a
-/// number, so neither is ever free. `None` when every number up to the last chunk
-/// id is in use.
-fn lowest_free(conn: &Connection) -> Result<Option<Ino>> {
+/// The lowest free number from `from` on, which must be 2 or more: every number
+/// below `from` is in use. A number is free when the one before it is in use and
+/// it is not, so the scan starts at the row before `from` and stops at the first
+/// such pair. `None` when every number up to the last chunk id is in use.
+fn lowest_free(conn: &Connection, from: Ino) -> Result<Option<Ino>> {
     let free = conn
         .prepare_cached(
             "select i.id + 1 from inode i \
-             where i.id < ? and not exists (select 1 from inode j where j.id = i.id + 1) \
+             where i.id >= ? and i.id < ? and not exists (select 1 from inode j where j.id = i.id + 1) \
              order by i.id limit 1",
         )?
-        .query_row([MAX_INO as i64], |r| r.get::<_, i64>(0))
+        .query_row(
+            [from.max(2) as i64 - 1, MAX_INO as i64],
+            |r| r.get::<_, i64>(0),
+        )
         .optional()?;
     Ok(free.map(|n| n as Ino))
 }

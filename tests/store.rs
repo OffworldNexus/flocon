@@ -359,6 +359,91 @@ fn a_reused_number_has_another_generation() {
     close(&image, &store);
 }
 
+/// An attribute an erased file left under its number does not show up on the new file.
+#[test]
+fn a_reused_number_brings_no_old_attributes() {
+    let image = image();
+    let store = open(&image);
+    let old = store.create(ROOT, b"old", &file(0o644)).unwrap().ino;
+    let c = store.create(ROOT, b"c", &file(0o644)).unwrap().ino;
+    store
+        .setxattr(old, b"user.old", b"stale", store::SetMode::Any, false)
+        .unwrap();
+    store.unlink(ROOT, b"old").unwrap();
+    eventually("old is still there", || !store.exists(old).unwrap());
+    close(&image, &store);
+    renumber(&image, c, u32::MAX as Ino);
+    // This is what a leftover would look like.
+    let conn = rusqlite::Connection::open(&image.path).unwrap();
+    conn.execute(
+        "insert into xattr values (?1, ?2, ?3)",
+        params![old as i64, b"user.old".to_vec(), b"stale".to_vec()],
+    )
+    .unwrap();
+    drop(conn);
+    let store = open(&image);
+    let new = store.create(ROOT, b"new", &file(0o644)).unwrap().ino;
+    assert_eq!(new, old);
+    store
+        .setxattr(new, b"user.new", b"fresh", store::SetMode::Any, false)
+        .unwrap();
+    assert_eq!(store.listxattr(new).unwrap(), b"user.new\0");
+    close(&image, &store);
+}
+
+/// Orphans are queued when the store opens, and again when the kernel restarts. A
+/// number whose file is erased is given to a new file at once, and the second entry
+/// must not erase that file.
+#[test]
+fn a_queued_erasure_does_not_erase_a_number_given_again() {
+    let image = image();
+    let store = open(&image);
+    store.create(ROOT, b"keep", &file(0o644)).unwrap();
+    let small = store.create(ROOT, b"small", &file(0o644)).unwrap().ino;
+    let large1 = store.create(ROOT, b"large1", &file(0o644)).unwrap().ino;
+    let large2 = store.create(ROOT, b"large2", &file(0o644)).unwrap().ino;
+    let top = store.create(ROOT, b"top", &file(0o644)).unwrap().ino;
+    // Large files take several rounds of the janitor, so the small one goes first.
+    let big = vec![1u8; 40 << 20];
+    store.write_file(large1, 0, &big, false).unwrap();
+    store.write_file(large2, 0, &big, false).unwrap();
+    // Held by the kernel until the crash, so that they are only orphans at the reopening.
+    for (name, ino) in [
+        (&b"small"[..], small),
+        (&b"large1"[..], large1),
+        (&b"large2"[..], large2),
+    ] {
+        store.hold(ino);
+        store.unlink(ROOT, name).unwrap();
+    }
+    close(&image, &store);
+    renumber(&image, top, u32::MAX as Ino);
+    let store = open(&image);
+    // The store queued the orphans when it opened. The kernel restarting queues them again.
+    store.release_all();
+    let start = Instant::now();
+    while store.exists(small).unwrap() {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "small is still there"
+        );
+    }
+    // Its number is the lowest free one: this is the file that a stale entry would erase.
+    let new = store.create_unnamed(ROOT, &file(0o600)).unwrap().ino;
+    assert_eq!(new, small);
+    store.write_file(new, 0, b"alive", false).unwrap();
+    eventually("the large files are still there", || {
+        !store.exists(large1).unwrap() && !store.exists(large2).unwrap()
+    });
+    // Time for the second entries to come up.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(store.exists(new).unwrap(), "the new file was erased");
+    let mut buf = Vec::new();
+    store.read_file(new, 0, 5, &mut buf).unwrap();
+    assert_eq!(buf, b"alive");
+    close(&image, &store);
+}
+
 /// `ACCESS` list `u::rwx,u:7:rwx,g::r-x,m::rwx,o::---`, in the format of the kernel.
 fn acl() -> Vec<u8> {
     let mut raw = 2u32.to_le_bytes().to_vec();
