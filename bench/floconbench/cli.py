@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -83,8 +84,24 @@ def parser() -> argparse.ArgumentParser:
     return root
 
 
+def under_heavy() -> None:
+    """Run this command again under bin/heavy, which takes the machine's one lock and claims the target directory.
+
+    The binary under test is read from FLOCON_BIN, and another worktree's build can replace it while a benchmark
+    waits; so the run is made under the same lock as the build that produced the binary. The re-run replaces this
+    process, so the exit status and the arguments, which may be relative, are the caller's.
+    """
+    if os.environ.get("FLOCON_HEAVY_HELD") == "1":
+        return
+    root = Path(__file__).resolve().parents[2]
+    heavy = root / "bin" / "heavy"
+    os.execv(heavy, [str(heavy), sys.executable, str(root / "bench" / "run"), *sys.argv[1:]])
+
+
 def main() -> int:
     args = parser().parse_args()
+    if args.command != "compare":
+        under_heavy()
     if args.command == "image":
         check_space("smoke")
         image.build(Limits(args.cpus, args.memory))
