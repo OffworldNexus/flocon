@@ -7,6 +7,8 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# The compiles and the containers are heavy: run them through bin/heavy, which takes the shared lock.
+[[ "${FLOCON_HEAVY_HELD:-}" == 1 ]] || exec "$root/bin/heavy" "$0" "$@"
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/flocon/packaging"
 dist="$root/dist"
 cd "$root"
@@ -54,6 +56,16 @@ for libc in gnu musl; do
     -e CARGO_PROFILE_RELEASE_STRIP=symbols "$image" cargo build --release --locked
 done
 
+# The licence texts of the crates in the binaries, from the same Cargo.lock: every package and the tarball ship them.
+image=rust:$rust-bullseye
+toolchain="$(docker run --rm "$image" rustup show active-toolchain | cut -d' ' -f1)"
+in_docker -e RUSTUP_TOOLCHAIN="$toolchain" -e CARGO_HOME=/cache/cargo "$image" sh -eu -c '
+  cargo install --locked --version =0.9.3 --features cli --root /cache/about cargo-about >/dev/null
+  mkdir -p /cache/notices
+  /cache/about/bin/cargo-about generate --locked --fail --config packaging/about.toml \
+    -o /cache/notices/THIRD-PARTY-LICENSES.txt packaging/notices.hbs
+'
+
 package() { # <format> <libc> <version> <release>
   in_docker -v "$dist:/out" -e ARCH=$arch -e LIBC="$2" -e VERSION="$3" -e RELEASE="$4" \
     $nfpm package --config packaging/nfpm.yaml --packager "$1" --target /out/
@@ -65,5 +77,5 @@ package apk musl "$apk_version" 0
 
 name="flocon-$version-$machine-linux"
 tar --owner=0 --group=0 --numeric-owner --transform "s,^,$name/," -czf "$dist/$name.tar.gz" \
-  LICENSE README.md -C "$cache/musl/release" flocon
+  LICENSE README.md -C "$cache/musl/release" flocon -C "$cache/notices" THIRD-PARTY-LICENSES.txt
 ls -l "$dist"

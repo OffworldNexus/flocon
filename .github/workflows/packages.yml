@@ -82,7 +82,8 @@ jobs:
         exclude:
           - { arch: arm64, image: "archlinux:latest" }
         include:
-          - { arch: arm64, image: "menci/archlinuxarm:latest" }
+          # The tag moves; the digest is the image list of menci/archlinuxarm:latest on 2026-12-27.
+          - { arch: arm64, image: "menci/archlinuxarm@sha256:afa514ee9c7776d9c826d1f0a5f7e1887d9092335593b88472efcf201e6c4933" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
