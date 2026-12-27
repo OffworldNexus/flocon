@@ -25,20 +25,14 @@ your machine, or give it to a virtual machine as its root.
 
 ## Getting started
 
-Flocon runs on Linux. For now it is built from source, with a recent stable Rust and a C compiler:
-
-```bash
-git clone https://forge.offworld.nexus/OffworldNexus/flocon.git
-cd flocon
-cargo build --release
-```
+Flocon runs on Linux. [Install it](https://offworldnexus.github.io/flocon/install/) from a package or from source.
 
 Create an image and mount it:
 
 ```bash
-target/release/flocon mkfs disk.flocon --uid $(id -u) --gid $(id -g)
+flocon mkfs disk.flocon --uid $(id -u) --gid $(id -g)
 mkdir -p mnt
-target/release/flocon mount disk.flocon mnt
+flocon mount disk.flocon mnt
 ```
 
 It stays in the foreground: Ctrl+C unmounts. [Getting started](https://offworldnexus.github.io/flocon/getting-started/)

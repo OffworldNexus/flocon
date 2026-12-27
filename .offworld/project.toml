@@ -16,3 +16,8 @@ logo = "docs/brand/favicon.svg"
 primary = "#17304d"
 accent = "#8f4d0c"
 background = "#f4f9fb"
+
+[[packages]]
+name = "flocon"
+summary = "The `flocon` command: creates, mounts and checks images, and serves them to virtual machines."
+formats = ["deb", "rpm", "apk", "arch", "tarball"]

@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Build every package for the architecture of this machine, into dist/. Needs Docker only.
+# Usage: packaging/build            the release version, from Cargo.toml
+#        packaging/build nightly    a pre-release of it, which package managers sort below
+#
+# FLOCON_BUILD_CPUS limits the compiler (2 by default: workstations are shared).
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/flocon/packaging"
+dist="$root/dist"
+cd "$root"
+
+# Debian 11 has glibc 2.31, older than on every distribution we support. Alpine gives a static binary.
+rust=1.98
+nfpm=goreleaser/nfpm:v2.49.2
+
+base="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+channel="${1:-stable}"
+case "$channel" in
+  stable)
+    version=$base
+    rpm_release=1 apk_version=$base arch_version=$base
+    ;;
+  nightly)
+    # The date is that of the commit, so that all architectures agree. Each packaging system has its own way to say "before the release".
+    date="$(TZ=UTC git show -s --format=%cd --date=format-local:%Y%m%d)" run="${GITHUB_RUN_NUMBER:-1}" sha="$(git rev-parse --short=7 HEAD)"
+    version="$base~nightly$date.r$run+g$sha"
+    rpm_release="0.nightly.$date.r$run.g$sha"
+    apk_version="${base}_alpha$date$run"
+    arch_version="${base}r$run.g$sha"
+    ;;
+  *) echo "usage: packaging/build [stable|nightly]" >&2; exit 2 ;;
+esac
+
+machine="$(uname -m)"
+case "$machine" in
+  x86_64) arch=amd64 ;;
+  aarch64) arch=arm64 ;;
+  *) echo "packaging/build: no packages for $machine" >&2; exit 1 ;;
+esac
+
+mkdir -p "$dist" "$cache"
+rm -f "$dist"/flocon[-_]*
+
+in_docker() { docker run --rm --user "$(id -u):$(id -g)" -v "$root:/src:ro" -v "$cache:/cache" -w /src "$@"; }
+
+for libc in gnu musl; do
+  case $libc in gnu) image=rust:$rust-bullseye ;; musl) image=rust:$rust-alpine ;; esac
+  # The image has its own compiler: rust-toolchain.toml would download another.
+  toolchain="$(docker run --rm "$image" rustup show active-toolchain | cut -d' ' -f1)"
+  in_docker --cpus "${FLOCON_BUILD_CPUS:-2}" --cpu-shares 128 \
+    -e RUSTUP_TOOLCHAIN="$toolchain" -e CARGO_HOME=/cache/cargo -e CARGO_TARGET_DIR="/cache/$libc" \
+    -e CARGO_PROFILE_RELEASE_STRIP=symbols "$image" cargo build --release --locked
+done
+
+package() { # <format> <libc> <version> <release>
+  in_docker -v "$dist:/out" -e ARCH=$arch -e LIBC="$2" -e VERSION="$3" -e RELEASE="$4" \
+    $nfpm package --config packaging/nfpm.yaml --packager "$1" --target /out/
+}
+package deb gnu "$version" ""
+package rpm gnu "$base" "$rpm_release"
+package archlinux gnu "$arch_version" 1
+package apk musl "$apk_version" 0
+
+name="flocon-$version-$machine-linux"
+tar --owner=0 --group=0 --numeric-owner --transform "s,^,$name/," -czf "$dist/$name.tar.gz" \
+  LICENSE README.md -C "$cache/musl/release" flocon
+ls -l "$dist"
