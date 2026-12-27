@@ -211,6 +211,28 @@ describe("history, credentials and other people's things", () => {
   })
 })
 
+describe("a shell inside a flocon container runs in the container, and is not a host command", () => {
+  test("a command inside flocon-* is not judged as a host command, whatever its shell string holds", () => {
+    allowed(shell("implementer", "docker exec flocon-fs sh -c 'cargo test'"))
+    allowed(shell("implementer", "docker exec flocon-fs sh -c 'rm -r /tmp/scratch'"))
+    allowed(shell("implementer", 'docker exec flocon-fs sh -c "echo \\$HOME"'))
+    allowed(shell("implementer", `docker exec -it flocon-fs bash -c "cd /w && echo $PWD"`))
+    allowed(shell("expert", "docker exec flocon-fs sh -lc 'cargo build && bin/check'"))
+  })
+
+  test("the same strings on the host are judged as host commands", () => {
+    refused(shell("implementer", "sh -c 'cargo test'"), /bin\/heavy/)
+    refused(shell("implementer", "sh -c 'rm -r /tmp/scratch'"), /recursive removal/)
+    refused(shell("implementer", `bash -c "echo $PWD"`), /written out/)
+  })
+
+  test("an exec into a container that is not flocon-* is refused: this machine is shared", () => {
+    refused(shell("implementer", "docker exec db sh -c 'echo hi'"), /flocon-/)
+    refused(shell("implementer", "docker container exec db ls"), /flocon-/)
+    allowed(shell("implementer", "docker container exec flocon-fs ls"))
+  })
+})
+
 describe("a milestone is set by the conductor, through forge-milestone, on a trusted issue", () => {
   const SET = ".opencode/bin/forge-milestone 12 13"
   const TRUSTED = { trusted: true, labels: [], answered: false }

@@ -9,7 +9,17 @@ const SHELL_C = new RegExp(`(^|[\\s;&|(])${SHELL}(?:\\s+-[a-zA-Z]+)*?\\s+-[a-zA-
 const SHELL_C_WORD = new RegExp(`(^|\\s)${SHELL}(?:\\s+-[a-zA-Z]+)*\\s+-[a-zA-Z]*c[a-zA-Z]*(\\s|$)`)
 
 /** Whether a simple command is a shell started with a command string that could not be read: such a string is refused. */
-export const isShellC = (segment: string): boolean => SHELL_C_WORD.test(segment)
+export const isShellC = (segment: string): boolean => SHELL_C_WORD.test(segment) && !inContainer(segment)
+
+/**
+ * A command run inside one of this machine's flocon-* containers, which is the container's business: its shell string is
+ * not a host command, so it is neither unwrapped nor refused for a variable. The container is named by `docker exec`, and
+ * only flocon-* containers can be exec'd into (docker in policy.ts).
+ */
+const CONTAINER_EXEC = /^(?:(?:if|then|else|elif|while|until|do|!)\s+)*(?:\S*\/)?docker\s+(?:-\S+\s+)*(?:container\s+)?exec\s+(?:-\S+\s+)*flocon-[\w.-]+(\s|$)/
+export const inContainer = (simple: string): boolean => CONTAINER_EXEC.test(simple.trim())
+
+const SEPARATOR = /\n|&&|\|\||;|\||&/
 
 /**
  * Replaces a shell's command string by the command itself, so that it is judged like one typed in the line. A string with
@@ -18,10 +28,15 @@ export const isShellC = (segment: string): boolean => SHELL_C_WORD.test(segment)
 export function unwrapShellC(command: string): string {
   let out = command
   for (let round = 0; round < 5; round++) {
-    const next = out.replace(SHELL_C, (match: string, lead: string, single?: string, double?: string, bare?: string) => {
-      const inner = single ?? double ?? bare ?? ""
-      return /[$`\\]/.test(inner) ? match : `${lead}; ${inner}; `
-    })
+    const next = out.replace(
+      SHELL_C,
+      (match: string, lead: string, single: string | undefined, double: string | undefined, bare: string | undefined, offset: number, whole: string) => {
+        const inner = single ?? double ?? bare ?? ""
+        const simple = whole.slice(0, offset).split(SEPARATOR).at(-1) ?? ""
+        if (inContainer(simple)) return match
+        return /[$`\\]/.test(inner) ? match : `${lead}; ${inner}; `
+      },
+    )
     if (next === out) break
     out = next
   }

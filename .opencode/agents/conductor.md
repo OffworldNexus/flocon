@@ -35,8 +35,8 @@ Handle the items in this order, then end the turn with at most five lines of sta
 1. **Sync.** `git -C <root> fetch --prune`, then `git -C <root> pull --ff-only`. Then the packaging runs, on the GitHub
    mirror: `gh run list -R OffworldNexus/flocon --event push --branch develop --workflow packages.yml --limit 5`. Those
    are the only runs you list, and the only commands of `gh` you run are that list and `gh run view <id> -R
-   OffworldNexus/flocon [--exit-status]` on an id it gave: no log, no `--json`, no browser. For each run that finished and did
-   not succeed (its status is not `success`, `in_progress` or `queued`) whose id is not in `<root>/.opencode/state/packaging-runs.txt`, open one issue: `status:triage`,
+   OffworldNexus/flocon [--exit-status]` on an id it gave: no log, no `--json`, no browser. For each run whose status (column 1 of
+   the list) is `completed` and whose conclusion (column 2) is neither `success` nor `cancelled`, and whose id is not in `<root>/.opencode/state/packaging-runs.txt`, open one issue: `status:triage`,
    labelled `area:packaging`, titled `Packaging run <id> failed on develop`. Its body names the run's id, its link (from
    `gh run view`) and the job that failed, by the job's name. Then add the id to that file, one per line, so the same run
    is not filed twice, even after the issue is closed. A run still in progress is not waited for: nothing wakes you when

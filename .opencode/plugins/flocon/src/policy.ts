@@ -153,6 +153,10 @@ function docker(args: string[]): Reason {
   const grouped = ["container", "volume", "image", "network", "system", "builder", "buildx", "compose"].includes(first)
   const verb = grouped ? second : first
   if (verb === "prune") return "Never prune docker on this shared machine: other projects' data is in it."
+  if (verb === "exec") {
+    const container = verbs[grouped ? 2 : 1]
+    return container !== undefined && /^flocon-[\w.-]+$/.test(container) ? undefined : "This machine is shared: exec only into containers named `flocon-*`, and a shell there is the container's business."
+  }
   if (!["rm", "stop", "kill", "restart", "pause", "rename", "remove"].includes(verb) || first === "compose" || first === "image") return undefined
   const names = verbs.slice(grouped ? 2 : 1)
   return names.length > 0 && names.every((n) => /^flocon-[\w.-]+$/.test(n)) ? undefined : "This machine is shared: stop or remove only containers and volumes named `flocon-*`, by name."
