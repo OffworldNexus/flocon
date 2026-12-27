@@ -124,6 +124,19 @@ pub fn create(path: &Path, mode: u32, uid: u32, gid: u32) -> Result<()> {
 
 /// Opens a connection to an image, after checking that it is one.
 pub fn open(path: &Path, cache_kib: usize) -> Result<Connection> {
+    // SQLite opens a write-protected `-wal` or `-shm` read-only, without an
+    // error: the mount starts, and its first write fails with "attempt to write
+    // a readonly database". `check` leaves both write-protected beside a
+    // write-protected image, so the refusal names them before the mount starts.
+    for side in ["-wal", "-shm"] {
+        let file = beside(path, side);
+        if file.exists() && !writable(&file) {
+            return Err(Error::Image(format!(
+                "{} is write-protected: make it writable too, as well as the image (see the troubleshooting guide)",
+                file.display()
+            )));
+        }
+    }
     open_with(path, OpenFlags::SQLITE_OPEN_READ_WRITE, cache_kib)
 }
 
@@ -179,11 +192,16 @@ fn directory_writable(path: &Path) -> bool {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let Ok(dir) = CString::new(dir.as_os_str().as_bytes()) else {
+    writable(dir)
+}
+
+/// Whether this process may write to the file or directory.
+fn writable(path: &Path) -> bool {
+    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
         return true;
     };
-    // SAFETY: `dir` is a valid, NUL-terminated path for the duration of the call.
-    unsafe { libc::access(dir.as_ptr(), libc::W_OK) == 0 }
+    // SAFETY: `path` is a valid, NUL-terminated path for the duration of the call.
+    unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
 }
 
 fn open_with(path: &Path, access: OpenFlags, cache_kib: usize) -> Result<Connection> {

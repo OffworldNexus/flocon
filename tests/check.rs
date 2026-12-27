@@ -7,7 +7,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use flocon::store::{self, ROOT, check::check};
+use flocon::store::{self, Error, Options, ROOT, Store, check::check};
 
 /// Set only in the child process of `image_with_changes_in_the_wal`: it holds
 /// the path of the image to write to.
@@ -17,6 +17,16 @@ fn wal_of(image: &Path) -> PathBuf {
     let mut wal = image.as_os_str().to_owned();
     wal.push("-wal");
     PathBuf::from(wal)
+}
+
+fn shm_of(image: &Path) -> PathBuf {
+    let mut shm = image.as_os_str().to_owned();
+    shm.push("-shm");
+    PathBuf::from(shm)
+}
+
+fn set_mode(file: &Path, mode: u32) {
+    std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
 /// An image, and a `-wal` with changes in it that a killed process left behind.
@@ -72,6 +82,41 @@ fn check_works_on_files_it_cannot_write() {
         std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o444)).unwrap();
     }
     assert_eq!(check(&path).unwrap().len(), 1);
+}
+
+/// `check` on a write-protected image leaves a write-protected `-wal` and `-shm`
+/// beside it. Making only the image writable must not let a mount start and then
+/// refuse every write: it is refused at once, and the message names the file.
+/// Once the `-wal` and `-shm` are writable too, the image mounts, as the docs say.
+#[test]
+fn a_write_protected_wal_left_by_check_stops_the_mount() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let path = dir.path().join("image");
+    store::create(&path, 0o755, 0, 0).unwrap();
+    set_mode(&path, 0o444);
+    assert_eq!(check(&path).unwrap(), Vec::<String>::new());
+    assert_eq!(
+        std::fs::metadata(shm_of(&path))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o444,
+        "check did not leave a write-protected -shm: the scenario is not reproduced"
+    );
+    set_mode(&path, 0o644);
+    let Err(Error::Image(message)) = Store::open(&path, Options::default()) else {
+        panic!("a mount started on a -wal it cannot write")
+    };
+    assert!(message.contains("-wal"), "{message}");
+    for file in [wal_of(&path), shm_of(&path)] {
+        set_mode(&file, 0o644);
+    }
+    Store::open(&path, Options::default())
+        .unwrap()
+        .close()
+        .unwrap();
+    assert_eq!(check(&path).unwrap(), Vec::<String>::new());
 }
 
 #[test]
