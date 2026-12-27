@@ -13,7 +13,7 @@ on:
     tags: ["v*"]
     branches: [develop, "[0-9]+-packaging*"]
     # Only what changes the packages. Tags are not concerned by this filter.
-    paths: ["src/**", "Cargo.toml", "Cargo.lock", "packaging/**", ".github/workflows/packages.yml"]
+    paths: ["src/**", "Cargo.toml", "Cargo.lock", "packaging/**", "bin/heavy", ".github/workflows/packages.yml"]
   workflow_dispatch:
     inputs:
       publish:
