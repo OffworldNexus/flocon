@@ -34,6 +34,17 @@ impl Usage {
             queued: orphans.iter().copied().collect(),
         }
     }
+
+    /// Marks `inodes` as queued, and returns those that were not yet: they are for
+    /// `Store::reap`. The lock under which the caller found them unused must still be
+    /// held. Once it is dropped, the janitor may erase an inode, and queuing it then
+    /// would erase the next file given its number.
+    fn queue(&mut self, inodes: impl IntoIterator<Item = Ino>) -> Vec<Ino> {
+        inodes
+            .into_iter()
+            .filter(|&ino| self.queued.insert(ino))
+            .collect()
+    }
 }
 
 impl Store {
@@ -44,44 +55,45 @@ impl Store {
 
     /// The kernel forgets about an inode it was given `count` times.
     pub fn release(&self, inodes: impl IntoIterator<Item = (Ino, u64)>) {
-        let mut reap = Vec::new();
-        {
+        let fresh = {
             let mut usage = lock(&self.usage);
+            let mut unused = Vec::new();
             for (ino, count) in inodes {
                 if let Entry::Occupied(mut e) = usage.refs.entry(ino) {
                     *e.get_mut() = e.get().saturating_sub(count);
                     if *e.get() == 0 {
                         e.remove();
                         if usage.orphans.contains(&ino) {
-                            reap.push(ino);
+                            unused.push(ino);
                         }
                     }
                 }
             }
-        }
-        self.reap(reap);
+            usage.queue(unused)
+        };
+        self.reap(fresh);
     }
 
     /// The kernel restarted, and with it goes everything it used.
     pub fn release_all(&self) {
-        let reap = {
+        let fresh = {
             let mut usage = lock(&self.usage);
             usage.refs = HashMap::new();
-            usage.orphans.iter().copied().collect()
+            let unused: Vec<Ino> = usage.orphans.iter().copied().collect();
+            usage.queue(unused)
         };
-        self.reap(reap);
+        self.reap(fresh);
     }
 
     /// An inode lost its last name.
     pub(super) fn orphaned(&self, ino: Ino) {
-        let unused = {
+        let fresh = {
             let mut usage = lock(&self.usage);
             usage.orphans.insert(ino);
-            !usage.refs.contains_key(&ino)
+            let unused = !usage.refs.contains_key(&ino);
+            usage.queue(unused.then_some(ino))
         };
-        if unused {
-            self.reap(vec![ino]);
-        }
+        self.reap(fresh);
     }
 
     /// An inode created without a name got one.
@@ -89,16 +101,8 @@ impl Store {
         lock(&self.usage).orphans.remove(&ino);
     }
 
-    /// Leaves inodes to the janitor, which erases them. Those already queued are
-    /// skipped.
-    fn reap(&self, inodes: Vec<Ino>) {
-        let fresh: Vec<Ino> = {
-            let mut usage = lock(&self.usage);
-            inodes
-                .into_iter()
-                .filter(|&ino| usage.queued.insert(ino))
-                .collect()
-        };
+    /// Leaves to the janitor, which erases them, inodes that `Usage::queue` returned.
+    fn reap(&self, fresh: Vec<Ino>) {
         if !fresh.is_empty() {
             lock(&self.signals).reap.extend(fresh);
             self.wake.notify_all();

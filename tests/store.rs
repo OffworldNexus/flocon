@@ -394,54 +394,65 @@ fn a_reused_number_brings_no_old_attributes() {
 /// Orphans are queued when the store opens, and again when the kernel restarts. A
 /// number whose file is erased is given to a new file at once, and the second entry
 /// must not erase that file.
+///
+/// The new file has to be created between two erasures, and the janitor, which takes
+/// the writer back at once, sometimes keeps the test out until it has nothing left to
+/// do. Such a round proves nothing, so there are several.
 #[test]
 fn a_queued_erasure_does_not_erase_a_number_given_again() {
-    let image = image();
-    let store = open(&image);
-    store.create(ROOT, b"keep", &file(0o644)).unwrap();
-    let small = store.create(ROOT, b"small", &file(0o644)).unwrap().ino;
-    let large1 = store.create(ROOT, b"large1", &file(0o644)).unwrap().ino;
-    let large2 = store.create(ROOT, b"large2", &file(0o644)).unwrap().ino;
-    let top = store.create(ROOT, b"top", &file(0o644)).unwrap().ino;
-    // Large files take several rounds of the janitor, so the small one goes first.
-    let big = vec![1u8; 40 << 20];
-    store.write_file(large1, 0, &big, false).unwrap();
-    store.write_file(large2, 0, &big, false).unwrap();
-    // Held by the kernel until the crash, so that they are only orphans at the reopening.
-    for (name, ino) in [
-        (&b"small"[..], small),
-        (&b"large1"[..], large1),
-        (&b"large2"[..], large2),
-    ] {
-        store.hold(ino);
-        store.unlink(ROOT, name).unwrap();
+    for _ in 0..8 {
+        let image = image();
+        let store = open(&image);
+        store.create(ROOT, b"keep", &file(0o644)).unwrap();
+        let first = store.create(ROOT, b"first", &file(0o644)).unwrap().ino;
+        let small = store.create(ROOT, b"small", &file(0o644)).unwrap().ino;
+        let large = store.create(ROOT, b"large", &file(0o644)).unwrap().ino;
+        let top = store.create(ROOT, b"top", &file(0o644)).unwrap().ino;
+        // The janitor takes them in the order of their numbers: once the small one is
+        // gone, so is the first, and the large one is next, before any second entry.
+        // It goes a few chunks at a time, so many tiny chunks keep it busy for long.
+        for i in 0..20_000 {
+            store
+                .write_file(large, i * store::CHUNK as u64, b"x", false)
+                .unwrap();
+        }
+        // Held by the kernel until the crash, so that they are only orphans at the
+        // reopening.
+        for (name, ino) in [
+            (&b"first"[..], first),
+            (&b"small"[..], small),
+            (&b"large"[..], large),
+        ] {
+            store.hold(ino);
+            store.unlink(ROOT, name).unwrap();
+        }
+        close(&image, &store);
+        renumber(&image, top, u32::MAX as Ino);
+        let store = open(&image);
+        // The store queued the orphans when it opened. The kernel restarting queues
+        // them again.
+        store.release_all();
+        let start = Instant::now();
+        while store.exists(small).unwrap() {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "small is still there"
+            );
+        }
+        // The lowest free number is that of the first file: this is the file that a stale
+        // entry would erase.
+        let new = store.create_unnamed(ROOT, &file(0o600)).unwrap().ino;
+        assert_eq!(new, first);
+        eventually("large is still there", || !store.exists(large).unwrap());
+        // Time for the second entries to come up.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(store.exists(new).unwrap(), "the new file was erased");
+        store.write_file(new, 0, b"alive", false).unwrap();
+        let mut buf = Vec::new();
+        store.read_file(new, 0, 5, &mut buf).unwrap();
+        assert_eq!(buf, b"alive");
+        close(&image, &store);
     }
-    close(&image, &store);
-    renumber(&image, top, u32::MAX as Ino);
-    let store = open(&image);
-    // The store queued the orphans when it opened. The kernel restarting queues them again.
-    store.release_all();
-    let start = Instant::now();
-    while store.exists(small).unwrap() {
-        assert!(
-            start.elapsed() < Duration::from_secs(20),
-            "small is still there"
-        );
-    }
-    // Its number is the lowest free one: this is the file that a stale entry would erase.
-    let new = store.create_unnamed(ROOT, &file(0o600)).unwrap().ino;
-    assert_eq!(new, small);
-    store.write_file(new, 0, b"alive", false).unwrap();
-    eventually("the large files are still there", || {
-        !store.exists(large1).unwrap() && !store.exists(large2).unwrap()
-    });
-    // Time for the second entries to come up.
-    std::thread::sleep(Duration::from_millis(500));
-    assert!(store.exists(new).unwrap(), "the new file was erased");
-    let mut buf = Vec::new();
-    store.read_file(new, 0, 5, &mut buf).unwrap();
-    assert_eq!(buf, b"alive");
-    close(&image, &store);
 }
 
 /// `ACCESS` list `u::rwx,u:7:rwx,g::r-x,m::rwx,o::---`, in the format of the kernel.
