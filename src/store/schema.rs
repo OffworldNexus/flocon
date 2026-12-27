@@ -122,7 +122,19 @@ pub fn create(path: &Path, mode: u32, uid: u32, gid: u32) -> Result<()> {
 
 /// Opens a connection to an image, after checking that it is one.
 pub fn open(path: &Path, cache_kib: usize) -> Result<Connection> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    open_with(path, OpenFlags::SQLITE_OPEN_READ_WRITE, cache_kib)
+}
+
+/// Opens an image to look at it. Nothing is written to the image or to an
+/// existing `-wal`: a read-write connection copies the `-wal` into the image
+/// when it closes, which is what a diagnosis must not do. The `-wal` is still
+/// read, so changes not yet copied are seen.
+pub fn open_read_only(path: &Path, cache_kib: usize) -> Result<Connection> {
+    open_with(path, OpenFlags::SQLITE_OPEN_READ_ONLY, cache_kib)
+}
+
+fn open_with(path: &Path, access: OpenFlags, cache_kib: usize) -> Result<Connection> {
+    let flags = access | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     vfs::register();
     let conn = Connection::open_with_flags_and_vfs(path, flags, vfs::NAME)?;
     let pragma = |name: &str| conn.pragma_query_value(None, name, |r| r.get::<_, i64>(0));

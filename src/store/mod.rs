@@ -168,8 +168,9 @@ fn fdatasync(file: &File) -> Result<()> {
 
 /// Opens an image and locks it. It is free again once the file is closed, or
 /// once every thread of a killed process is gone.
-fn take(path: &Path) -> Result<File> {
-    let image = OpenOptions::new().read(true).write(true).open(path)?;
+fn take(path: &Path, write: bool) -> Result<File> {
+    // flock needs no write access: a check takes the same lock on a read-only file.
+    let image = OpenOptions::new().read(true).write(write).open(path)?;
     if unsafe { libc::flock(image.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let e = std::io::Error::last_os_error();
         return Err(if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
@@ -184,7 +185,7 @@ fn take(path: &Path) -> Result<File> {
 impl Store {
     /// Opens an image, for this process only.
     pub fn open(path: &Path, options: Options) -> Result<Arc<Store>> {
-        let image = take(path)?;
+        let image = take(path, true)?;
         let cache = options.cache_mib.max(4) * 1024;
         let readers = options.readers.max(1);
         let mut conn = schema::open(path, cache / 2)?;
