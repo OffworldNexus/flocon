@@ -149,8 +149,9 @@ for your machine and put `flocon` in `/usr/local/bin`:
 ```bash
 url=$(curl -fsSL https://dl.offworld-nexus.app/index.json |
   grep -o "https://[^\"]*/flocon-[^\"]*-$(uname -m)-linux.tar.gz" | head -n 1)
-curl -fsSL "$url" | tar xz
-sudo install -m 0755 flocon-*/flocon /usr/local/bin/
+dir=$(mktemp -d)
+curl -fsSL "$url" | tar xz -C "$dir"
+sudo install -m 0755 "$dir"/flocon-*/flocon /usr/local/bin/
 ```
 
 To mount without being root, you also need `fusermount3`, from the package `fuse3` of your distribution.

@@ -40,5 +40,5 @@ the image recovers by itself when it is opened.
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--cache` | 48 | Memory for the pages of the image, in MiB. The kernel keeps its own cache of your files on top. |
-| `--threads` | 4 | Requests handled at the same time. |
+| `--threads` | 4 | Threads that serve requests, and connections that read the image. |
 | `--log-level` | `info` | `error`, `warn`, `info`, `debug` or `trace`. |

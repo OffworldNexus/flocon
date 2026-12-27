@@ -88,7 +88,9 @@ flocon check [OPTIONS] <IMAGE>
 ```
 
 Verifies an image: first SQLite's own integrity check, then the directory tree, the data and the extended attributes. It
-changes nothing, apart from the recovery that SQLite does when it opens an image after a crash.
+writes nothing to the image or to its `-wal` file, which it reads as it is. Beside an image that has none, it may create
+an empty `-wal` file and a `-shm` file, write-protected ones if the image is write-protected: if you make the image
+writable again, do the same for these two files.
 
 The image must not be mounted or served: `check` refuses an image that is in use. It prints one line per problem on
 standard output. With no problem, it prints nothing and exits with `0`. If it finds problems, it exits with `1`, and

@@ -52,12 +52,18 @@ The mount works, and there is nothing to do.
 
 ### `No such file or directory (os error 2)` or `Permission denied (os error 13)`
 
-These messages do not name the file: check the path of the image first. `mount`, `virtiofs` and `check` all need to read
-and write it. An image made with `sudo flocon mkfs` belongs to root.
+These messages do not name the file: check the path of the image first. `mount` and `virtiofs` need to read and write it,
+and `check` to read it. An image made with `sudo flocon mkfs` belongs to root.
 
 ### `database: unable to open database file: IMAGE`
 
 `mkfs` could not create the file. Its directory must exist, and you must be allowed to write in it.
+
+### `database: attempt to write a readonly database`
+
+The image, or its `-wal` or `-shm` file, is write-protected. `check` creates those two write-protected beside a
+write-protected image, and they stay that way when you make the image writable. Give yourself the permission to write all
+three. Flocon may start, and print this only later.
 
 ### `IMAGE already exists`
 
@@ -83,6 +89,13 @@ image.
 ### `IMAGE was made by Flocon 0.1, whose format is no longer supported: ...`
 
 As the rest of the message says: mount it with that version and copy the files to a new image.
+
+## `virtiofs` does not start
+
+### `SOCKET exists and is not a socket, so it is not replaced`
+
+Something else is at the path given for the socket: a file, a directory, a link, or the image itself if the two arguments
+are swapped. It is left as it is. Give a path where there is nothing, such as `/run/user/$UID/flocon.sock`.
 
 ## While mounted
 
@@ -116,7 +129,8 @@ state.
 1. Unmount with `fusermount3 -u MOUNT_POINT`, or stop `flocon virtiofs`.
 2. Look at the health of the disk of the host.
 3. Copy the image to a healthy disk, together with its `-wal` file if there is one.
-4. [Check the copy](#check-reports-problems), not the original: `check` opens an image for writing, and may change it.
+4. [Check the copy](#check-reports-problems). `check` writes nothing to an image, but the original stays safe from
+   whatever you try next.
 
 ### `fusermount3: failed to unmount MOUNT_POINT: Device or resource busy`
 
@@ -146,8 +160,8 @@ inode 1 has 5 links, not 2
 It can also fail with `database: database disk image is malformed`, which means that SQLite itself cannot read the
 image. `mount` may then fail with the same message.
 
-Flocon has no command that repairs an image. Stop Flocon first, and keep the original untouched: `check` and `mount`
-open an image for writing. Copy the image and its `-wal` file, if there is one, together to a healthy disk, and run
+Flocon has no command that repairs an image. Stop Flocon first, and keep the original untouched: `check` writes nothing
+to it, but `mount` does. Copy the image and its `-wal` file, if there is one, together to a healthy disk, and run
 `check` or recover files only on that copy. Then restore a [backup](durability.md#backups), or copy the files that can
 still be read from the mounted copy to a new image.
 
