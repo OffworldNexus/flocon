@@ -80,7 +80,7 @@ fulldisk() {
     # (a user namespace, a mount, /dev/fuse), and run against the binary under test.
     full_disk --ignored --test-threads=1 --nocapture >/scratch/full_disk.log 2>&1
     status=$?
-    grep -E '^test |test result|^(margin|refused|partial|commit|late|store):' /scratch/full_disk.log
+    grep -E '^test |test result|^(margin|refused|partial|commit|late|store|copy):' /scratch/full_disk.log
     # Zero tests run would pass silently: some must have run, and all must pass.
     [ "$status" = 0 ] && grep -qE 'test result: ok. [1-9][0-9]* passed' /scratch/full_disk.log
     verdict "full_disk: the tests that need a mount" $?

@@ -73,6 +73,12 @@ started again. The kernel may still answer some calls from its cache. The commit
 or one that Flocon makes in the background. Free space on the host, then start Flocon again. Nothing that an `fsync`
 returned for successfully is lost.
 
+The copy of the log into the image can fail for the same reason: it needs room in the image, and a full disk has none. It
+fails in the background, once the log is large, or at a clean stop. A copy that fails for space keeps the log beside the
+image, and the log must not be deleted: it holds the synced data that is not in the image yet. Free space, then start
+Flocon again: the copy runs then, and the log is removed once it is in the image. `copy_for_space_at_a_clean_stop_keeps_the_log`
+and `copy_for_space_in_the_background_keeps_the_log` test this.
+
 Flocon writes its messages to standard error. With `--daemonize` that is `/dev/null`, so the "the filesystem stops" message
 is lost: start `flocon mount` without `--daemonize` to see it.
 
