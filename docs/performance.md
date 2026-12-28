@@ -3,6 +3,8 @@
 How fast Flocon is, and where it is slow, measured on one machine with the suite of the repository
 ([VM tests and benchmarks](development/benchmarks.md)).
 
+These are early benchmarks: take them with a grain of salt.
+
 ## Against regular virtiofs
 
 This is the source of the speed picture on the [home page](index.md) and in the README. It compares Flocon with
@@ -82,7 +84,7 @@ better in those lines than on a true first read.
   times slower.
 - **Databases that sync often.** One sync of PostgreSQL's log took 3 to 8 ms on Flocon, and under 1 ms on the other
   two. Making it cheaper is [planned](https://forge.offworld.nexus/OffworldNexus/flocon/issues/6). PostgreSQL also did
-  fewer transactions than on the raw image in both runs: no factor is given.
+  fewer transactions than on the raw image in both runs. No factor is given: two runs are too few to give a factor.
 - **Creating files, and unpacking a part of Linux,** took 3 to 5 times longer than on a raw image.
 - **Deleting and renaming many files** is slower than on a raw image by 4 to 13 times.
 - **Reading a SQLite database written with a rollback journal,** with empty caches, took about 10 times longer than on
