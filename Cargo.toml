@@ -24,7 +24,8 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 # These four must agree with the versions fuse-backend-rs uses for guest memory.
 vhost = "0.16"
-vhost-user-backend = "0.22"
+# Pinned: src/virtiofs.rs closes the exit events that this version leaves open. Check that before it moves.
+vhost-user-backend = "=0.22.0"
 virtio-queue = "0.17"
 vm-memory = { version = "=0.17.1", features = ["backend-mmap", "backend-atomic"] }
 vmm-sys-util = "0.15"
