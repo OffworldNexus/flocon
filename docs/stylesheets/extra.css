@@ -83,10 +83,12 @@
 }
 
 /* On a phone the bird took two thirds of the line at its 260 px width, and
-   the introduction beside it was squeezed. Here it is at most a third of the
-   text column; height follows the width so the artwork keeps its proportions. */
+   the introduction beside it was squeezed. Only the floated copy on the home
+   page is limited: the artwork page shows the same file unfloated, at 320 px,
+   and must keep it. Height follows the width so the artwork keeps its
+   proportions. */
 @media screen and (max-width: 44.9375em) {
-    .md-content img[src$="mascot.svg"] {
+    .md-content img[src$="mascot.svg"][align="right"] {
         width: 30%;
         height: auto;
     }
