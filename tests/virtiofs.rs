@@ -7,7 +7,7 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Barrier, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use flocon::store::{Options, Store};
@@ -53,6 +53,24 @@ fn stale_socket(path: &Path) {
     }
     assert!(fs::symlink_metadata(path).unwrap().file_type().is_socket());
     assert!(UnixStream::connect(path).is_err());
+}
+
+/// The lock of a socket path, taken as another server would take it: `<socket>.lock`,
+/// held until the returned file is dropped.
+fn hold_lock(socket: &Path) -> fs::File {
+    let mut name = socket.as_os_str().to_owned();
+    name.push(".lock");
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(name)
+        .unwrap();
+    // SAFETY: flock takes a descriptor and no pointers, and `file` is open for the call.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(rc, 0, "the test could not take the lock");
+    file
 }
 
 /// A `flocon virtiofs` that is waiting for a virtual machine. Killed when dropped.
@@ -342,6 +360,125 @@ fn refuses_a_socket_while_a_machine_is_connected() {
     drop(machine);
     let _machine = assert_serves(&socket);
     stop(&mut serving);
+}
+
+/// Two servers start at once on a stale socket. Both find it stale, and the check and
+/// the removal are not one step: without a lock, one removes the socket the other has
+/// just bound. Exactly one must bind, the other must be refused, and the socket of the
+/// one that bound must still be a live listener. Repeated: the interleaving is the
+/// scheduler's.
+#[test]
+fn two_starts_at_once_on_a_stale_socket_leave_one_listener() {
+    let scratch = scratch();
+    let socket = scratch.path().join("flocon.sock");
+    for _ in 0..200 {
+        stale_socket(&socket);
+        // The racing binds create listeners, so they run under the lock that keeps a
+        // fork from copying one (see `FORKING`). The racers take the lock of the path
+        // themselves: that is what is under test.
+        let _forking = forking();
+        let start = Arc::new(Barrier::new(2));
+        let racers: Vec<_> = (0..2)
+            .map(|_| {
+                let (start, path) = (start.clone(), socket.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    flocon::virtiofs::bind(&path)
+                })
+            })
+            .collect();
+        let mut winners = Vec::new();
+        let mut refusals = Vec::new();
+        for racer in racers {
+            match racer.join().unwrap() {
+                Ok(bound) => winners.push(bound),
+                Err(e) => refusals.push(e),
+            }
+        }
+        assert_eq!(
+            winners.len(),
+            1,
+            "{} servers bound the socket",
+            winners.len()
+        );
+        assert_eq!(refusals.len(), 1);
+        let refusal = refusals.pop().unwrap();
+        assert_eq!(
+            refusal.kind(),
+            std::io::ErrorKind::AddrInUse,
+            "the other server was refused for the wrong reason: {refusal}"
+        );
+        let (bound, listener) = winners.pop().unwrap();
+        assert!(
+            UnixStream::connect(&socket).is_ok(),
+            "the socket of the server that bound does not listen"
+        );
+        bound.remove();
+        drop(listener);
+    }
+}
+
+/// Another process holds the lock of the socket path, as a server that is starting or
+/// stopping there would. The command waits a while for it, then refuses and says why.
+/// The socket is not touched.
+#[test]
+fn refuses_a_socket_whose_lock_another_process_holds() {
+    let scratch = scratch();
+    let image = image_in(scratch.path());
+    let socket = scratch.path().join("flocon.sock");
+    stale_socket(&socket);
+    let held = hold_lock(&socket);
+    let refusal = run(&image, &socket);
+    drop(held);
+    refusal.assert_refused_because("held by another process");
+    assert!(
+        fs::symlink_metadata(&socket).is_ok_and(|m| m.file_type().is_socket()),
+        "the socket was removed although its lock was held"
+    );
+}
+
+/// A server stops while another process holds the lock of its socket path. Its exit
+/// cannot take the lock, so it leaves the socket in place with a warning, and it still
+/// ends with status 0: the stop does not stall behind the lock.
+#[test]
+fn stopping_while_the_lock_is_held_leaves_the_socket_and_exits_cleanly() {
+    let scratch = scratch();
+    let image = image_in(scratch.path());
+    let socket = scratch.path().join("flocon.sock");
+    let mut serving = Serving(spawn(&image, &socket));
+    wait_until_serving(&mut serving, &socket);
+    let held = hold_lock(&socket);
+    stop(&mut serving);
+    drop(held);
+    assert!(
+        fs::symlink_metadata(&socket).is_ok_and(|m| m.file_type().is_socket()),
+        "the socket was removed although its lock was held"
+    );
+}
+
+/// A server stops after its socket was taken away and another server bound the path.
+/// The stop must leave the other server's socket: a socket is removed only when it is
+/// the one this server made.
+#[test]
+fn stopping_keeps_the_socket_of_a_server_that_replaced_it() {
+    let scratch = scratch();
+    let image = image_in(scratch.path());
+    let other = scratch.path().join("other");
+    fs::create_dir(&other).unwrap();
+    let other_image = image_in(&other);
+    let socket = scratch.path().join("flocon.sock");
+    let mut first = Serving(spawn(&image, &socket));
+    wait_until_serving(&mut first, &socket);
+    fs::remove_file(&socket).unwrap();
+    let mut second = Serving(spawn(&other_image, &socket));
+    wait_until_serving(&mut second, &socket);
+    stop(&mut first);
+    assert!(
+        fs::symlink_metadata(&socket).is_ok_and(|m| m.file_type().is_socket()),
+        "the second server's socket was removed by the first one's stop"
+    );
+    let _machine = assert_serves(&socket);
+    stop(&mut second);
 }
 
 /// SIGTERM arrives as the machine leaves. The server must still end with status 0,

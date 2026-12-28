@@ -5,15 +5,17 @@
 //! as nothing is faster than that, and leaves the rest to a pool, so that a slow
 //! `fsync` does not delay the reads behind it.
 
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use fuse_backend_rs::api::server::Server;
 use fuse_backend_rs::transport::{Reader, VirtioFsReaderExt, VirtioFsWriter};
@@ -397,34 +399,142 @@ fn connect_now(path: &Path) -> io::Result<UnixStream> {
     Ok(UnixStream::from(fd))
 }
 
-/// Removes the socket on exit, but only if it is still a socket: the path may have
-/// been given to another file while the machines were served. It does not probe:
-/// the server is still listening here, and would take the probe for a machine.
-pub fn remove_socket(path: &Path) {
-    if let Ok(meta) = std::fs::symlink_metadata(path)
-        && meta.file_type().is_socket()
-    {
-        let _ = std::fs::remove_file(path);
+/// A socket path that this process bound, and the file it made there.
+pub struct BoundSocket {
+    path: PathBuf,
+    /// The device and inode of the socket: what the path must still hold to be removed.
+    file: (u64, u64),
+}
+
+impl BoundSocket {
+    /// Removes the socket on exit, but only if the path still holds the socket this
+    /// process made. Another server may have bound the path since, and its socket is
+    /// not this one's to remove. The removal is under the lock of the path, as the bind
+    /// is. If the lock cannot be taken in time, the socket is left in place with a
+    /// warning: the next run replaces it, and the exit does not wait for ever. It does
+    /// not probe: this server's listener is still open, and a probe would take this
+    /// server for a machine.
+    pub fn remove(&self) {
+        let _lock = match lock_socket(&self.path) {
+            Ok(lock) => lock,
+            Err(e) => {
+                warn!("{} is left in place: {e}", self.path.display());
+                return;
+            }
+        };
+        if let Ok(meta) = std::fs::symlink_metadata(&self.path)
+            && meta.file_type().is_socket()
+            && (meta.dev(), meta.ino()) == self.file
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
-/// Serves one virtual machine after another, for ever. A machine that restarts
-/// with a new process connects again. It returns `Ok` once its store has been
-/// closed by its owner, and an error only when the image fails.
-pub fn serve(store: Arc<Store>, socket: &Path, threads: usize) -> io::Result<()> {
-    // The stale socket is removed here, after the check; it is the only thing
-    // removed. The directory of the socket must be private to its owner, as
-    // /run/user/$UID is: anyone who can write there could replace the socket between
-    // the two. Two servers started on one path at the same instant can both find it
-    // stale: the check and the removal are not one step.
-    if check_socket_path(socket)? {
-        std::fs::remove_file(socket)?;
+/// Binds the socket path for one server. A stale socket is replaced, and anything
+/// else is refused, as `check_socket_path` says.
+///
+/// The check, the removal and the bind are one step under the lock of the socket
+/// path (see `lock_socket`). Two servers started on one path at the same instant both
+/// find a stale socket; without the lock, the one that removes it second would remove
+/// the socket the first has just bound. With it, the second finds the first's socket
+/// live, and is refused. The directory of the socket must still be private to its
+/// owner, as /run/user/$UID is, so that nothing else replaces the socket in between.
+pub fn bind(path: &Path) -> io::Result<(BoundSocket, UnixListener)> {
+    let _lock = lock_socket(path)?;
+    if check_socket_path(path)? {
+        std::fs::remove_file(path)?;
     }
+    let listener = UnixListener::bind(path)?;
+    let meta = std::fs::symlink_metadata(path)?;
+    let bound = BoundSocket {
+        path: path.to_owned(),
+        file: (meta.dev(), meta.ino()),
+    };
+    Ok((bound, listener))
+}
+
+/// How long a server waits for the lock of a socket path. The lock is held for one
+/// check and bind, or one removal, which take milliseconds. A holder that keeps it
+/// longer is not a server of this program, and the answer is a refusal: a server must
+/// not stall, and a signal must still stop it.
+const LOCK_WAIT: Duration = Duration::from_secs(2);
+
+/// Takes the lock of a socket path, and holds it until the file is dropped. The lock is
+/// a file beside the socket, `<socket>.lock`: created with mode 0600, opened without
+/// following a link, and never removed, so that its name always means the same file.
+/// Only a process that may open that file can take the lock, and a process that can
+/// only read the directory cannot stall a server. The lock is advisory: it orders the
+/// servers of this program, which is all it is for.
+fn lock_socket(socket: &Path) -> io::Result<File> {
+    let mut name = socket.as_os_str().to_owned();
+    name.push(".lock");
+    let lock = PathBuf::from(name);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&lock)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            format!(
+                "{} is not a regular file, so the lock of {} is not taken",
+                lock.display(),
+                socket.display()
+            ),
+        ));
+    }
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        // SAFETY: flock takes a descriptor and no pointers, and `file` is open for the call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(file);
+        }
+        let e = io::Error::last_os_error();
+        match e.kind() {
+            io::ErrorKind::Interrupted => {}
+            io::ErrorKind::WouldBlock if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            io::ErrorKind::WouldBlock => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!(
+                        "{} is held by another process, so {} is not used",
+                        lock.display(),
+                        socket.display()
+                    ),
+                ));
+            }
+            _ => return Err(e),
+        }
+    }
+}
+
+/// Binds `socket` and serves it: see `serve_on`.
+pub fn serve(store: Arc<Store>, socket: &Path, threads: usize) -> io::Result<()> {
+    let (_, listener) = bind(socket)?;
+    serve_on(store, listener, threads)
+}
+
+/// Serves one virtual machine after another, for ever, on a listener that `bind`
+/// made. A machine that restarts with a new process connects again. It returns `Ok`
+/// once its store has been closed by its owner, and an error only when the image
+/// fails.
+pub fn serve_on(store: Arc<Store>, listener: UnixListener, threads: usize) -> io::Result<()> {
     // Not `Listener::new`: that listener removes its path when it is dropped, and
-    // this function returns an error after the bind, at any time. By then the path
-    // may hold a file that is not a socket. A socket left by such an exit is
-    // replaced by the next run.
-    let mut listener = Listener::from(UnixListener::bind(socket)?);
+    // the server returns an error at any time. By then the path may hold a file that
+    // is not a socket, or another server's socket. A socket left by such an exit is
+    // replaced by the next run, and `BoundSocket::remove` is the only removal.
+    let shown = listener
+        .local_addr()?
+        .as_pathname()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let mut listener = Listener::from(listener);
     loop {
         let shared = Arc::new(Shared {
             server: Server::new(Fuse(store.clone())),
@@ -439,7 +549,7 @@ pub fn serve(store: Arc<Store>, socket: &Path, threads: usize) -> io::Result<()>
         };
         let mut daemon = VhostUserDaemon::new("flocon".into(), Arc::new(device), memory)
             .map_err(|e| other(&e))?;
-        info!("waiting for a virtual machine on {}", socket.display());
+        info!("waiting for a virtual machine on {shown}");
         daemon.start(&mut listener).map_err(|e| other(&e))?;
         info!("a virtual machine is connected");
         match daemon.wait() {
