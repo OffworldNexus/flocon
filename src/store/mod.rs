@@ -193,20 +193,30 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Test seam: a hook for the next `fdatasync` of one descriptor. The hook runs
-/// inside that call, which then fails with `EIO`. The kernel cannot be made to
-/// fail a flush on demand; the hook can hold a flush, and the lock it has on
-/// `synced`, while a test starts another one.
+/// Test seam: hooks for the next `fdatasync` of given descriptors, one for each
+/// test that arms one; tests run in parallel. A hook runs inside its call, which
+/// then fails with `EIO`. The kernel cannot be made to fail a flush on demand;
+/// the hook can hold a flush, and the lock it has on `synced`, while a test
+/// starts another one.
 #[cfg(test)]
 type SyncHook = (i32, Box<dyn FnOnce() + Send>);
 
 #[cfg(test)]
-static FAIL_NEXT_SYNC: Mutex<Option<SyncHook>> = Mutex::new(None);
+static FAIL_NEXT_SYNC: Mutex<Vec<SyncHook>> = Mutex::new(Vec::new());
 
 fn fdatasync(file: &File) -> Result<()> {
     #[cfg(test)]
     {
-        let armed = lock(&FAIL_NEXT_SYNC).take_if(|(fd, _)| *fd == file.as_raw_fd());
+        let fd = file.as_raw_fd();
+        // Taken out before the hook runs: the hook may hold this flush while
+        // another one takes the same list.
+        let armed = {
+            let mut hooks = lock(&FAIL_NEXT_SYNC);
+            hooks
+                .iter()
+                .position(|(f, _)| *f == fd)
+                .map(|i| hooks.remove(i))
+        };
         if let Some((_, hook)) = armed {
             hook();
             return Err(std::io::Error::from_raw_os_error(libc::EIO).into());
@@ -242,9 +252,18 @@ fn take(path: &Path, write: bool) -> Result<Locked> {
     Ok(Locked(image))
 }
 
+/// The image as the file it really is. SQLite follows a symbolic link and keeps
+/// its `-wal` beside the file the link leads to, so the log this store syncs, and
+/// the directory that must be synced for its name, are found from there too. The
+/// lock is per file, so it already covers every name of an image.
+fn resolve(path: &Path) -> Result<PathBuf> {
+    path.canonicalize().map_err(|e| cannot_open(path, e))
+}
+
 impl Store {
     /// Opens an image, for this process only.
     pub fn open(path: &Path, options: Options) -> Result<Arc<Store>> {
+        let path = &resolve(path)?;
         let image = take(path, true)?;
         let cache = options.cache_mib.max(4) * 1024;
         let readers = options.readers.max(1);
@@ -782,7 +801,7 @@ mod tests {
             paused.send(()).unwrap();
             released.recv().unwrap();
         };
-        *lock(&FAIL_NEXT_SYNC) = Some((store.wal.as_raw_fd(), Box::new(hook)));
+        lock(&FAIL_NEXT_SYNC).push((store.wal.as_raw_fd(), Box::new(hook)));
         std::thread::scope(|s| {
             let first = s.spawn(|| store.flush(target));
             entered.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -796,6 +815,63 @@ mod tests {
                 other => panic!("a flush that waited for a failed one returned {other:?}"),
             }
         });
+    }
+
+    /// Through a symbolic link, a flush must sync the log that SQLite writes: it
+    /// follows the link and keeps `<image>-wal` beside the image, not beside the
+    /// link. Syncing another file acknowledges commits that a power cut loses.
+    #[test]
+    fn a_flush_through_a_symbolic_link_syncs_the_log_sqlite_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (real, links) = (dir.path().join("real"), dir.path().join("links"));
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(&links).unwrap();
+        let image = real.join("image");
+        let link = links.join("image");
+        create(&image, 0o755, 0, 0).unwrap();
+        std::os::unix::fs::symlink(&image, &link).unwrap();
+        let store = Store::open(&link, Options::default()).unwrap();
+        let new = New {
+            mode: libc::S_IFREG | 0o644,
+            ..New::default()
+        };
+        store.create(ROOT, b"f", &new).unwrap();
+        let target = {
+            let mut w = store.writer().unwrap();
+            store.commit(&mut w).unwrap();
+            lock(&store.dirty).commits
+        };
+        // The hook records the file behind the descriptor that the flush syncs.
+        let synced = Arc::new(Mutex::new(None));
+        let (seen, fd) = (synced.clone(), store.wal.as_raw_fd());
+        let record = move || {
+            *lock(&seen) = std::fs::read_link(format!("/proc/self/fd/{fd}")).ok();
+        };
+        lock(&FAIL_NEXT_SYNC).push((fd, Box::new(record)));
+        assert!(store.flush(target).is_err(), "the hooked sync fails");
+        let log = PathBuf::from(format!("{}-wal", image.canonicalize().unwrap().display()));
+        assert_eq!(
+            lock(&synced).take(),
+            Some(log),
+            "the flush synced a file other than the log SQLite writes"
+        );
+    }
+
+    /// A link is another name for the image, not another image: an open through
+    /// it finds the image in use, as an open through the image itself does.
+    #[test]
+    fn a_symbolic_link_to_an_open_image_finds_it_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("image");
+        let link = dir.path().join("link");
+        create(&image, 0o755, 0, 0).unwrap();
+        std::os::unix::fs::symlink(&image, &link).unwrap();
+        let store = Store::open(&image, Options::default()).unwrap();
+        match Store::open(&link, Options::default()) {
+            Err(Error::Image(msg)) => assert!(msg.contains("already in use"), "{msg}"),
+            other => panic!("a second open through a link returned {:?}", other.err()),
+        }
+        store.close().unwrap();
     }
 
     /// The first background thread starts, the second cannot. The open fails, and
