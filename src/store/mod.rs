@@ -226,6 +226,15 @@ fn fdatasync(file: &File) -> Result<()> {
     Ok(file.sync_data()?)
 }
 
+#[cfg(test)]
+impl Store {
+    /// Test seam: the next flush of this store's log fails, with `EIO`, once `hook`
+    /// has run inside it.
+    pub(crate) fn fail_next_flush(&self, hook: impl FnOnce() + Send + 'static) {
+        lock(&FAIL_NEXT_SYNC).push((self.wal.as_raw_fd(), Box::new(hook)));
+    }
+}
+
 /// Test seam: makes the next background thread named here fail to start, for the
 /// image at this path. The system's thread limit cannot be lowered for one test
 /// alone, since the other tests run in the same process.
@@ -385,6 +394,13 @@ impl Store {
         Ok(store)
     }
 
+    /// Says whether `close` has begun. Changes are accepted until `close` takes the
+    /// writer lock, and refused from then on. `close` may still be running when this
+    /// returns true: it alone reports whether the image is consistent.
+    pub fn is_closing(&self) -> bool {
+        lock(&self.signals).closing
+    }
+
     /// Commits, flushes and folds the log into the image, which is then a single
     /// file again. Without this call the image is what a crash would leave.
     pub fn close(&self) -> Result<()> {
@@ -395,6 +411,11 @@ impl Store {
         w.conn.execute_batch("pragma synchronous = full;")?;
         w.conn
             .query_row("pragma wal_checkpoint(truncate)", [], |_| Ok(()))?;
+        // A flush by another thread may fail while this one runs: it does not take
+        // the writer lock. The lock on `synced` waits for a flush in progress, and
+        // no flush starts once `failed` is set, so the check below sees its outcome.
+        let _synced = lock(&self.synced);
+        self.running()?;
         self.failed.store(libc::EIO, Ordering::Release);
         // The last connection removes the log. Then only, others may come.
         w.conn = Connection::open_in_memory()?;
@@ -517,7 +538,7 @@ impl Store {
     fn mutate<T>(&self, bytes: u64, f: impl FnOnce(&Tx<'_>) -> Result<T>) -> Result<T> {
         let mut w = self.writer()?;
         if bytes > 0 {
-            self.reserve(bytes)?;
+            self.reserve(&mut w, bytes)?;
         }
         if w.since.is_none() {
             let r = w
@@ -632,11 +653,21 @@ impl Store {
 
     /// Refuses with `ENOSPC` while there is still room for the log: once the disk
     /// of the host is full, the open transaction is lost.
-    fn reserve(&self, bytes: u64) -> Result<()> {
+    ///
+    /// The host's free space only counts what is written. The room granted to the
+    /// open transaction is not written yet, so reading the free space while it is
+    /// open would count that room twice. The transaction is therefore committed
+    /// before the free space is read again: its data is then in the log and counted
+    /// by the host, and nothing is subtracted for it. Without that, a transaction
+    /// could take up to `COMMIT_BYTES` more than the disk has.
+    fn reserve(&self, w: &mut Writer, bytes: u64) -> Result<()> {
         // Data is written to the log, then to the image.
         let need = 2 * bytes as i64 + (CHUNK as i64);
         if self.space.fetch_sub(need, Ordering::Relaxed) >= need {
             return Ok(());
+        }
+        if w.since.is_some() {
+            self.commit(w)?;
         }
         let free = self.host_free()?;
         self.space.store(free - need, Ordering::Relaxed);
@@ -832,6 +863,47 @@ mod tests {
                 Err(Error::Errno(n)) => assert_eq!(n, libc::EIO),
                 other => panic!("a flush that waited for a failed one returned {other:?}"),
             }
+        });
+    }
+
+    /// `close` decides that the store is still good only after the flushes in
+    /// progress have ended. A flush that fails meanwhile must make `close` fail:
+    /// the flush does not take the writer lock, so `close` can run while it is held.
+    #[test]
+    fn a_close_that_meets_a_failing_flush_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image");
+        create(&path, 0o755, 0, 0).unwrap();
+        let store = Store::open(&path, Options::default()).unwrap();
+        let new = New {
+            mode: libc::S_IFREG | 0o644,
+            ..New::default()
+        };
+        store.create(ROOT, b"f", &new).unwrap();
+        let target = {
+            let mut w = store.writer().unwrap();
+            store.commit(&mut w).unwrap();
+            lock(&store.dirty).commits
+        };
+        let (paused, entered) = std::sync::mpsc::channel();
+        let (resume, released) = std::sync::mpsc::channel::<()>();
+        store.fail_next_flush(move || {
+            paused.send(()).unwrap();
+            released.recv().unwrap();
+        });
+        std::thread::scope(|s| {
+            let flush = s.spawn(|| store.flush(target));
+            entered.recv_timeout(Duration::from_secs(10)).unwrap();
+            let close = s.spawn(|| store.close());
+            // Long enough for a close that does not wait to finish: it would see
+            // the store as good, and return.
+            std::thread::sleep(Duration::from_millis(100));
+            resume.send(()).unwrap();
+            assert!(flush.join().unwrap().is_err(), "the flush the disk refused");
+            assert!(
+                close.join().unwrap().is_err(),
+                "close returned Ok after a flush of its log failed"
+            );
         });
     }
 
