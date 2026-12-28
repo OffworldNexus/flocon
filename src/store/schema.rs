@@ -128,11 +128,14 @@ pub fn open(path: &Path, cache_kib: usize) -> Result<Connection> {
     // error: the mount starts, and its first write fails with "attempt to write
     // a readonly database". `check` leaves both write-protected beside a
     // write-protected image, so the refusal names them before the mount starts.
+    // SQLite keeps them beside the file a symbolic link points to, not beside
+    // the link.
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     for side in ["-wal", "-shm"] {
-        let file = beside(path, side);
+        let file = beside(&real, side);
         if file.exists() && !writable(&file) {
             return Err(Error::Image(format!(
-                "{} is write-protected: make it writable too, as well as the image (see the troubleshooting guide)",
+                "{} is write-protected: make it writable as well (see the troubleshooting guide)",
                 file.display()
             )));
         }

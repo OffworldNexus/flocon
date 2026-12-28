@@ -84,39 +84,104 @@ fn check_works_on_files_it_cannot_write() {
     assert_eq!(check(&path).unwrap().len(), 1);
 }
 
-/// `check` on a write-protected image leaves a write-protected `-wal` and `-shm`
-/// beside it. Making only the image writable must not let a mount start and then
-/// refuse every write: it is refused at once, and the message names the file.
-/// Once the `-wal` and `-shm` are writable too, the image mounts, as the docs say.
-#[test]
-fn a_write_protected_wal_left_by_check_stops_the_mount() {
+/// Root writes to any file whatever its mode, so nothing is refused for a mode.
+fn is_root() -> bool {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() == 0 }
+}
+
+fn mode_of(file: &Path) -> u32 {
+    std::fs::metadata(file).unwrap().permissions().mode() & 0o777
+}
+
+/// The message of the refusal to mount `path`.
+fn refused(path: &Path) -> String {
+    match Store::open(path, Options::default()) {
+        Err(Error::Image(message)) => message,
+        Err(e) => panic!("not an image error: {e}"),
+        Ok(_) => panic!("a mount started on a file it cannot write"),
+    }
+}
+
+/// An image that `check` ran on while it was write-protected, which leaves a
+/// write-protected `-wal` and `-shm` beside it. The image is writable again only
+/// when a test says so.
+fn checked_write_protected_image() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let path = dir.path().join("image");
     store::create(&path, 0o755, 0, 0).unwrap();
     set_mode(&path, 0o444);
     assert_eq!(check(&path).unwrap(), Vec::<String>::new());
     assert_eq!(
-        std::fs::metadata(shm_of(&path))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
+        mode_of(&wal_of(&path)),
+        0o444,
+        "check did not leave a write-protected -wal: the scenario is not reproduced"
+    );
+    assert_eq!(
+        mode_of(&shm_of(&path)),
         0o444,
         "check did not leave a write-protected -shm: the scenario is not reproduced"
     );
+    (dir, path)
+}
+
+/// `check` on a write-protected image leaves a write-protected `-wal` and `-shm`
+/// beside it. Making only the image writable must not let a mount start and then
+/// refuse every write: it is refused at once, and the message names the file that
+/// is still write-protected. Once both are writable, the image mounts, as the
+/// docs say.
+#[test]
+fn a_write_protected_wal_or_shm_left_by_check_stops_the_mount() {
+    let (_dir, path) = checked_write_protected_image();
     set_mode(&path, 0o644);
-    let Err(Error::Image(message)) = Store::open(&path, Options::default()) else {
-        panic!("a mount started on a -wal it cannot write")
-    };
-    assert!(message.contains("-wal"), "{message}");
-    for file in [wal_of(&path), shm_of(&path)] {
-        set_mode(&file, 0o644);
+    if is_root() {
+        Store::open(&path, Options::default())
+            .unwrap()
+            .close()
+            .unwrap();
+        return;
     }
+    let message = refused(&path);
+    assert!(message.contains("-wal is write-protected"), "{message}");
+    set_mode(&wal_of(&path), 0o644);
+    let message = refused(&path);
+    assert!(message.contains("-shm is write-protected"), "{message}");
+    set_mode(&shm_of(&path), 0o644);
     Store::open(&path, Options::default())
         .unwrap()
         .close()
         .unwrap();
     assert_eq!(check(&path).unwrap(), Vec::<String>::new());
+}
+
+/// SQLite keeps the `-wal` and `-shm` beside the file a symbolic link points to,
+/// so the refusal must look there, not beside the link.
+#[test]
+fn a_write_protected_wal_is_found_through_a_symbolic_link() {
+    let (dir, path) = checked_write_protected_image();
+    set_mode(&path, 0o644);
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    if is_root() {
+        Store::open(&link, Options::default())
+            .unwrap()
+            .close()
+            .unwrap();
+        return;
+    }
+    let target_wal = wal_of(&std::fs::canonicalize(&path).unwrap());
+    let message = refused(&link);
+    assert!(
+        message.contains(&target_wal.display().to_string()),
+        "{message}"
+    );
+    for file in [wal_of(&path), shm_of(&path)] {
+        set_mode(&file, 0o644);
+    }
+    Store::open(&link, Options::default())
+        .unwrap()
+        .close()
+        .unwrap();
 }
 
 #[test]
