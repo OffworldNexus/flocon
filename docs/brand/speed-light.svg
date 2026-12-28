@@ -29,5 +29,5 @@
   <rect x="400" y="393" width="37.96" height="26" rx="3" fill="#9a5a00"/>
   <text x="452" y="415" fill="#9a5a00" font-family="system-ui, sans-serif" font-size="24" font-weight="700">1.5× slower</text>
 
-  <text x="40" y="452" fill="#475c6d" font-family="system-ui, sans-serif" font-size="15">In a virtual machine. Shorter is better. Rough figures.</text>
+  <text x="40" y="452" fill="#475c6d" font-family="system-ui, sans-serif" font-size="15">In a virtual machine. Shorter is better. Early benchmarks: take with a grain of salt.</text>
 </svg>
