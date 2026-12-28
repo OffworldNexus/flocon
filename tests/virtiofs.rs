@@ -55,6 +55,24 @@ fn stale_socket(path: &Path) {
     assert!(UnixStream::connect(path).is_err());
 }
 
+/// The lock of a socket path, taken as another server would take it: `<socket>.lock`,
+/// held until the returned file is dropped.
+fn hold_lock(socket: &Path) -> fs::File {
+    let mut name = socket.as_os_str().to_owned();
+    name.push(".lock");
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(name)
+        .unwrap();
+    // SAFETY: flock takes a descriptor and no pointers, and `file` is open for the call.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(rc, 0, "the test could not take the lock");
+    file
+}
+
 /// A `flocon virtiofs` that is waiting for a virtual machine. Killed when dropped.
 struct Serving(Child);
 
@@ -355,6 +373,10 @@ fn two_starts_at_once_on_a_stale_socket_leave_one_listener() {
     let socket = scratch.path().join("flocon.sock");
     for _ in 0..200 {
         stale_socket(&socket);
+        // The racing binds create listeners, so they run under the lock that keeps a
+        // fork from copying one (see `FORKING`). The racers take the lock of the path
+        // themselves: that is what is under test.
+        let _forking = forking();
         let start = Arc::new(Barrier::new(2));
         let racers: Vec<_> = (0..2)
             .map(|_| {
@@ -394,6 +416,44 @@ fn two_starts_at_once_on_a_stale_socket_leave_one_listener() {
         bound.remove();
         drop(listener);
     }
+}
+
+/// Another process holds the lock of the socket path, as a server that is starting or
+/// stopping there would. The command waits a while for it, then refuses and says why.
+/// The socket is not touched.
+#[test]
+fn refuses_a_socket_whose_lock_another_process_holds() {
+    let scratch = scratch();
+    let image = image_in(scratch.path());
+    let socket = scratch.path().join("flocon.sock");
+    stale_socket(&socket);
+    let held = hold_lock(&socket);
+    let refusal = run(&image, &socket);
+    drop(held);
+    refusal.assert_refused_because("held by another process");
+    assert!(
+        fs::symlink_metadata(&socket).is_ok_and(|m| m.file_type().is_socket()),
+        "the socket was removed although its lock was held"
+    );
+}
+
+/// A server stops while another process holds the lock of its socket path. Its exit
+/// cannot take the lock, so it leaves the socket in place with a warning, and it still
+/// ends with status 0: the stop does not stall behind the lock.
+#[test]
+fn stopping_while_the_lock_is_held_leaves_the_socket_and_exits_cleanly() {
+    let scratch = scratch();
+    let image = image_in(scratch.path());
+    let socket = scratch.path().join("flocon.sock");
+    let mut serving = Serving(spawn(&image, &socket));
+    wait_until_serving(&mut serving, &socket);
+    let held = hold_lock(&socket);
+    stop(&mut serving);
+    drop(held);
+    assert!(
+        fs::symlink_metadata(&socket).is_ok_and(|m| m.file_type().is_socket()),
+        "the socket was removed although its lock was held"
+    );
 }
 
 /// A server stops after its socket was taken away and another server bound the path.

@@ -83,7 +83,7 @@ sudo flocon virtiofs system.flocon /run/flocon.sock
 ```
 
 It creates the socket `/run/flocon.sock`, the door through which the virtual machine reaches the image, and prints
-`waiting for a virtual machine`.
+`waiting for a virtual machine on /run/flocon.sock`.
 
 ## Boot the virtual machine
 
