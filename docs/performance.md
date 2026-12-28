@@ -3,6 +3,45 @@
 How fast Flocon is, and where it is slow, measured on one machine with the suite of the repository
 ([VM tests and benchmarks](development/benchmarks.md)).
 
+## Against regular virtiofs
+
+This is the source of the speed picture on the [home page](index.md) and in the README. It compares Flocon with
+virtiofsd (`--cache auto`): a folder of the host shared with the virtual machine, which Flocon would replace. Each
+backend ran three times, on the same code and in the same session. The median is shown, and the range is the lowest and
+the highest of the three runs. The verdict follows the medians: **same speed** when they are within 1.2 times of each
+other, otherwise the median ratio. The ratio has one decimal below 2 times, and is a whole number from 2 times up.
+
+| Row | Measured | Flocon: median (runs) | virtiofsd: median (runs) | Verdict |
+| --- | --- | ---: | ---: | --- |
+| Installing Debian packages | `dpkg -i` of 60 packages (s) | 29.2 (24.5–30.9) | 49.4 (43.1–61.5) | 1.7× faster |
+| Compiling code | Compile Lua with `make -j4` (s) | 2.51 (2.44–2.65) | 2.43 (2.28–2.70) | same speed |
+| Unpacking a Debian system | Unpack a Debian root (s) | 5.11 (4.55–5.20) | 7.16 (6.98–10.16) | 1.4× faster |
+| Writing large files | `fio`, 1 MiB blocks, then sync (MiB/s) | 57.9 (50.9–95.4) | 169 (79.2–170) | 3× slower |
+| Small random writes in big files | `fio`, 4 KiB, one at a time (per second) | 1,210 (1,110–1,679) | 15,395 (14,924–15,756) | 13× slower |
+| Deleting many files | Delete small files (per second) | 5,193 (4,036–5,228) | 7,580 (7,296–8,224) | 1.5× slower |
+
+The bars of the picture show these medians. The three runs varied a lot, large writes most: Flocon wrote 50.9 to 95.4
+MiB/s and virtiofsd 79.2 to 170 MiB/s. Unpacking ranged from 4.55 to 5.20 s on Flocon and from 6.98 to 10.16 s on
+virtiofsd. So the small gaps of this table, the 1.4× and 1.7× ones included, may not hold on another machine, and the
+large ones are only orders of magnitude.
+
+| Session | |
+| --- | --- |
+| Date | 28 December 2026, from 10:03 UTC |
+| Flocon | 0.2.0, release build of commit `07717c7`, the head of `develop` when it was measured |
+| Host | Intel Core i7-8700, 8 CPUs, Linux 6.12.122 (Debian), storage on XFS |
+| Virtual machine | KVM, 2 CPUs, 1280 MiB; QEMU, the daemon and the page cache: 2 CPUs and 3 GiB |
+| Load average | 4.4 to 11.4 at the start of each run, on 8 CPUs: the machine did other work |
+| Runs | 3 per backend and workload; all 24 runs passed their data checks |
+| Command | `bench/run bench --backends flocon,virtiofsd-auto --workloads packages,source-tree,fio,small-files --profile standard --repeat 3` |
+
+The load was busy during these runs: read the ratios as rough, and the ranges as the measure of their noise.
+
+## Earlier single run
+
+The sections from here to "Measure it yourself" come from an earlier single run, which compared Flocon with a raw disk
+image as well. They are kept for their detail. The speed picture uses the runs above, not these.
+
 !!! warning "One busy machine, very few runs"
 
     The machine did other work during the measurements: its load average, at the start of a run, went from 3 to 19, on 8
@@ -149,7 +188,8 @@ emptied; the run does not show how much.
 
 ## Measure it yourself
 
-These commands repeat each workload three times, more than was done here. You need Docker, `uv`, `/dev/kvm` and about
+These commands repeat each workload three times, as the comparison with virtiofs above did. The earlier single run ran
+most workloads once. You need Docker, `uv`, `/dev/kvm` and about
 30 GB of free disk. The last one runs only the four workloads measured on the host. From the root of the repository:
 
 ```bash
