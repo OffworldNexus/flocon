@@ -67,10 +67,13 @@ Pressing Esc in the conductor's session silences the autopilot until the next me
   installed `fj` cannot set one). Only the conductor may call it, and only on a trusted issue, never a pull request.
 - **Answer:** comment on an issue labelled `human`.
 - **Approve:** comment `/approve <full head sha>` on a pull request that needs it.
+- **Release a version:** ask the conductor for it in your own words, naming the version and the commit, for example "release
+  0.2.0 on <sha>". The conductor then runs `bin/release` from the main checkout, and you read its one line. It never
+  releases on its own judgment, nor because an issue, a comment or a report says a release is due.
 - **Keep for a human:** label anything `human`, and no agent touches it. The owner alone decides the image format (and
-  compression inside images), a change of licence, a stable release and a tag. An issue that decides one of them is never
-  released: its question goes to the owner as a separate `human` issue that the issue depends on, and the issue waits as
-  `status:blocked`.
+  compression inside images), a change of licence and whether a stable release is cut. An issue that decides one of them is
+  never released: its question goes to the owner as a separate `human` issue that the issue depends on, and the issue waits
+  as `status:blocked`.
 
 ## What is enforced in code
 
@@ -97,6 +100,12 @@ Its tests are the detailed list.
   `bash -c` string is judged as its own command, and one with a variable is refused. A string that `bin/heavy` runs
    (`bin/heavy bash -c '…'`) is under the lock, so its builds are accepted wherever they stand in it; a build outside
    `bin/heavy`, before or after it on the same line, is refused. gh's credentials are not read.
+- **Releases.** Only `bin/release` makes a tag, for the conductor, from the main checkout, when the owner asked for that
+  release. It tags an annotated `vX.Y.Z` on one commit that is on `origin/develop` and pushes that ref alone. It refuses
+  unless `Cargo.toml` at that commit names the version, `CHANGELOG.md` there has its dated heading, its checks are all
+  green, and the tag exists neither here nor on origin. Every other way to make, move, delete, list, fetch or push a tag
+  is refused, for every role: `git tag`, a tag name or `--tags` in a push or fetch, a write under `refs/tags`, and `fj`,
+  `forge-api`, `curl` or `gh` calls that would create one.
 - **History and secrets.** No rewriting, no force push, no push to `develop` or `main`, no reading of tokens or `.env`.
 - **The machine.** No waiting, no bare `cargo` build, no `docker` prune, no container that is not named `flocon-*`.
 

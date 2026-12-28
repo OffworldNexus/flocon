@@ -24,6 +24,7 @@ CI are there, and `develop` is the default branch. GitHub is a mirror that hosts
 | `bin/check` | Every check CI runs |
 | `bin/heavy` | Runs one heavy command politely on the shared machine |
 | `bin/merge-pr` | The only way a pull request reaches `develop` |
+| `bin/release` | The only way a release tag reaches origin, when the owner asks for that release |
 | `.forgejo/APPROVERS` | Who is trusted, and who may approve |
 
 ## Rules

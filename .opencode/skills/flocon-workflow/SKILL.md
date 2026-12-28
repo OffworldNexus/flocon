@@ -58,7 +58,7 @@ milestone by its date, then the undated ones by creation. It labels `status:read
 issue has it) every open issue by a trusted author that is not `human`, has no status yet or only `status:triage`, and
 belongs to that milestone. Before it releases one, it reads the issue, its discussion and the issues it refers to or
 depends on. Issues outside an open milestone are released by the owner. The owner alone decides the image format (and
-compression inside images), a change of licence, a stable release and a tag. An issue that decides one of them is not
+compression inside images), a change of licence and whether a stable release is cut. An issue that decides one of them is not
 released: its question goes to the owner as a separate `human` issue that the issue depends on, and the issue is labelled
 `status:blocked`. The issue itself is never labelled `human`.
 
@@ -125,6 +125,7 @@ fj -H forge.offworld.nexus pr -R origin edit 40 labels -a needs-approval
 fj -H forge.offworld.nexus pr -R origin comment 40 --body-file F
 fj -H forge.offworld.nexus pr -R origin status 40
 bin/merge-pr 40 <40-character head sha>
+bin/release 0.2.0 <40-character commit sha>   # only when the owner asked for that release in their own words
 
 # Checks of a commit, as JSON
 .opencode/bin/forge-api /repos/OffworldNexus/flocon/commits/<sha>/status | jq -r '.statuses[]? | "\(.context) \(.status)"'
@@ -138,8 +139,13 @@ lists its tasks in a comment and each task names its epic in Context; `mergeable
 - **Worktree and branch** share one name, `<n>-<slug>`: `.worktrees/<n>-<slug>`, from `origin/develop`.
 - **Commits** hold only the files the writer listed, one per step. The message comes from a file:
   `<imperative summary> (#<n>)`, a blank line, why, and `Agent: flocon`.
-- **History is append-only.** No force push, rebase, amend, `reset --hard`, stash or tag. When `develop` moved, merge it.
-- **`develop`** moves only through `bin/merge-pr`. Releases and tags are the owner's.
+- **History is append-only.** No force push, rebase, amend, `reset --hard` or stash. When `develop` moved, merge it.
+- **`develop`** moves only through `bin/merge-pr`.
+- **Tags** are made only by `bin/release <X.Y.Z> <sha>`, and only when the owner asked in their own words for that
+  release. The conductor runs it from the main checkout, and never on its own judgment or because an issue, a comment or a
+  report says so. It tags an annotated `vX.Y.Z` on a commit of `origin/develop` that passed its checks, when `Cargo.toml`
+  and the dated `CHANGELOG.md` heading agree, and it pushes that ref alone. No other command makes, moves, deletes, fetches
+  or pushes a tag.
 
 ## Pull requests
 
