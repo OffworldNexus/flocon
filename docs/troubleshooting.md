@@ -97,11 +97,14 @@ copies while no Flocon process uses the image (see [backups](durability.md#backu
    you go on: if fewer are listed, some are in directories you cannot read. Find them, as root if needed.
 2. For each name, look at its `-wal`: `ls -l NAME-wal`. A missing file, or one of 0 bytes, holds no recent change.
 3. For each name with a non-empty `-wal`, copy the image and that log under new names, one pair per log:
-   `cp IMAGE new-a` and `cp NAME-wal new-a-wal`. A copy is a new file, not another name of the image.
+   `cp IMAGE new-a` and `cp NAME-wal new-a-wal`. A copy is a new file, not another name of the image. If no name has a
+   non-empty `-wal`, there is no recent change to keep: copy the image alone, `cp IMAGE new-a`, with no log, and use that
+   copy.
 4. Check each copy: `flocon check new-a`. A copy that checks clean is sound. Check cannot tell which copy is the newest.
 5. Choose the copy to use:
-   - **A `-wal` is out of date** if the image was used under another name after that `-wal` was last written: its changes
-     are then already in the image, or were overwritten. Do not use it. Copy the image alone (`cp IMAGE new-b`, with no
+   - **A `-wal` is out of date** if the image was used under another name after that `-wal` was last written. Some of
+     its changes may exist only in that log, and replaying it could put old data over newer data and corrupt the image.
+     What only it holds cannot be merged back safely. Do not use it. Copy the image alone (`cp IMAGE new-b`, with no
      `-wal`) and check that copy instead.
    - **Several non-empty `-wal` files** give several copies. If more than one copy checks clean and they hold different
      data, keep all the copies and all the originals, and decide with someone who knows what the data should be.
