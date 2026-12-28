@@ -13,7 +13,7 @@ With `--daemonize`, what happens after the mount is not written anywhere. To see
 The system has no FUSE device. On a host, load the driver with `sudo modprobe fuse`. A container must be given the
 device, for instance with `docker run --device /dev/fuse`.
 
-### `descriptor I/O error: No such file or directory (os error 2)`
+### `cannot mount without the program fusermount3, which is not installed or not in PATH: install the package fuse3 of your distribution`
 
 The program `fusermount3` is not installed, or is not in your `PATH`. Flocon needs it to mount when it is not allowed to
 mount by itself, for instance when you are not root. Install the package `fuse3` of your distribution.
