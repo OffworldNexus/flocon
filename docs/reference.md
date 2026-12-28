@@ -74,11 +74,14 @@ write to, such as `/run/user/$UID`.
 
 A signal (`SIGINT`, `SIGTERM` or `SIGHUP`) stops Flocon, and it removes the socket when it stops.
 
+Flocon always offers 63 request queues beside the urgent one. The machine's hypervisor sets how many it uses: with
+`num-request-queues` in QEMU, from `1` to `63` (see [virtual machines](virtual-machines.md)). Each queue has a thread of
+its own, so all 64 threads run while a machine is connected, whatever the number the machine uses.
+
 | Argument or option | Default | Meaning |
 | --- | --- | --- |
 | `<IMAGE>` | | The image to serve. It must exist, and no other Flocon process may use it. |
 | `<SOCKET>` | | The Unix socket that the hypervisor connects to. |
-| `--queues` | `4` | Request queues for the guest, from `1` to `63`, beside one for urgent requests. Usually one per virtual CPU. Each queue has a thread of its own. The guest may not use more queues than this. |
 | `--cache` | `48` | Memory for the database pages of the image, in MiB. Same as for `mount`. |
 | `--threads` | `4` | Threads of a pool shared by the queues, from `1` to `64`. A queue thread runs one waiting request itself and passes the others to the pool. Requests that sync data (`fsync`, `fsyncdir` and `syncfs`) always go to the pool. It also sets the number of connections that read the image. |
 
@@ -91,7 +94,8 @@ flocon check [OPTIONS] <IMAGE>
 Verifies an image: first SQLite's own integrity check, then the directory tree, the data and the extended attributes. It
 writes nothing to the image or to its `-wal` file, which it reads as it is. Beside an image that has none, it may create
 an empty `-wal` file and a `-shm` file, write-protected ones if the image is write-protected: if you make the image
-writable again, do the same for these two files.
+writable again, do the same for these two files. `mount` and `virtiofs` refuse to start while one of them is
+write-protected, and name it.
 
 The image must not be mounted or served: `check` refuses an image that is in use. It prints one line per problem on
 standard output. With no problem, it prints nothing and exits with `0`. If it finds problems, it exits with `1`, and

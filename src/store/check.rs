@@ -8,12 +8,14 @@ use rusqlite::Connection;
 
 use super::error::Result;
 use super::inode::{HAS_ACCESS_ACL, HAS_CAPS, HAS_DEFAULT_ACL, HAS_XATTR, Inode, columns};
-use super::{CHUNK, CHUNK_BITS, Ino, ROOT, acl, schema, take, xattr};
+use super::{CHUNK, CHUNK_BITS, Ino, ROOT, acl, resolve, schema, take, xattr};
 
 /// Lists what is wrong with an image, in sentences. Nothing is written to the
 /// image or to its `-wal`, which is read as it is. SQLite may create an empty
 /// `-wal` and a `-shm` index beside an image that has none: neither holds data.
 pub fn check(path: &Path) -> Result<Vec<String>> {
+    // Resolved first: the `-wal` that SQLite reads is the one beside the file a link leads to.
+    let path = &resolve(path)?;
     // Declared first to be released last, after the connection.
     let _image = take(path, false)?;
     let conn = schema::open_read_only(path, 16 << 10)?;

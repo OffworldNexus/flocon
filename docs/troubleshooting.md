@@ -13,7 +13,7 @@ With `--daemonize`, what happens after the mount is not written anywhere. To see
 The system has no FUSE device. On a host, load the driver with `sudo modprobe fuse`. A container must be given the
 device, for instance with `docker run --device /dev/fuse`.
 
-### `descriptor I/O error: No such file or directory (os error 2)`
+### `cannot mount without the program fusermount3, which is not installed or not in PATH: install the package fuse3 of your distribution`
 
 The program `fusermount3` is not installed, or is not in your `PATH`. Flocon needs it to mount when it is not allowed to
 mount by itself, for instance when you are not root. Install the package `fuse3` of your distribution.
@@ -71,7 +71,8 @@ The image may be fine. Flocon creates files next to it, so you must be allowed t
 
 The image, or its `-wal` or `-shm` file, is write-protected. `check` creates those two write-protected beside a
 write-protected image, and they stay that way when you make the image writable. Give yourself the permission to write all
-three. Flocon may start, and print this only later.
+three. Until you do, `mount` and `virtiofs` refuse to start, with `IMAGE-wal is write-protected` or `IMAGE-shm is
+write-protected`: they do not start and fail on the first write.
 
 ### `IMAGE already exists`
 

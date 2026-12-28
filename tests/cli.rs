@@ -1,7 +1,55 @@
 //! The command line, as a person meets it: what is printed when an image cannot
-//! be opened.
+//! be opened, or when a mount cannot be made.
 
-use std::process::Command;
+use std::path::Path;
+use std::process::{Command, Output};
+
+/// `flocon mount` on a new image, with `PATH` set to `path`.
+fn mount_with_path(dir: &Path, mount_point: &Path, path: &Path) -> Output {
+    let image = dir.join("disk.flocon");
+    flocon::store::create(&image, 0o755, 0, 0).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_flocon"))
+        .arg("mount")
+        .arg(&image)
+        .arg(mount_point)
+        .env("PATH", path)
+        .output()
+        .unwrap()
+}
+
+/// A mount that needs `fusermount3` names it when the program is not installed.
+/// Root mounts without it, so there is nothing to prove for root.
+#[test]
+fn a_missing_fusermount_is_named() {
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: root mounts without fusermount3");
+        return;
+    }
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let mount_point = dir.path().join("mnt");
+    std::fs::create_dir(&mount_point).unwrap();
+    let no_programs = dir.path().join("bin");
+    std::fs::create_dir(&no_programs).unwrap();
+    let out = mount_with_path(dir.path(), &mount_point, &no_programs);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "mount succeeded: {stderr}");
+    assert!(stderr.contains("fusermount3"), "{stderr}");
+    assert!(!stderr.contains("descriptor I/O error"), "{stderr}");
+}
+
+/// A missing mount point is still reported as itself, not as a missing program.
+#[test]
+fn a_missing_mount_point_is_not_blamed_on_fusermount() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let mount_point = dir.path().join("missing");
+    let no_programs = dir.path().join("bin");
+    std::fs::create_dir(&no_programs).unwrap();
+    let out = mount_with_path(dir.path(), &mount_point, &no_programs);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "mount succeeded: {stderr}");
+    assert!(stderr.contains("invalid mountpoint"), "{stderr}");
+    assert!(!stderr.contains("fusermount3"), "{stderr}");
+}
 
 /// Every command that opens an image names it when the image is missing.
 #[test]
