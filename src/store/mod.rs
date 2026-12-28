@@ -250,20 +250,24 @@ fn take(path: &Path, write: bool) -> Result<Locked> {
             cannot_open(path, e)
         });
     }
+    // Wrapped first: a refusal below then unlocks through `Drop`, like any other exit.
+    let image = Locked(image);
     // Each name of the image would keep its own `-wal`. Opened under another name,
-    // the changes a crash left in one log are not seen, and are lost. Read from the
-    // descriptor that holds the lock, so nothing else is opened or closed here.
+    // the changes a crash left in one log are not seen, and can be lost or replayed
+    // over newer ones. Read from the descriptor that holds the lock, so nothing else
+    // is opened or closed here. The advice is in docs/troubleshooting.md: removing a
+    // name can destroy the only log of recent changes, so the message says copy.
     let links = image.metadata().map_err(|e| cannot_open(path, e))?.nlink();
     if links > 1 {
         return Err(Error::Image(format!(
-            "{} has {links} hard links. Each name keeps its own -wal file, so the data a crash \
-             left in one of them would be lost under another name. Remove every name except the \
-             one with a non-empty -wal file beside it (if none has one, keep any name), then open \
-             the image by that name.",
+            "{} has {links} hard links. Each name keeps its own -wal file, so opening the image \
+             under one name can miss the changes a crash left under another name, and lose them. \
+             Do not remove any name. Copy the image and its non-empty -wal file to new names, and \
+             check the copies: docs/troubleshooting.md says how.",
             path.display()
         )));
     }
-    Ok(Locked(image))
+    Ok(image)
 }
 
 /// The image as the file it really is. SQLite follows a symbolic link and keeps

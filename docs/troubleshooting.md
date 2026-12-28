@@ -83,22 +83,34 @@ write-protected`: they do not start and fail on the first write.
 Another Flocon process is mounting, serving or checking this image. `pgrep -a flocon` lists them. Unmount or stop that
 one. There is no lock file to delete: the image is free as soon as the process is gone.
 
-### `IMAGE has N hard links. Each name keeps its own -wal file, so the data a crash left in one of them would be lost under another name. ...`
+### `IMAGE has N hard links. Each name keeps its own -wal file, so opening the image under one name can miss the changes a crash left under another name, and lose them. ...`
 
-`N` is the number of names. Flocon refuses such an image, in `mount`, `virtiofs` and `check` alike. SQLite keeps the
-`-wal` file beside the name the image was opened by, and the recent changes are in that file. Opened under another name,
-the image would not see them, and could lose them. The image itself is not damaged.
+`N` is the number of names. Flocon refuses such an image, in `mount`, `virtiofs` and `check` alike. The image itself is not
+damaged. Each name has its own `-wal` file beside it, and the recent changes are in the `-wal` of the name the image was
+last opened under. Opened under another name, the image does not see them.
 
-To keep one name, and open the image by it:
+Do not remove a name to fix this: its `-wal` may hold the only copy of recent changes. Work on copies instead. Make the
+copies while no Flocon process uses the image (see [backups](durability.md#backups)).
 
-1. List the names. They share one inode number: `ls -li IMAGE*` in the directory, or `find DIRECTORY -samefile IMAGE`.
-2. Find the name with a `-wal` file beside it that is not empty: `ls -l IMAGE*`. If no name has one, keep any name.
-3. Remove every other name with `rm`, and no `-wal` file: the image is the same file under the name you keep, so nothing is
-   lost. An empty `-wal` of a removed name may stay.
-4. Mount or check the image by the name you kept.
-
-If two names each have a `-wal` that is not empty, the recent changes may be in both. Copy each image and its `-wal` to a
-safe place before you remove anything, and keep both copies until you know which one is the newer.
+1. Find every name. A name can start differently, and can be in any directory on the same disk. `df --output=target IMAGE`
+   prints the mount point of that disk, then `find MOUNT_POINT -xdev -samefile IMAGE` lists the names. Find all `N` before
+   you go on: if fewer are listed, some are in directories you cannot read. Find them, as root if needed.
+2. For each name, look at its `-wal`: `ls -l NAME-wal`. A missing file, or one of 0 bytes, holds no recent change.
+3. For each name with a non-empty `-wal`, copy the image and that log under new names, one pair per log:
+   `cp IMAGE new-a` and `cp NAME-wal new-a-wal`. A copy is a new file, not another name of the image.
+4. Check each copy: `flocon check new-a`. A copy that checks clean is sound. Check cannot tell which copy is the newest.
+5. Choose the copy to use:
+   - **A `-wal` is out of date** if the image was used under another name after that `-wal` was last written: its changes
+     are then already in the image, or were overwritten. Do not use it. Copy the image alone (`cp IMAGE new-b`, with no
+     `-wal`) and check that copy instead.
+   - **Several non-empty `-wal` files** give several copies. If more than one copy checks clean and they hold different
+     data, keep all the copies and all the originals, and decide with someone who knows what the data should be.
+6. Leave the originals and every `-wal` where they are until you have verified the copy you use. Mount or check that copy
+   under its own name.
+7. Only when the copy is in use and you no longer need the originals, you may remove the names you do not keep, with `rm`,
+   but never a `-wal` that is not empty. Do not remove a name in a backup tree: a backup made with hard links, such as
+   `rsync --link-dest` makes, shares the image, and removing a name there deletes that file from the backup. Leave those
+   names as they are.
 
 ### `IMAGE is not a Flocon image`
 

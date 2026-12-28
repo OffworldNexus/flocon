@@ -214,6 +214,10 @@ fn a_hard_linked_image_is_refused_under_every_name() {
         "{message}"
     );
     assert!(message.contains("-wal"), "{message}");
+    // Removing a name can throw away the only log that holds recent changes: the
+    // advice is to copy, and to leave the originals alone.
+    assert!(message.contains("Copy"), "{message}");
+    assert!(!message.contains("Remove"), "{message}");
     let message = refused(Store::open(&other, Options::default()).map(|_| ()));
     assert!(message.contains("2 hard links"), "{message}");
     let message = refused(check(&other));
