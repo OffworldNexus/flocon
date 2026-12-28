@@ -19,26 +19,27 @@ The first packaged version, rewritten from the prototype.
   a file, a link or the image, and a socket that another process listens on. Of two `flocon virtiofs` on one socket,
   one serves and the other refuses. A server removes only its own socket when it stops; a `<socket>.lock` file stays
   beside it.
-- **Full disk:** when the host's disk is full, a write fails with `ENOSPC` ("no space left on device"), instead of an
-  I/O error. Flocon never accepts more writes than the disk can hold.
-- **Failed writes stay failed:** after a sync fails, every later sync fails too, and closing the image reports it.
-  Flocon does not acknowledge data that may be lost.
+- **Full disk:** when the host's disk is nearly full, Flocon keeps 64 MiB of it free and refuses new data with "no space
+  left on device", though deleting files still works. A write can succeed and fail only later, at `fsync` or `close`,
+  so only a successful `fsync` guarantees the data.
+- **Failed flushes:** when Flocon cannot flush its log to the host's disk, it stops, and every later request fails until
+  it is started again. Data written since the last successful `fsync` may be lost: write it again.
 - **Stopping:** if Flocon cannot write everything into the image as it stops, it fails and keeps the `-wal` file beside
   the image, instead of reporting success.
-- **Symbolic links:** an image reached through a symbolic link is synced through the log that SQLite writes, so what
-  `fsync` acknowledged survives a power cut.
+- **Symbolic links:** `fsync` on an image reached through a symbolic link syncs the log file that SQLite really writes,
+  which sits beside the file the link leads to. So what `fsync` acknowledged survives a power cut.
 - **Hard links:** an image with more than one hard link is refused: each name would keep its own `-wal` file, and a
   crash could lose changes. The troubleshooting guide says how to recover it.
-- **Opening an image:** errors name the file and say why. "not a Flocon image" is only for a file that SQLite cannot
-  read as a database. A failed open leaves the image free for the next command.
+- **Opening an image:** errors name the file and say why. "not a Flocon image" is for any file that is not one, such as
+  an empty file, another SQLite database or a damaged image. A failed open leaves the image free for the next command.
 - **Write-protected log:** `mount` and `virtiofs` refuse to start while the `-wal` or `-shm` beside the image is
   write-protected, and name that file.
 - **Checking is read-only:** `flocon check` never changes the image or its `-wal` file, so diagnosing a damaged image
   cannot damage it further.
-- **Long-lived images:** once the highest file number is in use, the lowest free one is taken, so an image no longer
-  refuses new files after about 4 billion creations.
-- **Mounting from packages:** the `deb` and `rpm` packages bring `fusermount3`, which `flocon mount` needs. If it is
-  missing, the error names the package to install.
+- **Long-lived images:** the numbers of erased files are reused, so an image does not run out of file numbers after
+  about 4 billion creations.
+- **Mounting from packages:** every package depends on `fuse3`, which brings `fusermount3`, the program that
+  `flocon mount` needs. Without it, the mount error names the package to install.
 - **Licence notices:** the packages include the licence notices of the libraries that the binaries contain.
 - **Documentation:** an install page, a tutorial that boots a virtual machine from an image, a reference of the
   commands, a troubleshooting guide, and a page on performance with its weak points.
