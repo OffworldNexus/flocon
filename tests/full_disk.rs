@@ -572,6 +572,70 @@ fn close_is_ok_when_the_commit_fails_later() {
     });
 }
 
+/// Through `Store`, with fixed write sizes and no kernel in between. The disk is
+/// filled to `RESERVE + SMALL_ROOM` after the store is closed, and the store is
+/// reopened, so its room is counted from its first write. A 1 MiB write needs 2 MiB
+/// of room and is refused with ENOSPC. The 4 KiB write after it needs 72 KiB, fits,
+/// and its sync succeeds. A refusal must not stop the store: after a reopen, the file
+/// has its full size, the refused range reads as zeros, and the 4 KiB is intact.
+#[test]
+#[ignore = "needs a user namespace and a small disk: run by tests/conformance/run"]
+fn refused_write_leaves_the_store_running() {
+    on_small_disk("refused_write_leaves_the_store_running", |dir| {
+        let image = dir.join("image");
+        store::create(&image, 0o755, 0, 0).unwrap();
+        let new = New {
+            mode: libc::S_IFREG | 0o644,
+            ..New::default()
+        };
+        let ino = {
+            let store = Store::open(&image, Options::default()).unwrap();
+            let ino = store.create(ROOT, b"f", &new).unwrap().ino;
+            store
+                .write_file(ino, 0, &[7; 16 * BLOCK], false)
+                .expect("the first 16 blocks fit");
+            store.sync().expect("the first 16 blocks are synced");
+            store.close().unwrap();
+            ino
+        };
+        fill(dir, RESERVE + SMALL_ROOM);
+        let store = Store::open(&image, Options::default()).unwrap();
+        let large = store
+            .write_file(ino, (16 * BLOCK) as u64, &vec![7u8; 1 << 20], false)
+            .map_err(io::Error::from);
+        println!("store: large write {large:?}");
+        assert_eq!(
+            errno(&large),
+            Some(libc::ENOSPC),
+            "a 1 MiB write does not fit in 128 KiB"
+        );
+        store
+            .write_file(ino, SMALL_AT as u64, &[7; 4096], false)
+            .expect("a 4 KiB write after the refused one is accepted");
+        let sync = store.sync().map_err(io::Error::from);
+        println!("store: sync {sync:?}");
+        assert!(sync.is_ok(), "the accepted 4 KiB is committed: {sync:?}");
+        store.close().unwrap();
+        let store = Store::open(&image, Options::default()).unwrap();
+        let size = store.getattr(ino).unwrap().size;
+        assert_eq!(size, (SMALL_AT + 4096) as u64, "the file has its full size");
+        let mut buf = Vec::new();
+        store
+            .read_file(ino, 0, 16 * BLOCK, &mut buf)
+            .expect("the synced blocks are read");
+        assert!(buf.iter().all(|&b| b == 7), "the synced blocks are intact");
+        store
+            .read_file(ino, (16 * BLOCK) as u64, SMALL_AT - 16 * BLOCK, &mut buf)
+            .expect("the refused range is read");
+        assert!(buf.iter().all(|&b| b == 0), "refused data reads as zeros");
+        store
+            .read_file(ino, SMALL_AT as u64, 4096, &mut buf)
+            .expect("the 4 KiB is read");
+        assert!(buf.iter().all(|&b| b == 7), "the 4 KiB is intact");
+        store.close().unwrap();
+    });
+}
+
 /// Synced data, then a clean stop and a fresh daemon, and only then the disk fills
 /// up to `RESERVE + SMALL_ROOM`: 128 KiB is left for Flocon beyond what it keeps
 /// back. The stop empties the log, so filling the disk before it would leave more
@@ -616,11 +680,13 @@ fn assert_later_bytes(kept: &[u8], synced: usize) {
     );
 }
 
-/// A large write is refused and a smaller one further on is accepted: the file then
-/// has its full size, with zeros where refused data should be. Each 64 KiB block
-/// needs 192 KiB of room, so it is refused, and it is synced on its own so that its
-/// fsync reports the refusal. The 4 KiB after them fits, its fsync succeeds, and it
-/// survives a clean stop and a crash.
+/// Large writes at the end of a disk that has 128 KiB of room, each synced on its own.
+/// The kernel chooses the size of its requests, so which of them are refused is not
+/// fixed: the test asserts that at least one fsync reports ENOSPC, and that what
+/// survives a clean stop and a crash holds no more data past the synced part than
+/// the room held, with zeros or the program's data elsewhere. That a smaller write
+/// after a refused one is accepted and kept, and that a refusal does not stop later
+/// writes, is asserted without the kernel by `refused_write_leaves_the_store_running`.
 #[test]
 #[ignore = "needs a user namespace, a mount and /dev/fuse: run by tests/conformance/run"]
 fn partial_write_is_reported_by_fsync() {
@@ -653,9 +719,6 @@ fn partial_write_is_reported_by_fsync() {
         small_write(&file).expect("write returns success for the small write");
         let fsync = file.sync_all();
         println!("partial: fsync of the small write {fsync:?}");
-        // What an fsync returned success for is kept, so the small write is kept
-        // exactly when its fsync succeeded.
-        let small_synced = fsync.is_ok();
         let closed = close(file);
         println!("partial: close {closed:?}");
         // The store is alive: a lookup of a missing name is answered, not refused.
@@ -672,18 +735,7 @@ fn partial_write_is_reported_by_fsync() {
             kept.len()
         );
         assert_later_bytes(&kept, 16 * BLOCK);
-        if small_synced {
-            assert_eq!(
-                kept.len(),
-                SMALL_AT + 4096,
-                "the fsynced small write is kept"
-            );
-            assert!(
-                kept[SMALL_AT..].iter().all(|&b| b == 7),
-                "the fsynced small write is kept whole"
-            );
-        }
-        // What an fsync returned for survives a crash too.
+        // The kept file is the same after a crash: nothing is written in between.
         mount.crash();
         mount.restart();
         let after_crash = contents_after_restart(&mount, 16 * BLOCK);

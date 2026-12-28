@@ -48,17 +48,18 @@ Writes after it are not promised. Flocon decides request by request whether ther
 the background, so a later write may be kept in full, in part, or not at all. A large write can be refused while a
 smaller one after it is accepted.
 
-The tests `partial_write_is_reported_by_fsync` and `partial_write_is_reported_by_close` show this. Each writes 1 MiB,
-then 4 KiB further on in the file, when there is only 128 KiB of room for a small write. Every `write` returns success,
-and:
+The tests show this. Each writes 1 MiB, then 4 KiB further on in the file, when there is only 128 KiB of room for a small
+write.
 
-- In the `fsync` test, each 64 KiB block is synced on its own. The kernel chooses the size of its requests, and a block
-  that reaches Flocon in pieces that fit is accepted in part, so some of the `fsync` calls return `ENOSPC` and others
-  succeed; at least one returns `ENOSPC`. The 4 KiB after them is a separate write: when its own `fsync` succeeds, it is
-  there after a clean stop and after a crash. Where a refused write was, the file reads as zeros.
-- In the `close` test, the kernel holds the writes until `close`, which returns `ENOSPC`. Which of the requests are
-  refused depends on the kernel, so the test does not fix them. After a crash, the file holds no more data past the
-  synced part than the room held, and the rest reads as zeros.
+- `refused_write_leaves_the_store_running` writes through `Store`, with fixed sizes, so it is deterministic. The 1 MiB
+  write returns `ENOSPC`, and the 4 KiB write after it is accepted and its `sync` succeeds. After a reopen the file has
+  its full size, the refused range reads as zeros, and the 4 KiB is intact. A refusal does not stop the store.
+- `partial_write_is_reported_by_fsync` runs through the kernel, which holds each write until its `fsync`. Every `write`
+  returns success. The kernel chooses the size of its requests, so which `fsync` calls fail is not fixed: the test
+  asserts that at least one returns `ENOSPC`. After a clean stop and after a crash, the file holds no more data past the
+  synced part than the room held; the rest reads as zeros or as the program's data.
+- `partial_write_is_reported_by_close` holds the writes until `close`, which returns `ENOSPC`. After a crash, the same
+  bound on the data past the synced part holds.
 
 So a full disk can leave a file at its full size with data missing: zeros are where the refused data should be. A program
 that does not check what `fsync` and `close` return does not notice.
