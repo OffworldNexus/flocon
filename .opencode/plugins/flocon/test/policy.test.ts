@@ -199,6 +199,36 @@ describe("history, credentials and other people's things", () => {
     allowed(shell("implementer", "cargo fmt --all"))
   })
 
+  test("a shell string that bin/heavy runs is under the lock: its builds are accepted wherever they stand in it", () => {
+    allowed(shell("implementer", "bin/heavy bash -c 'touch src/lib.rs && cargo test'"))
+    allowed(shell("implementer", `cd ${WT} && bin/heavy bash -c 'cargo build -q && cargo test; echo done'`))
+    allowed(shell("implementer", `${WT}/bin/heavy sh -c 'cargo build -q && ./target/release/flocon --version'`))
+  })
+
+  test("a heavy command outside bin/heavy is refused, before or after it on the same line", () => {
+    refused(shell("implementer", "cargo test && bin/heavy bash -c 'touch src/lib.rs'"), /bin\/heavy/)
+    refused(shell("implementer", "bin/heavy bash -c 'touch src/lib.rs' && cargo test"), /bin\/heavy/)
+    refused(shell("implementer", "bin/heavy bash -c 'touch src/lib.rs'; cargo build"), /bin\/heavy/)
+    refused(shell("implementer", "bin/heavy bash -c 'cargo test' && cargo build"), /bin\/heavy/)
+    refused(shell("implementer", "bin/heavy cargo test && cargo build"), /bin\/heavy/)
+    refused(shell("implementer", "bin/heavy bash -c 'cargo test' || sh -c 'cargo build'"), /bin\/heavy/)
+    refused(shell("implementer", "bin/heavy bash -c 'cargo test'\ncargo build"), /bin\/heavy/)
+  })
+
+  test("a heavy shell string is not a way round the rules for the other commands", () => {
+    refused(shell("implementer", "bin/heavy bash -c 'cargo test' && rm -r /tmp/scratch"), /recursive removal/)
+    refused(shell("implementer", "bin/heavy bash -c 'cargo test && git reset --hard'"), /discard/)
+    refused(shell("implementer", `bin/heavy bash -c "cargo test && cd \${WT}"`), /written out/)
+    refused(shell("implementer", "bin/heavy bash -c \"$(cargo build)\""), /written out/)
+  })
+
+  test("a quote that misleads the reading of the line does not hide a build outside bin/heavy", () => {
+    // The shell runs `cargo build` between the two quotes it closes; a reading that pairs the quotes differently would not.
+    refused(shell("implementer", `echo "x ; bin/heavy bash -c '" ; cargo build ; echo "'"`), /bin\/heavy/)
+    refused(shell("implementer", `echo $(true) && bin/heavy bash -c 'cargo test' ; cargo build`), /bin\/heavy/)
+    refused(shell("implementer", "cat <<EOF\n'\nEOF\nbin/heavy bash -c 'cargo test'; cargo build"), /bin\/heavy/)
+  })
+
   test("the harness's own state is written by no agent: a verdict cannot be forged", () => {
     for (const agent of ALL) {
       refused(call(agent, "write", { path: `${STATE}/reviews.json`, content: "[]" }))
