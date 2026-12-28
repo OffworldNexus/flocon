@@ -3,6 +3,8 @@
 How fast Flocon is, and where it is slow, measured on one machine with the suite of the repository
 ([VM tests and benchmarks](development/benchmarks.md)).
 
+These are early benchmarks: take them with a grain of salt.
+
 ## Against regular virtiofs
 
 This is the source of the speed picture on the [home page](index.md) and in the README. It compares Flocon with
@@ -31,22 +33,21 @@ large ones are only orders of magnitude.
 | Flocon | 0.2.0, release build of commit `07717c7`, the head of `develop` when it was measured |
 | Host | Intel Core i7-8700, 8 CPUs, Linux 6.12.122 (Debian), storage on XFS |
 | Virtual machine | KVM, 2 CPUs, 1280 MiB; QEMU, the daemon and the page cache: 2 CPUs and 3 GiB |
-| Load average | 4.4 to 11.4 at the start of each run, on 8 CPUs: the machine did other work |
 | Runs | 3 per backend and workload; all 24 runs passed their data checks |
 | Command | `bench/run bench --backends flocon,virtiofsd-auto --workloads packages,source-tree,fio,small-files --profile standard --repeat 3` |
 
-The load was busy during these runs: read the ratios as rough, and the ranges as the measure of their noise.
+Read the ratios as rough, and the ranges as the measure of their noise.
 
 ## Earlier single run
 
 The sections from here to "Measure it yourself" come from an earlier single run, which compared Flocon with a raw disk
 image as well. They are kept for their detail. The speed picture uses the runs above, not these.
 
-!!! warning "One busy machine, very few runs"
+!!! warning "Early benchmarks"
 
-    The machine did other work during the measurements: its load average, at the start of a run, went from 3 to 19, on 8
-    CPUs. Each workload ran once, and PostgreSQL twice. Between those two runs, the same figure for the same setup
-    changed by up to ten times. These numbers give orders of magnitude: read something into large gaps only.
+    Take these with a grain of salt. Each workload ran once, and PostgreSQL twice. Between those two runs, the same
+    figure for the same setup changed by up to ten times. These numbers give orders of magnitude: read something into
+    large gaps only.
 
 ## What was measured
 
@@ -83,8 +84,7 @@ better in those lines than on a true first read.
   times slower.
 - **Databases that sync often.** One sync of PostgreSQL's log took 3 to 8 ms on Flocon, and under 1 ms on the other
   two. Making it cheaper is [planned](https://forge.offworld.nexus/OffworldNexus/flocon/issues/6). PostgreSQL also did
-  fewer transactions than on the raw image in both runs, but Flocon had the busier machine both times: no factor is
-  given.
+  fewer transactions than on the raw image in both runs. No factor is given: two runs are too few to give a factor.
 - **Creating files, and unpacking a part of Linux,** took 3 to 5 times longer than on a raw image.
 - **Deleting and renaming many files** is slower than on a raw image by 4 to 13 times.
 - **Reading a SQLite database written with a rollback journal,** with empty caches, took about 10 times longer than on
@@ -124,7 +124,6 @@ PostgreSQL, two runs, written as first / second:
 
 | | Flocon | virtiofsd | raw image |
 | --- | ---: | ---: | ---: |
-| Load average at the start of the run | 11 / 9 | 4 / 19 | 4 / 3 |
 | One sync of its log (ms) | 3.3 / 8.2 | 0.87 / 0.67 | 0.85 / 0.78 |
 | TPC-B, 8 clients (transactions per second) | 409 / 353 | 995 / 320 | 981 / 1,200 |
 | Fill the database, `pgbench -i` (s) | 32 / 29 | 12 / 48 | 10 / 12 |

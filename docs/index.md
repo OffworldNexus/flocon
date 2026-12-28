@@ -8,7 +8,7 @@ through FUSE, or give it to a virtual machine through virtio-fs.
 ![Speed compared with regular virtiofs, in a virtual machine. Installing Debian packages: 1.7× faster. Compiling code: same speed. Unpacking a Debian system: 1.4× faster. Writing large files: 3× slower. Small random writes in big files: 13× slower. Deleting many files: 1.5× slower.](brand/speed-light.svg#only-light)
 ![Speed compared with regular virtiofs, in a virtual machine. Installing Debian packages: 1.7× faster. Compiling code: same speed. Unpacking a Debian system: 1.4× faster. Writing large files: 3× slower. Small random writes in big files: 13× slower. Deleting many files: 1.5× slower.](brand/speed-dark.svg#only-dark)
 
-Rough figures from one busy machine: [Performance](performance.md) has the numbers and the reasons.
+Early benchmarks: take them with a grain of salt. [Performance](performance.md) has the numbers and the reasons.
 
 <div class="grid cards" markdown>
 
