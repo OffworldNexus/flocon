@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Publish the release tag vX.Y.Z on origin for one commit of develop, only when every check holds.
+# Usage: bin/release <X.Y.Z> <40-character sha>   (the conductor, from the main checkout, and only when the owner asked for that release)
+# The decision is in .opencode/plugins/flocon/src/release.ts.
+set -euo pipefail
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+exec bun "$root/.opencode/plugins/flocon/src/release.ts" "$@"

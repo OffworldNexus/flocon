@@ -329,6 +329,130 @@ describe("a milestone is set by the conductor, through forge-milestone, on a tru
   })
 })
 
+describe("a release tag is made by bin/release, and by nothing else", () => {
+  const RELEASE = `bin/release 0.2.0 ${SHA}`
+  const OTHER_AGENTS = ["implementer", "expert", "reviewer", "explore", "build"]
+
+  test("only the conductor runs it, exactly as written, alone on its line, from the main checkout", () => {
+    allowed(shell("conductor", RELEASE))
+    allowed(shell("conductor", `./bin/release 0.2.0 ${SHA}`))
+    for (const agent of OTHER_AGENTS) refused(shell(agent, RELEASE), /Only the conductor/)
+    for (const command of [
+      "bin/release 0.2.0", `bin/release v0.2.0 ${SHA}`, `bin/release 0.2.0 ${SHA.slice(0, 7)}`, `bin/release 0.2 ${SHA}`, `bin/release 0.2.0 ${SHA} --force`,
+      `${WT}/bin/release 0.2.0 ${SHA}`, `bash -c 'bin/release 0.2.0 ${SHA}'`, `bash bin/release 0.2.0 ${SHA}`, `GIT_DIR=/tmp/x bin/release 0.2.0 ${SHA}`,
+      `cd ${WT} && ${RELEASE}`, `${RELEASE} && git status`, `${RELEASE} | cat`,
+    ]) refused(shell("conductor", command), /exactly/)
+    refused(shell("conductor", RELEASE, { workdir: WT }), /main checkout/)
+    refused(shell("conductor", RELEASE), /obsolete/, facts({ lease: "obsolete" }))
+    refused(shell("conductor", RELEASE), /lease/, facts({ lease: "unclaimed" }))
+  })
+
+  test("nobody creates, moves, deletes or lists a tag with git: the script does, and only for an owner's request", () => {
+    for (const command of [
+      "git tag v0.2.0", `git tag -a v0.2.0 -m "Flocon 0.2.0" ${SHA}`, `git -C ${WT} tag v1`, "git tag -d v0.2.0", "git tag -l", "git tag --list 'v*'", "git -C /srv/flocon tag -f v0.2.0 HEAD",
+    ]) refusedForAll(command, /bin\/release/)
+    for (const command of [`git update-ref refs/tags/v0.2.0 ${SHA}`, "git replace v0.2.0 HEAD"]) refusedForAll(command)
+  })
+
+  test("nobody pushes a tag: no --tags, no refspec into refs/tags, no tag name as the branch, no --follow-tags or --mirror", () => {
+    for (const push of ["--tags origin", "origin refs/tags/v0.2.0:refs/tags/v0.2.0", "origin v0.2.0:refs/tags/v0.2.0", "--follow-tags -u origin 12-fix-thing", "--mirror origin", "--all origin", "origin v0.2.0", "-u origin v0.2.0", "origin --tags"]) {
+      refusedForAll(`git -C ${WT} push ${push}`, /Push only a feature branch/)
+    }
+    refusedForAll("git push --tags origin", /Push only a feature branch/)
+    refused(shell("conductor", `git -C ${WT} push origin v0.2.0`), /Push only a feature branch/)
+  })
+
+  test("nobody fetches tags into a checkout: a fetch refspec or --tags would create or move local tags", () => {
+    for (const fetch of ["origin --tags", "--tags origin", "-t origin", "origin -P", "origin +refs/tags/*:refs/tags/*", "origin 'refs/tags/*:refs/tags/*'"]) {
+      refusedForAll(`git fetch ${fetch}`, /no tags/)
+      refusedForAll(`git -C ${WT} fetch ${fetch}`, /no tags/)
+    }
+    allowed(shell("conductor", `git -C ${ROOT} fetch --no-tags --quiet origin develop`))
+  })
+
+  test("nobody writes a ref under refs/tags, or packed-refs, by hand", () => {
+    for (const command of [`echo ${SHA} > ${ROOT}/.git/refs/tags/v0.2.0`, `printf '%s\\n' ${SHA} >> ${ROOT}/.git/packed-refs`, `cp /tmp/tag ${ROOT}/.git/refs/tags/v0.2.0`]) refusedForAll(command, /bin\/release/)
+    allowed(shell("reviewer", `grep -n refs/tags ${ROOT}/.git/packed-refs`))
+  })
+
+  test("nobody creates a tag through fj, forge-api, curl or gh: the forge's tags are written by bin/release's push only", () => {
+    for (const command of [
+      "fj -H forge.offworld.nexus release -R origin create v0.2.0", "fj -H forge.offworld.nexus tag -R origin create v0.2.0", "fj release create v0.2.0",
+      ".opencode/bin/forge-api /repos/OffworldNexus/flocon/tags", ".opencode/bin/forge-api /repos/OffworldNexus/flocon/releases",
+      "curl -X POST https://forge.offworld.nexus/api/v1/repos/OffworldNexus/flocon/tags -d '{}'",
+      "curl -X POST https://forge.offworld.nexus/api/v1/repos/OffworldNexus/flocon/git/refs",
+    ]) refusedForAll(command)
+    for (const agent of ["conductor", "implementer", "expert", "reviewer"]) {
+      refused(shell(agent, "gh release create v0.2.0 --target 0123456789abcdef0123456789abcdef01234567"), /GitHub only mirrors/)
+      refused(shell(agent, "gh api repos/OffworldNexus/flocon/git/refs -f ref=refs/tags/v0.2.0"), /GitHub only mirrors|Tags are made by bin\/release/)
+    }
+  })
+})
+
+describe("the release script is run by nobody but the conductor's exact line, in any form", () => {
+  const RELEASE_SCRIPT = `${ROOT}/.opencode/plugins/flocon/src/release.ts`
+  const FORMS = [
+    `bun ${RELEASE_SCRIPT} 0.2.0 ${SHA}`,
+    `bun .opencode/plugins/flocon/src/release.ts 0.2.0 ${SHA}`,
+    `bun ./.opencode/plugins/flocon/src/release.ts 0.2.0 ${SHA}`,
+    "cd .opencode/plugins/flocon/src && bun release.ts 0.2.0 " + SHA,
+    `bin/heavy ${ROOT}/bin/release 0.2.0 ${SHA}`,
+    `bin/heavy bin/release 0.2.0 ${SHA}`,
+    `bin/heavy bun ${RELEASE_SCRIPT} 0.2.0 ${SHA}`,
+    `source bin/release 0.2.0 ${SHA}`,
+    `. bin/release 0.2.0 ${SHA}`,
+    `bash ${ROOT}/bin/release 0.2.0 ${SHA}`,
+    `exec ${ROOT}/bin/release 0.2.0 ${SHA}`,
+    `bin/release 0.2.0 ${SHA} && true`,
+    `GIT_DIR=/tmp/x bin/release 0.2.0 ${SHA}`,
+  ]
+
+  test("every form is refused for every role", () => {
+    for (const command of FORMS) refusedForAll(command)
+  })
+
+  test("the commands behind bin/heavy are judged as their own: a tag or a tag push cannot hide in it", () => {
+    for (const command of ["bin/heavy git tag v0.2.0", `bin/heavy git tag -a v0.2.0 -m x ${SHA}`, "bin/heavy git push origin --tags", "bin/heavy git push --follow-tags origin 12-fix-thing", "bin/heavy git update-ref refs/tags/v0.2.0 HEAD", "bin/heavy rm -r /tmp/x"]) {
+      refusedForAll(command)
+    }
+    allowed(shell("implementer", "bin/heavy cargo test"))
+  })
+
+  test("the tests of the script still run, and reading it is allowed", () => {
+    for (const agent of ["conductor", "implementer", "reviewer"]) {
+      allowed(shell(agent, "bun test test/release.test.ts"))
+      allowed(shell(agent, `cd ${WT} && bun test test/release.test.ts`))
+    }
+    allowed(shell("reviewer", "cat .opencode/plugins/flocon/src/release.ts"))
+    allowed(shell("conductor", `git -C ${WT} add .opencode/plugins/flocon/src/release.ts bin/release`))
+  })
+})
+
+describe("a shorthand or a --tag is not a way round the tag rules", () => {
+  test("no push names a ref by shorthand: tags/, heads/ and remotes/ are refused, as the source or the destination", () => {
+    for (const push of ["origin tags/v0.2.0", "-u origin tags/v0.2.0", "origin heads/12-fix-thing", "origin remotes/origin/develop", "origin 12-fix-thing:tags/v0.2.0", "origin v0.2.0:tags/v0.2.0"]) {
+      refusedForAll(`git -C ${WT} push ${push}`, /Push only a feature branch/)
+    }
+  })
+
+  test("no fetch names a tag or a ref by shorthand, or takes tags with a --tag form", () => {
+    for (const fetch of [
+      ". HEAD:tags/v0.2.0", ". HEAD:heads/origin/develop", "origin HEAD:remotes/origin/develop", "origin tags/v0.2.0", "origin +HEAD:tags/v0.2.0",
+      "origin tag v0.2.0", "origin --tag v0.2.0", "--tag origin", "origin --tags", "origin -t", "origin -P",
+    ]) {
+      refusedForAll(`git fetch ${fetch}`, /no tags|in full/)
+      refusedForAll(`git -C ${WT} fetch ${fetch}`, /no tags|in full/)
+    }
+  })
+
+  test("the forms the harness uses stay allowed", () => {
+    allowed(shell("conductor", `git -C ${ROOT} fetch --no-tags --quiet origin +refs/heads/develop:refs/remotes/origin/develop`))
+    allowed(shell("conductor", `git -C ${ROOT} fetch origin develop`))
+    allowed(shell("conductor", `git -C ${WT} push -u origin 12-fix-thing`))
+    allowed(shell("reviewer", "git -C " + WT + " diff HEAD~1 -- bin/release"))
+  })
+})
+
 describe("GitHub is a mirror: the conductor reads its packaging runs, and nothing else of it", () => {
   const REPO_ARG = "-R OffworldNexus/flocon"
   /** The harness's other roles: OpenCode's own `explore` and `build` sessions are not the harness's to restrict. */
