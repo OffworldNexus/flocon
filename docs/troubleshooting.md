@@ -71,7 +71,8 @@ The image may be fine. Flocon creates files next to it, so you must be allowed t
 
 The image, or its `-wal` or `-shm` file, is write-protected. `check` creates those two write-protected beside a
 write-protected image, and they stay that way when you make the image writable. Give yourself the permission to write all
-three. Flocon may start, and print this only later.
+three. Until you do, `mount` and `virtiofs` refuse to start, with `IMAGE-wal is write-protected` or `IMAGE-shm is
+write-protected`: they do not start and fail on the first write.
 
 ### `IMAGE already exists`
 
