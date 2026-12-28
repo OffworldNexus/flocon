@@ -9,24 +9,30 @@ const SHELL_C = new RegExp(`(^|[\\s;&|(])${SHELL}(?:\\s+-[a-zA-Z]+)*?\\s+-[a-zA-
 const SHELL_C_WORD = new RegExp(`(^|\\s)${SHELL}(?:\\s+-[a-zA-Z]+)*\\s+-[a-zA-Z]*c[a-zA-Z]*(\\s|$)`)
 
 /**
+ * A directory before `bin/heavy`: no quote, no metacharacter, no `#` (a comment) and no expansion, so the word is what it
+ * looks like and starts where the regular expression says.
+ */
+const DIR = "[^\\s'\"`$\\\\;&|()<>#*?\\[\\]{}~]*\\/"
+/**
  * A shell string that bin/heavy runs as its command (`bin/heavy bash -c '…'`). The string runs under the lock, so its
  * builds are bin/heavy's. Only a string the outer shell does not expand is matched: single quotes, or double quotes with
  * no `$`, backtick or backslash. `bin/heavy bash -c "$(cargo build)"` runs its build before bin/heavy starts. The words
  * before it hold no quote, so the quotes are paired as the shell pairs them (see closedBefore).
  */
 const HEAVY_SHELL_C = new RegExp(
-  `((?:^|[;&|(\\n])\\s*(?:(?:do|then|else|if|while|until|!)\\s+)*(?:[^\\s'"]*\\/)?bin\\/heavy\\s+(?:[^\\s'"]*\\/)?(?:ba|da|z|k)?sh(?:\\s+-[a-zA-Z]+)*?\\s+-[a-zA-Z]*c[a-zA-Z]*\\s+)(?:'[^']*'|"[^"$\`\\\\]*")`,
+  `((?:^|[;&|(\\n])\\s*(?:(?:do|then|else|if|while|until|!)\\s+)*(?:${DIR})?bin\\/heavy\\s+(?:${DIR})?(?:ba|da|z|k)?sh(?:\\s+-[a-zA-Z]+)*?\\s+-[a-zA-Z]*c[a-zA-Z]*\\s+)(?:'[^']*'|"[^"$\`\\\\]*")`,
   "g",
 )
 
 /**
  * Whether the text before a match ends outside every quote, and holds nothing this reader cannot pair the way the shell
- * does: a substitution, an ANSI-C string, a backtick, a heredoc or a comment. Then a quote that a regular expression
- * takes for an opening one is one the shell takes for it too. Otherwise `echo "; bin/heavy bash -c '" ; cargo build ;
- * echo "'"` would hide the build: the shell runs it outside the lock.
+ * does: a substitution, an ANSI-C string, a backtick, a heredoc, a comment or a parameter expansion other than `${NAME}`
+ * (its quotes nest). Then a quote that a regular expression takes for an opening one is one the shell takes for it too.
+ * Otherwise `echo "; bin/heavy bash -c '" ; cargo build ; echo "'"` would hide the build: the shell runs it outside the lock.
  */
 function closedBefore(text: string): boolean {
-  if (/\$\(|\$'|`|<\(|>\(|<<|#/.test(text)) return false
+  // `${NAME}` is a plain variable; any other `${` (`${x:-"'"}`) holds quotes this reader cannot pair.
+  if (/\$\(|\$'|`|<\(|>\(|<<|#|\$\{(?!\w+\})/.test(text)) return false
   let quote = ""
   for (let i = 0; i < text.length; i++) {
     const c = text.charAt(i)

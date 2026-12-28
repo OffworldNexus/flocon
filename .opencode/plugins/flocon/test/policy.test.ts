@@ -229,6 +229,23 @@ describe("history, credentials and other people's things", () => {
     refused(shell("implementer", "cat <<EOF\n'\nEOF\nbin/heavy bash -c 'cargo test'; cargo build"), /bin\/heavy/)
   })
 
+  test("a comment, a heredoc or a substitution before the quote does not hide a build either", () => {
+    // Each of these reads as closed to a quote-pairing reader; the shell runs `cargo build` outside the lock.
+    refused(shell("implementer", `true # '\necho "'; bin/heavy bash -c '" ; cargo build ; echo "'"`), /bin\/heavy/)
+    refused(shell("implementer", `cat <<EOF\n'\nEOF\necho "'; bin/heavy bash -c '" ; cargo build ; echo "'"`), /bin\/heavy/)
+    refused(shell("implementer", `echo $'\\'; bin/heavy bash -c '"" ; cargo build ; echo ""' '`), /bin\/heavy/)
+    refused(shell("implementer", `"$(x"'")'; bin/heavy bash -c '" ; cargo build ; echo "'"`), /bin\/heavy/)
+    refused(shell("implementer", `"\x60x"'"\x60'; bin/heavy bash -c '" ; cargo build ; echo "'"`), /bin\/heavy/)
+  })
+
+  test("a parameter expansion other than ${NAME} stops the quote reading, and a directory with a metacharacter is no heavy path", () => {
+    refused(shell("implementer", `echo "\${x:-"'"}" "'; bin/heavy bash -c '" ; cargo build ; echo "'"`), /bin\/heavy/)
+    refused(shell("implementer", "true;#/bin/heavy bash -c '\ncargo build\n'"), /bin\/heavy/)
+    refused(shell("implementer", "true;x#y/bin/heavy bash -c 'cargo build'"), /bin\/heavy/)
+    refused(shell("implementer", "true;$D/bin/heavy bash -c 'cargo build'"), /bin\/heavy/)
+    allowed(shell("implementer", "echo ${HOME} && bin/heavy bash -c 'cargo build'"))
+  })
+
   test("the harness's own state is written by no agent: a verdict cannot be forged", () => {
     for (const agent of ALL) {
       refused(call(agent, "write", { path: `${STATE}/reviews.json`, content: "[]" }))
