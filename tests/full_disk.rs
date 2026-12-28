@@ -811,7 +811,22 @@ fn log_frames(image: &Path) -> u64 {
     len.saturating_sub(32) / (24 + 4096)
 }
 
-/// After a start: the file holds at least `synced` bytes, and those are all there.
+/// The byte of the file at `at`, in the tests of the copy. It varies with the offset,
+/// so that a block which is stale, or swapped with another block, does not match.
+fn pattern(at: usize) -> u8 {
+    (at as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(0x632B_E59B_D9B4_E019)
+        .rotate_left(29)
+        .to_be_bytes()[0]
+}
+
+/// The bytes of the file from `from` to `from + len`, as `pattern` gives them.
+fn pattern_at(from: usize, len: usize) -> Vec<u8> {
+    (from..from + len).map(pattern).collect()
+}
+
+/// After a start: the file holds at least `synced` bytes, and those are the pattern.
 fn assert_synced(store: &Store, ino: Ino, synced: usize) {
     let size = store.getattr(ino).unwrap().size as usize;
     assert!(size >= synced, "synced data was cut: {size} < {synced}");
@@ -819,7 +834,13 @@ fn assert_synced(store: &Store, ino: Ino, synced: usize) {
     store
         .read_file(ino, 0, synced, &mut buf)
         .expect("the synced bytes are read");
-    assert!(buf.iter().all(|&b| b == 7), "synced data is missing");
+    assert_eq!(buf.len(), synced, "the synced bytes are all read");
+    let wrong = buf
+        .iter()
+        .enumerate()
+        .find(|&(at, &b)| b != pattern(at))
+        .map(|(at, _)| at);
+    assert!(wrong.is_none(), "synced data is wrong at offset {wrong:?}");
 }
 
 /// Waits until the store refuses a lookup with ENOSPC: only a stopped store does that.
@@ -841,8 +862,8 @@ fn wait_until_store_stopped(store: &Store) {
 /// Synced data that is only in the log, when the disk fills before the copy into the
 /// image. The copy fails for space at a clean stop: `close` reports it, and the log
 /// stays beside the image. A start while the disk is still full keeps the data too.
-/// After space is freed, the next start copies the log: the image has grown, every
-/// synced byte is there, and `check` passes.
+/// After space is freed, a clean stop copies the log: the image has grown, the log is
+/// removed, every synced byte is there after a reopen, and `check` passes.
 #[test]
 #[ignore = "needs a user namespace and a small disk: run by tests/conformance/run"]
 fn copy_for_space_at_a_clean_stop_keeps_the_log() {
@@ -857,7 +878,7 @@ fn copy_for_space_at_a_clean_stop_keeps_the_log() {
         let ino = store.create(ROOT, b"f", &new).unwrap().ino;
         let synced = 16 * BLOCK;
         store
-            .write_file(ino, 0, &[7; 16 * BLOCK], false)
+            .write_file(ino, 0, &pattern_at(0, synced), false)
             .expect("the blocks fit");
         store
             .sync()
@@ -903,6 +924,11 @@ fn copy_for_space_at_a_clean_stop_keeps_the_log() {
             "the copy grew the image"
         );
         assert_eq!(log_frames(&image), 0, "the log is copied and removed");
+        let store =
+            Store::open(&image, Options::default()).expect("the image opens after the copy");
+        assert_synced(&store, ino, synced);
+        store.close().expect("a clean stop with nothing to copy");
+        drop(store);
         let out = flocon(&["check", path(&image)]);
         report(&out);
         assert!(out.status.success(), "the image is not consistent");
@@ -913,9 +939,10 @@ fn copy_for_space_at_a_clean_stop_keeps_the_log() {
 /// frames. The disk fills after a batch is accepted and before it is committed, so
 /// the commit fits in the room left and makes the log large enough. The copy then
 /// needs more room than is left, and fails for space while the store runs: the store
-/// stops, and the log is kept. The sync of the batch may report the stop, or succeed;
-/// what it returned for successfully must survive a start, and so must everything
-/// synced before. The rest is as in `copy_for_space_at_a_clean_stop_keeps_the_log`.
+/// stops, and the log is kept. The sync of the batch may report the stop, or succeed:
+/// either way the commit reached the log before the copy failed, so the whole batch
+/// must be there after a start, and so must everything synced before. The rest is as
+/// in `copy_for_space_at_a_clean_stop_keeps_the_log`.
 #[test]
 #[ignore = "needs a user namespace and a larger small disk: run by tests/conformance/run"]
 fn copy_for_space_in_the_background_keeps_the_log() {
@@ -939,7 +966,7 @@ fn copy_for_space_in_the_background_keeps_the_log() {
             {
                 let before = log_frames(&image);
                 store
-                    .write_file(ino, synced as u64, &vec![7u8; 1 << 20], false)
+                    .write_file(ino, synced as u64, &pattern_at(synced, 1 << 20), false)
                     .expect("a MiB is accepted while the disk has room");
                 store
                     .sync()
@@ -957,7 +984,12 @@ fn copy_for_space_in_the_background_keeps_the_log() {
             );
             for i in 0..BATCH_MIB {
                 store
-                    .write_file(ino, (synced + (i << 20)) as u64, &vec![7u8; 1 << 20], false)
+                    .write_file(
+                        ino,
+                        (synced + (i << 20)) as u64,
+                        &pattern_at(synced + (i << 20), 1 << 20),
+                        false,
+                    )
                     .expect("the batch is accepted while the disk has room");
             }
             fill(dir, LOG_ROOM);
@@ -967,11 +999,13 @@ fn copy_for_space_in_the_background_keeps_the_log() {
                 log_frames(&image) >= WAL_SOFT_FRAMES,
                 "the commit made the log large enough for the copy"
             );
-            if sync.is_ok() {
-                synced += BATCH_MIB << 20;
-            } else {
+            // Whatever the sync returned, the whole batch is counted: a failed sync may
+            // only be a failed copy, and then the commit is in the log. A commit that
+            // failed would leave the batch missing, and the check after the start fails.
+            if sync.is_err() {
                 assert_eq!(errno(&sync), Some(libc::ENOSPC), "the sync fails for space");
             }
+            synced += BATCH_MIB << 20;
             wait_until_store_stopped(&store);
             println!("copy: the store stopped: the background copy failed for space");
             let closed = store.close().map_err(io::Error::from);
@@ -999,6 +1033,11 @@ fn copy_for_space_in_the_background_keeps_the_log() {
                 .expect("the copy succeeds once the disk has room");
             drop(store);
             assert_eq!(log_frames(&image), 0, "the log is copied and removed");
+            let store =
+                Store::open(&image, Options::default()).expect("the image opens after the copy");
+            assert_synced(&store, ino, synced);
+            store.close().expect("a clean stop with nothing to copy");
+            drop(store);
             let out = flocon(&["check", path(&image)]);
             report(&out);
             assert!(out.status.success(), "the image is not consistent");
