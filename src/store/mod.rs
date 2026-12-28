@@ -459,10 +459,12 @@ impl Store {
         Ok(())
     }
 
-    /// Stops the store after its log could not be folded into the image. The log
-    /// is flushed, so that its commits survive a power cut beside the image; then
-    /// every operation is refused, and the readers waiting for a connection are
-    /// woken. The caller holds the writer lock, so no change is accepted meanwhile.
+    /// Stops the store after its log could not be folded into the image. After a
+    /// busy copy the log is flushed, so that its commits survive a power cut beside
+    /// the image. After a failed copy it is not: the failure already set `failed`,
+    /// and the flush is refused, so the log stays as the failure left it. Then every
+    /// operation is refused, and the readers waiting for a connection are woken. The
+    /// caller holds the writer lock, so no change is accepted meanwhile.
     fn stop_unfolded(&self) -> Result<()> {
         let target = lock(&self.dirty).commits;
         let flushed = self.flush(target);
@@ -570,7 +572,12 @@ impl Store {
             let mut pool = lock(&self.readers);
             loop {
                 // Checked before a connection is taken: a stopped store serves nothing, not even from its pool.
-                self.running()?;
+                if let Err(e) = self.running() {
+                    // A waiter refused here takes no connection, so it passes on no
+                    // wake-up: the others would sleep for ever. Wake them all.
+                    self.reader_back.notify_all();
+                    return Err(e);
+                }
                 if let Some(conn) = pool.pop() {
                     break conn;
                 }
@@ -1009,10 +1016,6 @@ mod tests {
             let shared = &store;
             let waiting = s.spawn(move || answered.send(shared.read(|_| Ok(())).is_err()).unwrap());
             std::thread::sleep(Duration::from_millis(100));
-            // The flush of a failed stop runs this hook, through the test seam.
-            let flushed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let seen = flushed.clone();
-            store.fail_next_flush(move || seen.store(true, Ordering::SeqCst));
             let closed = store.close();
             let refused = refused.recv_timeout(Duration::from_secs(10));
             leave.send(()).unwrap();
@@ -1041,8 +1044,9 @@ mod tests {
                     );
                 }
                 Err(_) => {
+                    // Every commit is on the disk: the flush of the stop recorded them all.
                     assert!(
-                        flushed.load(Ordering::SeqCst),
+                        *lock(&store.synced) == lock(&store.dirty).commits,
                         "a failed stop did not flush its log"
                     );
                     assert!(
@@ -1061,6 +1065,67 @@ mod tests {
                     );
                 }
             }
+        });
+    }
+
+    /// Two reads wait for the only connection, and the store then stops through a
+    /// failed sync, which wakes nobody. The connection comes back: each waiter must
+    /// be refused. A waiter that is refused takes no connection, so it must wake the
+    /// others itself, or they sleep for ever.
+    #[test]
+    fn every_read_waiting_for_a_connection_is_refused_by_a_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image");
+        create(&path, 0o755, 0, 0).unwrap();
+        let options = Options {
+            readers: 1,
+            ..Options::default()
+        };
+        let store = Store::open(&path, options).unwrap();
+        let (inside, entered) = std::sync::mpsc::channel();
+        let (leave, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let (answered, refused) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let holder = s.spawn(|| {
+                store.read(|conn| {
+                    conn.query_row("select count(*) from inode", [], |_| Ok(()))?;
+                    inside.send(()).unwrap();
+                    lock(&released).recv().unwrap();
+                    Ok(())
+                })
+            });
+            entered.recv_timeout(Duration::from_secs(10)).unwrap();
+            let shared = &store;
+            let waiters: Vec<_> = (0..2)
+                .map(|_| {
+                    let answers = &answered;
+                    s.spawn(move || answers.send(shared.read(|_| Ok(())).is_err()).unwrap())
+                })
+                .collect();
+            std::thread::sleep(Duration::from_millis(100));
+            let new = New {
+                mode: libc::S_IFREG | 0o644,
+                ..New::default()
+            };
+            store.create(ROOT, b"f", &new).unwrap();
+            // The flush of this sync fails, and the failure stops the store.
+            store.fail_next_flush(|| {});
+            assert!(store.sync().is_err(), "the hooked sync fails");
+            leave.send(()).unwrap();
+            let results: Vec<_> = (0..2)
+                .map(|_| refused.recv_timeout(Duration::from_secs(10)))
+                .collect();
+            // Only now, so that a waiter left asleep cannot hang the scope.
+            store.wake_readers();
+            holder.join().unwrap().unwrap();
+            for waiter in waiters {
+                waiter.join().unwrap();
+            }
+            assert!(
+                results.iter().all(|r| matches!(r, Ok(true))),
+                "a read waiting for a connection was not refused by the stop: {results:?}"
+            );
         });
     }
 
