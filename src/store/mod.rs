@@ -413,36 +413,34 @@ impl Store {
         let mut w = self.writer()?;
         self.commit(&mut w)?;
         lock(&self.readers).clear();
-        w.conn.execute_batch("pragma synchronous = full;")?;
         // A reader that still uses the log makes the copy busy: another program
         // reading the image, or a read in progress. SQLite waits for it up to the
         // busy timeout of the connections, then returns with pages still in the
         // log. Readers are Flocon's own and end, so the copy is tried again;
         // success is reported only once the log is empty.
-        let mut folded = false;
-        for _ in 0..CLOSE_COPIES {
-            let (busy, log, done): (i64, i64, i64) =
-                w.conn
-                    .query_row("pragma wal_checkpoint(truncate)", [], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                    })?;
-            if busy == 0 && done == log {
-                folded = true;
-                break;
+        let copied = self.watch((|| -> Result<bool> {
+            w.conn.execute_batch("pragma synchronous = full;")?;
+            for _ in 0..CLOSE_COPIES {
+                let (busy, log, done): (i64, i64, i64) =
+                    w.conn
+                        .query_row("pragma wal_checkpoint(truncate)", [], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                        })?;
+                if busy == 0 && done == log {
+                    return Ok(true);
+                }
             }
-        }
+            Ok(false)
+        })());
+        let folded = match copied {
+            Ok(folded) => folded,
+            Err(e) => {
+                let _ = self.stop_unfolded();
+                return Err(e);
+            }
+        };
         if !folded {
-            // The log stays beside the image, with its commits flushed. The store
-            // then stops as after a failed flush: writers waiting for the writer
-            // lock, which this call still holds, must not be answered by a store
-            // that no longer runs. Nor must readers waiting for a connection.
-            let target = lock(&self.dirty).commits;
-            let flushed = self.flush(target);
-            let _ = self
-                .failed
-                .compare_exchange(0, libc::EIO, Ordering::AcqRel, Ordering::Acquire);
-            self.wake_readers();
-            flushed?;
+            self.stop_unfolded()?;
             return Err(Error::Image(format!(
                 "cannot fold the log of {} into the image: a reader still uses it",
                 self.path.display()
@@ -459,6 +457,20 @@ impl Store {
         w.conn = Connection::open_in_memory()?;
         lock(&self.image).take();
         Ok(())
+    }
+
+    /// Stops the store after its log could not be folded into the image. The log
+    /// is flushed, so that its commits survive a power cut beside the image; then
+    /// every operation is refused, and the readers waiting for a connection are
+    /// woken. The caller holds the writer lock, so no change is accepted meanwhile.
+    fn stop_unfolded(&self) -> Result<()> {
+        let target = lock(&self.dirty).commits;
+        let flushed = self.flush(target);
+        let _ = self
+            .failed
+            .compare_exchange(0, libc::EIO, Ordering::AcqRel, Ordering::Acquire);
+        self.wake_readers();
+        flushed
     }
 
     /// Wakes the readers waiting for a connection, so that they see `failed`. The
@@ -990,15 +1002,25 @@ mod tests {
                 ..New::default()
             };
             store.create(ROOT, b"f", &new).unwrap();
-            // Waits for the only connection, which the first reader holds.
-            let waiting = s.spawn(|| store.read(|_| Ok(())));
+            // Waits for the only connection, which the first reader holds. Its answer
+            // is awaited before the reader is released: a stop that does not wake it
+            // then shows as a timeout, not as a hang.
+            let (answered, refused) = std::sync::mpsc::channel();
+            let shared = &store;
+            let waiting = s.spawn(move || answered.send(shared.read(|_| Ok(())).is_err()).unwrap());
             std::thread::sleep(Duration::from_millis(100));
+            // The flush of a failed stop runs this hook, through the test seam.
+            let flushed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen = flushed.clone();
+            store.fail_next_flush(move || seen.store(true, Ordering::SeqCst));
             let closed = store.close();
+            let refused = refused.recv_timeout(Duration::from_secs(10));
             leave.send(()).unwrap();
             reader.join().unwrap().unwrap();
+            waiting.join().unwrap();
             assert!(
-                waiting.join().unwrap().is_err(),
-                "a read that waited for a connection was served by a stopped store"
+                refused.is_ok_and(|refused| refused),
+                "a read that waited for a connection was not refused by the stop"
             );
             let copies = tempfile::tempdir().unwrap();
             let copy = copies.path().join("image");
@@ -1019,6 +1041,10 @@ mod tests {
                     );
                 }
                 Err(_) => {
+                    assert!(
+                        flushed.load(Ordering::SeqCst),
+                        "a failed stop did not flush its log"
+                    );
                     assert!(
                         store.create(ROOT, b"g", &new).is_err(),
                         "a change was accepted after a failed stop"
