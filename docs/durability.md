@@ -93,6 +93,9 @@ clean stop there is only the image. A stop that cannot copy the whole log into t
 the store, or another program that reads the image), fails with an error. The store then refuses every change, and the
 log, with its commits flushed, stays beside the image: nothing is lost.
 
+An image with a second hard link, under another name, is refused: each name would keep its own `-wal`. See
+[the image is refused](troubleshooting.md#the-image-is-refused).
+
 To back up without stopping, let SQLite do it. It sees everything up to the last second:
 
 ```bash
