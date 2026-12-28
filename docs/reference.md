@@ -72,7 +72,14 @@ replaced. A socket that another process listens on is refused, and so is anythin
 image itself. It is left as it is, and the command stops with an error. Put the socket in a directory that only you can
 write to, such as `/run/user/$UID`.
 
-A signal (`SIGINT`, `SIGTERM` or `SIGHUP`) stops Flocon, and it removes the socket when it stops.
+A signal (`SIGINT`, `SIGTERM` or `SIGHUP`) stops Flocon, and it removes the socket when it stops. It removes only the socket
+it made: when another process has bound `SOCKET` since, that socket is left as it is.
+
+Flocon takes a lock on the path with a file beside the socket, `SOCKET.lock`. It creates that file with mode `0600`, never
+removes it, and does not follow a link at its name. Two Flocon processes on one `SOCKET` take turns on this lock. If another
+process holds it for more than two seconds, Flocon refuses to start, and the error names the lock file. If it cannot take
+the lock when it stops, it leaves the socket in place, prints a warning, and still stops cleanly: the next run replaces the
+socket.
 
 Flocon always offers 63 request queues beside the urgent one. The machine's hypervisor sets how many it uses: with
 `num-request-queues` in QEMU, from `1` to `63` (see [virtual machines](virtual-machines.md)). Each queue has a thread of
