@@ -6,7 +6,7 @@
 //! `fsync` does not delay the reads behind it.
 
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -130,10 +130,67 @@ struct Shared {
     event_idx: AtomicBool,
 }
 
+/// The exit events of one daemon, one for each queue thread. A thread stops when its
+/// event is signalled, which the daemon does when it ends.
+///
+/// The library takes the consumer of each event with `into_raw_fd` and registers the
+/// number in the thread's epoll. It never closes that number (vhost-user-backend
+/// 0.22.0, `event_loop.rs`, `VringEpollHandler::new`), so `Drop` closes it. Each
+/// machine gets a daemon of its own, so without that the server would keep one
+/// descriptor per queue thread for every machine it has served.
+///
+/// Why closing is safe: the device is referenced by every queue thread (through its
+/// backend), so `Drop` runs only when no thread is left, and no epoll that holds a
+/// number is waited on. The number was taken from a consumer the library consumed
+/// without closing it, so nothing else owns it. `Cargo.toml` pins the version: a
+/// version that closes the number itself would make this a double close.
+struct ExitEvents {
+    /// Not handed out yet, by thread. What is left here is closed by its own `Drop`.
+    pending: Mutex<Vec<Option<(EventConsumer, EventNotifier)>>>,
+    /// The numbers of the consumers handed out.
+    handed: Mutex<Vec<RawFd>>,
+}
+
+impl ExitEvents {
+    /// Made before the daemon starts, so that a failure is an error of the server and
+    /// not a thread that never stops.
+    fn new(threads: usize) -> io::Result<ExitEvents> {
+        let pending = (0..threads)
+            .map(|_| new_event_consumer_and_notifier(EventFlag::NONBLOCK).map(Some))
+            .collect::<io::Result<Vec<_>>>()?;
+        Ok(ExitEvents {
+            pending: Mutex::new(pending),
+            handed: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn take(&self, thread: usize) -> Option<(EventConsumer, EventNotifier)> {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let pair = pending.get_mut(thread)?.take()?;
+        self.handed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(pair.0.as_raw_fd());
+        Some(pair)
+    }
+}
+
+impl Drop for ExitEvents {
+    fn drop(&mut self) {
+        let handed = self.handed.get_mut().unwrap_or_else(|e| e.into_inner());
+        for fd in handed.drain(..) {
+            // SAFETY: `fd` is a consumer that was handed to the library, which registered
+            // it and never closed it: see `ExitEvents`. It is closed here, once.
+            unsafe { libc::close(fd) };
+        }
+    }
+}
+
 struct Device {
     shared: Arc<Shared>,
     pool: Pool,
     memory: RwLock<GuestMemoryAtomic<GuestMemoryMmap>>,
+    exits: ExitEvents,
 }
 
 impl Device {
@@ -206,8 +263,8 @@ impl VhostUserBackend for Device {
         (0..self.num_queues()).map(|i| 1 << i).collect()
     }
 
-    fn exit_event(&self, _: usize) -> Option<(EventConsumer, EventNotifier)> {
-        new_event_consumer_and_notifier(EventFlag::NONBLOCK).ok()
+    fn exit_event(&self, thread: usize) -> Option<(EventConsumer, EventNotifier)> {
+        self.exits.take(thread)
     }
 
     fn handle_event(
@@ -377,6 +434,7 @@ pub fn serve(store: Arc<Store>, socket: &Path, threads: usize) -> io::Result<()>
             pool: Pool::new(threads, &shared)?,
             shared,
             memory: RwLock::new(memory.clone()),
+            exits: ExitEvents::new(1 + REQUEST_QUEUES)?,
         };
         let mut daemon = VhostUserDaemon::new("flocon".into(), Arc::new(device), memory)
             .map_err(|e| other(&e))?;

@@ -411,6 +411,45 @@ fn offers_63_request_queues_beside_the_urgent_one() {
     stop(&mut serving);
 }
 
+fn descriptors(pid: u32) -> usize {
+    fs::read_dir(format!("/proc/{pid}/fd")).unwrap().count()
+}
+
+/// Each machine gets a daemon of its own in the server, with threads and descriptors
+/// for its queues. A daemon that leaves a descriptor open after the machine has gone
+/// costs the server one more for each machine, and a long-running server runs out.
+/// The count is taken while a machine is connected, when that machine's daemon is the
+/// only one alive: the descriptors of earlier machines must be gone by then.
+#[test]
+fn keeps_its_descriptors_as_machines_come_and_go() {
+    const MACHINES: usize = 20;
+    let scratch = scratch();
+    let image = image_in(scratch.path());
+    let socket = scratch.path().join("flocon.sock");
+    let mut serving = Serving(spawn(&image, &socket));
+    wait_until_serving(&mut serving, &socket);
+    let pid = serving.0.id();
+    let first = {
+        let machine = assert_serves(&socket);
+        let count = descriptors(pid);
+        drop(machine);
+        count
+    };
+    for _ in 0..MACHINES {
+        drop(assert_serves(&socket));
+    }
+    let machine = assert_serves(&socket);
+    let last = descriptors(pid);
+    stop(&mut serving);
+    drop(machine);
+    assert_eq!(
+        last,
+        first,
+        "the server keeps {} descriptors for {MACHINES} machines",
+        last - first
+    );
+}
+
 #[test]
 fn keeps_a_file_that_replaces_the_socket_while_serving() {
     let scratch = scratch();
