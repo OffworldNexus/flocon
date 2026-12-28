@@ -193,26 +193,45 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Test seam: a hook for the next `fdatasync` of one descriptor. The hook runs
-/// inside that call, which then fails with `EIO`. The kernel cannot be made to
-/// fail a flush on demand; the hook can hold a flush, and the lock it has on
-/// `synced`, while a test starts another one.
+/// Test seam: hooks for the next `fdatasync` of given descriptors, one for each
+/// test that arms one; tests run in parallel. A hook runs inside its call, which
+/// then fails with `EIO`. The kernel cannot be made to fail a flush on demand;
+/// the hook can hold a flush, and the lock it has on `synced`, while a test
+/// starts another one.
 #[cfg(test)]
 type SyncHook = (i32, Box<dyn FnOnce() + Send>);
 
 #[cfg(test)]
-static FAIL_NEXT_SYNC: Mutex<Option<SyncHook>> = Mutex::new(None);
+static FAIL_NEXT_SYNC: Mutex<Vec<SyncHook>> = Mutex::new(Vec::new());
 
 fn fdatasync(file: &File) -> Result<()> {
     #[cfg(test)]
     {
-        let armed = lock(&FAIL_NEXT_SYNC).take_if(|(fd, _)| *fd == file.as_raw_fd());
+        let fd = file.as_raw_fd();
+        // Taken out before the hook runs: the hook may hold this flush while
+        // another one takes the same list.
+        let armed = {
+            let mut hooks = lock(&FAIL_NEXT_SYNC);
+            hooks
+                .iter()
+                .position(|(f, _)| *f == fd)
+                .map(|i| hooks.remove(i))
+        };
         if let Some((_, hook)) = armed {
             hook();
             return Err(std::io::Error::from_raw_os_error(libc::EIO).into());
         }
     }
     Ok(file.sync_data()?)
+}
+
+#[cfg(test)]
+impl Store {
+    /// Test seam: the next flush of this store's log fails, with `EIO`, once `hook`
+    /// has run inside it.
+    pub(crate) fn fail_next_flush(&self, hook: impl FnOnce() + Send + 'static) {
+        lock(&FAIL_NEXT_SYNC).push((self.wal.as_raw_fd(), Box::new(hook)));
+    }
 }
 
 /// Test seam: makes the next background thread named here fail to start, for the
@@ -348,9 +367,9 @@ impl Store {
         Ok(store)
     }
 
-    /// Says whether `close` has begun. From then on the store refuses every operation
-    /// that changes or syncs it, and `close` alone reports whether the image is
-    /// consistent.
+    /// Says whether `close` has begun. Changes are accepted until `close` takes the
+    /// writer lock, and refused from then on. `close` may still be running when this
+    /// returns true: it alone reports whether the image is consistent.
     pub fn is_closing(&self) -> bool {
         lock(&self.signals).closing
     }
@@ -365,8 +384,10 @@ impl Store {
         w.conn.execute_batch("pragma synchronous = full;")?;
         w.conn
             .query_row("pragma wal_checkpoint(truncate)", [], |_| Ok(()))?;
-        // A flush by another thread may have failed while this one ran, and the
-        // writer lock does not stop it: that failure must reach the caller.
+        // A flush by another thread may fail while this one runs: it does not take
+        // the writer lock. The lock on `synced` waits for a flush in progress, and
+        // no flush starts once `failed` is set, so the check below sees its outcome.
+        let _synced = lock(&self.synced);
         self.running()?;
         self.failed.store(libc::EIO, Ordering::Release);
         // The last connection removes the log. Then only, others may come.
@@ -792,7 +813,7 @@ mod tests {
             paused.send(()).unwrap();
             released.recv().unwrap();
         };
-        *lock(&FAIL_NEXT_SYNC) = Some((store.wal.as_raw_fd(), Box::new(hook)));
+        lock(&FAIL_NEXT_SYNC).push((store.wal.as_raw_fd(), Box::new(hook)));
         std::thread::scope(|s| {
             let first = s.spawn(|| store.flush(target));
             entered.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -805,6 +826,47 @@ mod tests {
                 Err(Error::Errno(n)) => assert_eq!(n, libc::EIO),
                 other => panic!("a flush that waited for a failed one returned {other:?}"),
             }
+        });
+    }
+
+    /// `close` decides that the store is still good only after the flushes in
+    /// progress have ended. A flush that fails meanwhile must make `close` fail:
+    /// the flush does not take the writer lock, so `close` can run while it is held.
+    #[test]
+    fn a_close_that_meets_a_failing_flush_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image");
+        create(&path, 0o755, 0, 0).unwrap();
+        let store = Store::open(&path, Options::default()).unwrap();
+        let new = New {
+            mode: libc::S_IFREG | 0o644,
+            ..New::default()
+        };
+        store.create(ROOT, b"f", &new).unwrap();
+        let target = {
+            let mut w = store.writer().unwrap();
+            store.commit(&mut w).unwrap();
+            lock(&store.dirty).commits
+        };
+        let (paused, entered) = std::sync::mpsc::channel();
+        let (resume, released) = std::sync::mpsc::channel::<()>();
+        store.fail_next_flush(move || {
+            paused.send(()).unwrap();
+            released.recv().unwrap();
+        });
+        std::thread::scope(|s| {
+            let flush = s.spawn(|| store.flush(target));
+            entered.recv_timeout(Duration::from_secs(10)).unwrap();
+            let close = s.spawn(|| store.close());
+            // Long enough for a close that does not wait to finish: it would see
+            // the store as good, and return.
+            std::thread::sleep(Duration::from_millis(100));
+            resume.send(()).unwrap();
+            assert!(flush.join().unwrap().is_err(), "the flush the disk refused");
+            assert!(
+                close.join().unwrap().is_err(),
+                "close returned Ok after a flush of its log failed"
+            );
         });
     }
 

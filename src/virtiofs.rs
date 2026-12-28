@@ -389,10 +389,11 @@ pub fn serve(store: Arc<Store>, socket: &Path, queues: usize, threads: usize) ->
         }
         store.release_all();
         let synced = store.sync();
-        // Its owner closed the store while the machine was connected. `close` has
-        // committed and flushed what was acknowledged, and reports its own errors:
-        // a sync after it can only find the store refusing, and there is nothing
-        // more to serve. Any other error is a failure of the image.
+        // Its owner began to close the store while the machine was connected. That
+        // `close` may still be running: it commits and flushes what was acknowledged,
+        // and reports its own failures, real ones included. A sync that fails now is
+        // that close refusing, so there is nothing to serve. Otherwise a failed sync
+        // is a failure of the image, and it ends the server.
         if store.is_closing() {
             return Ok(());
         }
@@ -402,4 +403,58 @@ pub fn serve(store: Arc<Store>, socket: &Path, queues: usize, threads: usize) ->
 
 fn other(e: &vhost_user_backend::Error) -> io::Error {
     io::Error::other(format!("{e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    use crate::store::{New, Options, ROOT, Store, create};
+
+    use super::serve;
+
+    /// A machine leaves, and the sync that follows fails while the store is still
+    /// open. Nothing has closed the store, so nothing says the image is consistent:
+    /// the server must end with that error, and not go on serving as if the failed
+    /// sync had not happened.
+    #[test]
+    fn a_failed_sync_after_a_machine_leaves_ends_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("image");
+        create(&image, 0o755, 0, 0).unwrap();
+        let socket = dir.path().join("flocon.sock");
+        let store = Store::open(&image, Options::default()).unwrap();
+        // A change, so that the sync has a flush to make: and the flush fails.
+        let new = New {
+            mode: libc::S_IFREG | 0o644,
+            ..New::default()
+        };
+        store.create(ROOT, b"f", &new).unwrap();
+        store.fail_next_flush(|| {});
+        let served = store.clone();
+        let path = socket.clone();
+        let (done, exited) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(serve(served, &path, 1, 1));
+        });
+        let start = Instant::now();
+        let stream = loop {
+            if let Ok(stream) = UnixStream::connect(&socket) {
+                break stream;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "serve did not listen"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        drop(stream);
+        let result = exited
+            .recv_timeout(Duration::from_secs(20))
+            .expect("serve did not return after the machine left");
+        let err = result.expect_err("serve ended cleanly although its sync failed");
+        assert_eq!(err.raw_os_error(), Some(libc::EIO), "{err}");
+        assert!(!store.is_closing(), "the store was not closing");
+    }
 }
