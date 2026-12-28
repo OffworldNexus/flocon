@@ -21,9 +21,11 @@ consistent state.
 ### When the disk of the host is full
 
 Flocon keeps 64 MiB of the host's disk free for its log and for deletions. While that room is kept, it refuses new data
-with "No space left on device", and deleting files still works. The room is checked when a write arrives. Data still in
-the open transaction is not on the disk yet, and is not counted: it is committed within a second or after 12 MiB, and
-may then take part of that room.
+with "No space left on device", and deleting files still works. The room is checked when a write arrives, against the
+host's free space. Data still in the open transaction is not on the disk yet, so the host does not count it: once the
+room counted for the writes is spent, the open transaction is committed before the host's free space is read again. Its
+data is then counted, and a transaction never takes more than the room. Near a full disk, that makes a write commit
+the transaction before it.
 
 A program that writes to a file on a full disk sees this:
 
@@ -47,12 +49,16 @@ the background, so a later write may be kept in full, in part, or not at all. A 
 smaller one after it is accepted.
 
 The tests `partial_write_is_reported_by_fsync` and `partial_write_is_reported_by_close` show this. Each writes 1 MiB,
-then 4 KiB further on in the file, when there is only room for a small write. Every `write` returns success, and:
+then 4 KiB further on in the file, when there is only 128 KiB of room for a small write. Every `write` returns success,
+and:
 
-- `fsync` returns `ENOSPC`. A `close` after it may return `ENOSPC` again or success, since `fsync` has already reported the
-  error.
-- `close` without `fsync` returns `ENOSPC`.
-- In the `fsync` test, after a clean stop, the 4 KiB is there and some of the 1 MiB before it is not.
+- In the `fsync` test, each 64 KiB block is synced on its own. The kernel chooses the size of its requests, and a block
+  that reaches Flocon in pieces that fit is accepted in part, so some of the `fsync` calls return `ENOSPC` and others
+  succeed; at least one returns `ENOSPC`. The 4 KiB after them is a separate write: when its own `fsync` succeeds, it is
+  there after a clean stop and after a crash. Where a refused write was, the file reads as zeros.
+- In the `close` test, the kernel holds the writes until `close`, which returns `ENOSPC`. Which of the requests are
+  refused depends on the kernel, so the test does not fix them. After a crash, the file holds no more data past the
+  synced part than the room held, and the rest reads as zeros.
 
 So a full disk can leave a file at its full size with data missing: zeros are where the refused data should be. A program
 that does not check what `fsync` and `close` return does not notice.
