@@ -210,14 +210,19 @@ fn mount(image: &Path, mount_point: &Path, background: bool, tuning: &Tuning) ->
 fn virtiofs(image: &Path, socket: &Path, tuning: &Tuning) -> AnyResult<()> {
     // Before the image is opened: the socket path may be the image, reached by another
     // name, and a socket that another process serves is refused without touching the image.
-    flocon::virtiofs::check_socket_path(socket)?;
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
-    let store = tuning.open(image)?;
+    let (bound, listener) = flocon::virtiofs::bind(socket)?;
+    let store = match tuning.open(image) {
+        Ok(store) => store,
+        Err(e) => {
+            bound.remove();
+            return Err(e.into());
+        }
+    };
     let served = store.clone();
-    let path = socket.to_owned();
     let threads = tuning.threads.into();
     std::thread::spawn(move || {
-        if let Err(e) = flocon::virtiofs::serve(served, &path, threads) {
+        if let Err(e) = flocon::virtiofs::serve_on(served, listener, threads) {
             error!("{e}");
             std::process::exit(1);
         }
@@ -225,7 +230,7 @@ fn virtiofs(image: &Path, socket: &Path, tuning: &Tuning) -> AnyResult<()> {
     signals.forever().next();
     info!("stopping");
     store.close()?;
-    flocon::virtiofs::remove_socket(socket);
+    bound.remove();
     Ok(())
 }
 

@@ -7,7 +7,7 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Barrier, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use flocon::store::{Options, Store};
@@ -342,6 +342,83 @@ fn refuses_a_socket_while_a_machine_is_connected() {
     drop(machine);
     let _machine = assert_serves(&socket);
     stop(&mut serving);
+}
+
+/// Two servers start at once on a stale socket. Both find it stale, and the check and
+/// the removal are not one step: without a lock, one removes the socket the other has
+/// just bound. Exactly one must bind, the other must be refused, and the socket of the
+/// one that bound must still be a live listener. Repeated: the interleaving is the
+/// scheduler's.
+#[test]
+fn two_starts_at_once_on_a_stale_socket_leave_one_listener() {
+    let scratch = scratch();
+    let socket = scratch.path().join("flocon.sock");
+    for _ in 0..200 {
+        stale_socket(&socket);
+        let start = Arc::new(Barrier::new(2));
+        let racers: Vec<_> = (0..2)
+            .map(|_| {
+                let (start, path) = (start.clone(), socket.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    flocon::virtiofs::bind(&path)
+                })
+            })
+            .collect();
+        let mut winners = Vec::new();
+        let mut refusals = Vec::new();
+        for racer in racers {
+            match racer.join().unwrap() {
+                Ok(bound) => winners.push(bound),
+                Err(e) => refusals.push(e),
+            }
+        }
+        assert_eq!(
+            winners.len(),
+            1,
+            "{} servers bound the socket",
+            winners.len()
+        );
+        assert_eq!(refusals.len(), 1);
+        let refusal = refusals.pop().unwrap();
+        assert_eq!(
+            refusal.kind(),
+            std::io::ErrorKind::AddrInUse,
+            "the other server was refused for the wrong reason: {refusal}"
+        );
+        let (bound, listener) = winners.pop().unwrap();
+        assert!(
+            UnixStream::connect(&socket).is_ok(),
+            "the socket of the server that bound does not listen"
+        );
+        bound.remove();
+        drop(listener);
+    }
+}
+
+/// A server stops after its socket was taken away and another server bound the path.
+/// The stop must leave the other server's socket: a socket is removed only when it is
+/// the one this server made.
+#[test]
+fn stopping_keeps_the_socket_of_a_server_that_replaced_it() {
+    let scratch = scratch();
+    let image = image_in(scratch.path());
+    let other = scratch.path().join("other");
+    fs::create_dir(&other).unwrap();
+    let other_image = image_in(&other);
+    let socket = scratch.path().join("flocon.sock");
+    let mut first = Serving(spawn(&image, &socket));
+    wait_until_serving(&mut first, &socket);
+    fs::remove_file(&socket).unwrap();
+    let mut second = Serving(spawn(&other_image, &socket));
+    wait_until_serving(&mut second, &socket);
+    stop(&mut first);
+    assert!(
+        fs::symlink_metadata(&socket).is_ok_and(|m| m.file_type().is_socket()),
+        "the second server's socket was removed by the first one's stop"
+    );
+    let _machine = assert_serves(&socket);
+    stop(&mut second);
 }
 
 /// SIGTERM arrives as the machine leaves. The server must still end with status 0,

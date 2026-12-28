@@ -72,7 +72,8 @@ replaced. A socket that another process listens on is refused, and so is anythin
 image itself. It is left as it is, and the command stops with an error. Put the socket in a directory that only you can
 write to, such as `/run/user/$UID`.
 
-A signal (`SIGINT`, `SIGTERM` or `SIGHUP`) stops Flocon, and it removes the socket when it stops.
+A signal (`SIGINT`, `SIGTERM` or `SIGHUP`) stops Flocon, and it removes the socket when it stops. It removes only the socket
+it made: when another process has bound `SOCKET` since, that socket is left as it is.
 
 Flocon always offers 63 request queues beside the urgent one. The machine's hypervisor sets how many it uses: with
 `num-request-queues` in QEMU, from `1` to `63` (see [virtual machines](virtual-machines.md)). Each queue has a thread of
