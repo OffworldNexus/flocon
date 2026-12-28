@@ -128,12 +128,73 @@ describe("a release is refused, and tags nothing, when", () => {
     await git(f.seed, "checkout", "-q", "-b", "side", "develop")
     const side = await commitOn(f, "side", { "side.txt": "not merged\n" })
     await git(f.seed, "checkout", "-q", "develop")
+    await git(f.root, "fetch", "-q", "origin") // the commit is in the checkout, but not on develop
     await refused(f, side, "is not on origin/develop")
   })
 
-  test("the commit is not a commit of origin at all", async () => {
+  test("the sha is not a commit of this checkout at all", async () => {
     const f = await fixture()
-    await refused(f, "f".repeat(40), "is not on origin/develop")
+    await refused(f, "f".repeat(40), "is not a commit")
+  })
+
+  test("the sha is a tree, not a commit: refused before anything else reads it", async () => {
+    const f = await fixture()
+    await refused(f, await git(f.seed, "rev-parse", "HEAD^{tree}"), "is not a commit")
+  })
+
+  /** A commit on a branch of origin that is not on develop, fetched into the checkout, which then shadows develop with `name`. */
+  async function shadowWithSideCommit(f: Fixture, name: "branch" | "tag"): Promise<string> {
+    await git(f.seed, "checkout", "-q", "-b", "side", "develop")
+    const side = await commitOn(f, "side", { "side.txt": "not merged\n" })
+    await git(f.seed, "checkout", "-q", "develop")
+    await git(f.root, "fetch", "-q", "origin")
+    if (name === "branch") await git(f.root, "branch", "origin/develop", side)
+    else await git(f.root, "tag", "origin/develop", side)
+    return side
+  }
+
+  test("a local branch named origin/develop does not make a commit look like develop's", async () => {
+    const f = await fixture()
+    const side = await shadowWithSideCommit(f, "branch")
+    await refused(f, side, "is not on origin/develop")
+  })
+
+  test("a local tag named origin/develop does not either", async () => {
+    const f = await fixture()
+    const side = await shadowWithSideCommit(f, "tag")
+    await refused(f, side, "is not on origin/develop")
+  })
+
+  test("a shadowing local name does not refuse a commit that is on origin's develop", async () => {
+    const f = await fixture()
+    await shadowWithSideCommit(f, "branch")
+    expect((await release(["0.2.0", f.sha], f.root, runFor(f).run)).code).toBe(0)
+  })
+
+  test("a stray annotated tag is not published with the release, even with push.followTags set", async () => {
+    const f = await fixture()
+    await git(f.root, "config", "push.followTags", "true")
+    await git(f.root, "tag", "-a", "stray", "-m", "not a release", f.sha)
+    const before = await refsOf(f.origin)
+    expect((await release(["0.2.0", f.sha], f.root, runFor(f).run)).code).toBe(0)
+    const added = (await refsOf(f.origin)).split("\n").filter((line) => !before.split("\n").includes(line))
+    expect(added).toEqual([`${REF} ${await git(f.origin, "rev-parse", REF)}`])
+    expect(await git(f.origin, "tag", "--list")).toBe("v0.2.0")
+  })
+
+  test("when origin rejects the tag and the local tag cannot be removed, the line says so", async () => {
+    const f = await fixture()
+    const hook = join(f.origin, "hooks", "pre-receive")
+    writeFileSync(hook, '#!/bin/sh\nwhile read old new ref; do case "$ref" in refs/tags/*) echo "no tags here" >&2; exit 1;; esac; done\nexit 0\n')
+    chmodSync(hook, 0o755)
+    const { run } = runFor(f)
+    // The process boundary: git's `tag -d` fails, as it would on a locked ref.
+    const stuck: typeof run = async (cmd, args) => (args[0] === "tag" && args[1] === "-d" ? undefined : run(cmd, args))
+    const outcome = await release(["0.2.0", f.sha], f.root, stuck)
+    expect(outcome).toEqual({ code: 1, line: expect.stringContaining("could not be removed") })
+    expect(outcome.line).toContain("by hand")
+    expect(await git(f.root, "tag", "--list")).toBe("v0.2.0")
+    expect(await git(f.origin, "tag", "--list")).toBe("")
   })
 
   test("Cargo.toml at the commit names another version", async () => {

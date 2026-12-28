@@ -104,8 +104,9 @@ Its tests are the detailed list.
   release. It tags an annotated `vX.Y.Z` on one commit that is on `origin/develop` and pushes that ref alone. It refuses
   unless `Cargo.toml` at that commit names the version, `CHANGELOG.md` there has its dated heading, its checks are all
   green, and the tag exists neither here nor on origin. Every other way to make, move, delete, list, fetch or push a tag
-  is refused, for every role: `git tag`, a tag name or `--tags` in a push or fetch, a write under `refs/tags`, and `fj`,
-  `forge-api`, `curl` or `gh` calls that would create one.
+  is refused, for every role: `git tag`, a tag name or `--tags` in a push or fetch, a shorthand such as `tags/x` in a
+  refspec, a write under `refs/tags`, and `fj`, `forge-api`, `curl` or `gh` calls that would create one. The script is run
+  by no other route either: not through `bun`, `bin/heavy`, `source` or `.`.
 - **History and secrets.** No rewriting, no force push, no push to `develop` or `main`, no reading of tokens or `.env`.
 - **The machine.** No waiting, no bare `cargo` build, no `docker` prune, no container that is not named `flocon-*`.
 

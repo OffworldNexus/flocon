@@ -64,11 +64,14 @@ export async function release(args: string[], root: string, run: Run): Promise<O
   if (root.split("/").includes(".worktrees")) return refuse("run it from the main checkout, not from a worktree's copy")
 
   const git = (...words: string[]) => run("git", words)
-  const origin = `origin/${BASE_BRANCH}`
+  // The full name: a local branch or tag called origin/develop would shadow the short one.
+  const origin = `refs/remotes/origin/${BASE_BRANCH}`
 
-  // --no-tags: a fetch writes no tag, neither here nor by git's own tag following.
-  if ((await git("fetch", "--no-tags", "--quiet", "origin", BASE_BRANCH)) === undefined) return refuse(`cannot fetch ${origin}`)
-  if ((await git("merge-base", "--is-ancestor", sha, origin)) === undefined) return refuse(`${sha} is not on ${origin}, or is not a commit`)
+  // --no-tags: a fetch writes no tag, neither here nor by git's own tag following. The refspec names the remote-tracking
+  // ref, so the fetch updates it whatever the checkout's configured refspec is.
+  if ((await git("fetch", "--no-tags", "--quiet", "origin", `+refs/heads/${BASE_BRANCH}:${origin}`)) === undefined) return refuse(`cannot fetch origin/${BASE_BRANCH}`)
+  if ((await git("cat-file", "-t", sha))?.trim() !== "commit") return refuse(`${sha} is not a commit of this checkout, after the fetch of origin/${BASE_BRANCH}`)
+  if ((await git("merge-base", "--is-ancestor", sha, origin)) === undefined) return refuse(`${sha} is not on origin/${BASE_BRANCH}`)
 
   const checks = parseChecks(json(await run(join(root, ".opencode", "bin", "forge-api"), [`/repos/${REPO}/commits/${sha}/status?limit=50`])))
   if (checks === undefined) return refuse("cannot read the checks of the commit")
@@ -89,12 +92,13 @@ export async function release(args: string[], root: string, run: Run): Promise<O
   if ((await git("rev-parse", "--verify", "--quiet", ref)) !== undefined) return refuse(`${tag} already exists in this checkout`)
 
   if ((await git("tag", "-a", tag, "-m", `Flocon ${version}`, sha)) === undefined) return refuse(`git could not make ${tag}`)
-  if ((await git("push", "--quiet", "origin", `${ref}:${ref}`)) === undefined) {
+  // --no-follow-tags: a push.followTags setting would publish every annotated tag reachable from the commit, not only this one.
+  if ((await git("push", "--quiet", "--no-follow-tags", "origin", `${ref}:${ref}`)) === undefined) {
     const there = await git("ls-remote", "--tags", "origin", ref)
     if (there === undefined) return refuse(`the push of ${tag} failed and origin cannot be read: look at origin, and keep the local tag, before doing anything else`)
     if (there.trim() !== "") return refuse(`the push reported an error, but ${tag} is on origin: look at it before doing anything else`)
     // Nothing reached origin, so the local tag is this script's own leftover: take it back, and a retry can go.
-    await git("tag", "-d", tag)
+    if ((await git("tag", "-d", tag)) === undefined) return refuse(`the push of ${tag} was rejected, and its local tag could not be removed: remove it by hand (git tag -d ${tag}) before any retry`)
     return refuse(`the push of ${tag} was rejected: nothing was published, and the local tag was removed`)
   }
 

@@ -71,7 +71,15 @@ const STATE = "The harness's own state is written by the plugin only."
 const APPROVAL_TOKEN = /\/approve\s+[0-9a-f]{7,64}\b/i
 /** The one form of the release call: a version and a full commit, nothing else. */
 const RELEASE = /^(\.\/)?bin\/release \d+\.\d+\.\d+ [0-9a-f]{40}$/
+/** The release script by its path, wherever it is named: run by `bun`, `bin/heavy`, `source`, `.`, `exec`… */
+const RELEASE_PATH = /(^|[\s/'"])(bin\/release|release\.ts)(?=$|[\s'";|&)])/
+const RELEASE_RUN = "bin/release runs only as `bin/release <X.Y.Z> <40-character sha>` by the conductor, alone on its line: never through bun, bin/heavy, source or a path. Its tests run with `bun test test/release.test.ts`."
 const TAG_REF = "Tags are made by bin/release only: never write a ref under refs/tags, or packed-refs, by hand."
+/** A ref named by a shorthand (`tags/x`, `heads/x`, `remotes/x`): git resolves it to another ref than its name says. */
+const SHORTHAND = /(^|[\s:+])(tags|heads|remotes)\//
+const SHORTHAND_WHY = "Name refs in full (refs/tags/…, refs/heads/…, refs/remotes/…), never by the shorthands tags/, heads/ or remotes/."
+/** A fetch that takes tags: the keyword `tag`, `--tag` or `--tags`, `-t`, `-P`, or a refs/tags name. */
+const TAG_FETCH = /(^|\s)(tags?|--tag\w*|--prune-tags|-t|-P)(?=\s|$)|refs\/tags/
 const FORGE_PAGE = new RegExp(`${FORGE_HOST.replaceAll(".", "\\.")}|github\\.com/[^\\s/]+/flocon`, "i")
 
 const WRITE_TOOLS = new Set(["write", "edit", "patch", "apply_patch", "multiedit"])
@@ -123,7 +131,10 @@ function universal(call: Call, command: string | undefined, forge: ForgeCommand 
     const why = universalSegment(segment, call, facts)
     if (why) return why
   }
-  // After the git rules, which give their own reasons for a push or a fetch of a tag.
+  // After the git rules, which give their own reasons for a push or a fetch of a tag. A `git` line only stages or reads the
+  // script's files: it runs nothing, so the conductor may add them.
+  const runsRelease = segments(command).some((s) => RELEASE_PATH.test(s) && !/^git\s/.test(s))
+  if (runsRelease && !isReadOnly(command) && !RELEASE.test(command.trim())) return RELEASE_RUN
   if (/refs\/tags|packed-refs/.test(command) && !isReadOnly(command)) return TAG_REF
   return undefined
 }
@@ -133,6 +144,14 @@ function universalSegment(segment: string, call: Call, facts: Facts): Reason {
   const name = basename(program)
   if (name === "eval") return "eval runs a string that nobody reads here: write the command out."
   if (isShellC(segment)) return "A shell's -c string is judged only when it is written out: no variable, escape or substitution in it."
+  if (name === "heavy") {
+    // bin/heavy runs its arguments under a lock, not in another way: the command it runs is judged here, as its own.
+    for (const inner of segments(segment.replace(/^\S+\s*/, ""))) {
+      const why = universalSegment(inner, call, facts)
+      if (why) return why
+    }
+    return undefined
+  }
   if (/^python[\d.]*$/.test(name) || /^pip[\d.]*$/.test(name)) return "Run Python through `uv run`, never bare python or pip."
   if (name === "opencode" || name === "claude") return "Agents do not start other agent sessions; dispatch through the subagent tool."
   if (name === "forge-merge") return "The merge call runs only inside bin/merge-pr, after its checks."
@@ -207,12 +226,13 @@ function universalGit({ sub, rest }: Git): Reason {
       return /^(--get|--get-all|--list|-l|get|list)\b/.test(rest) ? undefined : "Git configuration is the owner's."
     case "fetch":
       if (/\bpull\//.test(rest)) return "Do not fetch PR refs: anyone can put code there."
-      // A fetch of tags writes local tags, which are bin/release's to make.
-      return /refs\/tags|(^|\s)(--tags|-t|-P|--prune-tags)(\s|$)/.test(rest) ? "Fetch no tags into this checkout: a tag is made by bin/release only." : undefined
+      // A fetch of tags writes local tags, which are bin/release's to make: `--tags`, `--tag`, the keyword `tag`, and a refspec.
+      if (TAG_FETCH.test(rest)) return "Fetch no tags into this checkout: a tag is made by bin/release only."
+      return SHORTHAND.test(rest) ? SHORTHAND_WHY : undefined
     case "push": {
       const branch = /^(?:-u\s+|--set-upstream\s+)?origin\s+([A-Za-z0-9][\w./-]*)$/.exec(rest)?.[1]
-      // A name that looks like a release tag is a tag: git pushes a tag given by its short name.
-      return branch !== undefined && !PROTECTED_BRANCHES.has(branch) && branch !== "HEAD" && !branch.startsWith("refs/") && !/^v\d/.test(branch)
+      // A name that looks like a release tag, or a shorthand of a ref, is not a branch: git resolves those to tags or refs.
+      return branch !== undefined && !PROTECTED_BRANCHES.has(branch) && branch !== "HEAD" && !branch.startsWith("refs/") && !/^v\d/.test(branch) && !SHORTHAND.test(branch)
         ? undefined
         : "Push only a feature branch, exactly `git -C <worktree> push -u origin <branch>`: no force, deletion, tag, refspec, develop or main."
     }
