@@ -81,3 +81,13 @@
     background: #81aec1;
     border-radius: 0.6rem;
 }
+
+/* On a phone the bird took two thirds of the line at its 260 px width, and
+   the introduction beside it was squeezed. Here it is at most a third of the
+   text column; height follows the width so the artwork keeps its proportions. */
+@media screen and (max-width: 44.9375em) {
+    .md-content img[src$="mascot.svg"] {
+        width: 30%;
+        height: auto;
+    }
+}
