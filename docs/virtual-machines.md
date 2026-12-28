@@ -26,7 +26,8 @@ qemu-system-x86_64 \
 ```
 
 - The memory must be shared (`share=on`): Flocon reads and writes it directly. Its size must equal that of `-m`.
-- `num-request-queues` may not exceed `--queues`, which is 4 by default.
+- `num-request-queues` is the number of request queues the guest uses, from `1` to `63`. Flocon offers 63, so any number
+  up to that works, and there is no option for it on the Flocon side. Usually one per virtual CPU.
 
 In the guest:
 
