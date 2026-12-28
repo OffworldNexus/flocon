@@ -499,7 +499,7 @@ impl Store {
     fn mutate<T>(&self, bytes: u64, f: impl FnOnce(&Tx<'_>) -> Result<T>) -> Result<T> {
         let mut w = self.writer()?;
         if bytes > 0 {
-            self.reserve(bytes)?;
+            self.reserve(&mut w, bytes)?;
         }
         if w.since.is_none() {
             let r = w
@@ -614,11 +614,21 @@ impl Store {
 
     /// Refuses with `ENOSPC` while there is still room for the log: once the disk
     /// of the host is full, the open transaction is lost.
-    fn reserve(&self, bytes: u64) -> Result<()> {
+    ///
+    /// The host's free space only counts what is written. The room granted to the
+    /// open transaction is not written yet, so reading the free space while it is
+    /// open would count that room twice. The transaction is therefore committed
+    /// before the free space is read again: its data is then in the log and counted
+    /// by the host, and nothing is subtracted for it. Without that, a transaction
+    /// could take up to `COMMIT_BYTES` more than the disk has.
+    fn reserve(&self, w: &mut Writer, bytes: u64) -> Result<()> {
         // Data is written to the log, then to the image.
         let need = 2 * bytes as i64 + (CHUNK as i64);
         if self.space.fetch_sub(need, Ordering::Relaxed) >= need {
             return Ok(());
+        }
+        if w.since.is_some() {
+            self.commit(w)?;
         }
         let free = self.host_free()?;
         self.space.store(free - need, Ordering::Relaxed);
