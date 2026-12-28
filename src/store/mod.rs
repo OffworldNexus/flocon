@@ -71,6 +71,9 @@ const WAL_SOFT: i32 = 16 << 10;
 const WAL_HARD: i32 = 64 << 10;
 /// Space left on the host's disk for the log and for deletions to go through.
 const RESERVE: i64 = 64 << 20;
+/// Copies of the log that `close` tries before it fails. Each one waits for the
+/// readers up to the busy timeout, so a stop is bounded by this many of them.
+const CLOSE_COPIES: usize = 2;
 
 /// Resources the store may use.
 #[derive(Clone, Copy, Debug)]
@@ -384,15 +387,37 @@ impl Store {
     }
 
     /// Commits, flushes and folds the log into the image, which is then a single
-    /// file again. Without this call the image is what a crash would leave.
+    /// file again. Without this call the image is what a crash would leave. Fails
+    /// when a reader keeps the log from being folded: the log then stays beside the
+    /// image, as it does while the store runs.
     pub fn close(&self) -> Result<()> {
         self.join_threads();
         let mut w = self.writer()?;
         self.commit(&mut w)?;
         lock(&self.readers).clear();
         w.conn.execute_batch("pragma synchronous = full;")?;
-        w.conn
-            .query_row("pragma wal_checkpoint(truncate)", [], |_| Ok(()))?;
+        // A reader on an old snapshot makes the copy busy. SQLite waits for it up
+        // to the busy timeout of the connections, then returns with pages still in
+        // the log. Readers are Flocon's own and end, so the copy is tried again;
+        // success is reported only once the log is empty.
+        let mut folded = false;
+        for _ in 0..CLOSE_COPIES {
+            let (busy, log, done): (i64, i64, i64) =
+                w.conn
+                    .query_row("pragma wal_checkpoint(truncate)", [], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })?;
+            if busy == 0 && done == log {
+                folded = true;
+                break;
+            }
+        }
+        if !folded {
+            return Err(Error::Image(format!(
+                "cannot fold the log of {} into the image: a reader still holds an old snapshot",
+                self.path.display()
+            )));
+        }
         // A flush by another thread may fail while this one runs: it does not take
         // the writer lock. The lock on `synced` waits for a flush in progress, and
         // no flush starts once `failed` is set, so the check below sees its outcome.
@@ -886,6 +911,57 @@ mod tests {
                 close.join().unwrap().is_err(),
                 "close returned Ok after a flush of its log failed"
             );
+        });
+    }
+
+    /// A reader on an old snapshot keeps the copy of the log busy. A stop that
+    /// reports success must then have copied every commit into the image: one that
+    /// left them in `<image>-wal` loses them for whoever copies the image alone.
+    /// Failing the stop is allowed too.
+    #[test]
+    fn a_stop_that_reports_success_has_folded_the_log_into_the_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image");
+        create(&path, 0o755, 0, 0).unwrap();
+        let store = Store::open(&path, Options::default()).unwrap();
+        let (inside, entered) = std::sync::mpsc::channel();
+        let (leave, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                store.read(|conn| {
+                    // The snapshot starts with the first statement.
+                    conn.query_row("select count(*) from inode", [], |_| Ok(()))?;
+                    inside.send(()).unwrap();
+                    lock(&released).recv().unwrap();
+                    Ok(())
+                })
+            });
+            entered.recv_timeout(Duration::from_secs(10)).unwrap();
+            let new = New {
+                mode: libc::S_IFREG | 0o644,
+                ..New::default()
+            };
+            store.create(ROOT, b"f", &new).unwrap();
+            let closed = store.close();
+            leave.send(()).unwrap();
+            reader.join().unwrap().unwrap();
+            if closed.is_ok() {
+                let wal = PathBuf::from(format!("{}-wal", path.display()));
+                let left = wal.metadata().map_or(0, |m| m.len());
+                assert_eq!(
+                    left, 0,
+                    "close reported success with commits left in the log"
+                );
+                let copies = tempfile::tempdir().unwrap();
+                let copy = copies.path().join("image");
+                std::fs::copy(&path, &copy).unwrap();
+                let alone = Store::open(&copy, Options::default()).unwrap();
+                assert!(
+                    alone.lookup(ROOT, b"f").unwrap().is_some(),
+                    "close reported success, but the image alone lacks a commit"
+                );
+            }
         });
     }
 
