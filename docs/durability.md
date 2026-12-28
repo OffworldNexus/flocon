@@ -89,8 +89,9 @@ write.
 
 Stop Flocon and copy the image. While it runs, or after a crash, recent changes are in a second file next to the image,
 which ends in `-wal`. Through a symbolic link, it is beside the file the link leads to, not beside the link. The two go together: **never copy or move one without the other, and never delete it.** After a
-clean stop there is only the image. A stop that cannot copy the whole log into the image, because a read still holds an old
-snapshot for about 20 seconds, fails with an error: the log then stays beside the image, and nothing is lost.
+clean stop there is only the image. A stop that cannot copy the whole log into the image, because a reader still uses the log for about 20 seconds (a read of
+the store, or another program that reads the image), fails with an error. The store then refuses every change, and the
+log, with its commits flushed, stays beside the image: nothing is lost.
 
 To back up without stopping, let SQLite do it. It sees everything up to the last second:
 

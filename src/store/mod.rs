@@ -388,17 +388,18 @@ impl Store {
 
     /// Commits, flushes and folds the log into the image, which is then a single
     /// file again. Without this call the image is what a crash would leave. Fails
-    /// when a reader keeps the log from being folded: the log then stays beside the
-    /// image, as it does while the store runs.
+    /// when a reader keeps the log from being folded: the store then refuses every
+    /// change, and the flushed log stays beside the image.
     pub fn close(&self) -> Result<()> {
         self.join_threads();
         let mut w = self.writer()?;
         self.commit(&mut w)?;
         lock(&self.readers).clear();
         w.conn.execute_batch("pragma synchronous = full;")?;
-        // A reader on an old snapshot makes the copy busy. SQLite waits for it up
-        // to the busy timeout of the connections, then returns with pages still in
-        // the log. Readers are Flocon's own and end, so the copy is tried again;
+        // A reader that still uses the log makes the copy busy: another program
+        // reading the image, or a read in progress. SQLite waits for it up to the
+        // busy timeout of the connections, then returns with pages still in the
+        // log. Readers are Flocon's own and end, so the copy is tried again;
         // success is reported only once the log is empty.
         let mut folded = false;
         for _ in 0..CLOSE_COPIES {
@@ -413,8 +414,19 @@ impl Store {
             }
         }
         if !folded {
+            // The log stays beside the image, with its commits flushed. The store
+            // then stops as after a failed flush: writers waiting for the writer
+            // lock, which this call still holds, must not be answered by a store
+            // that no longer runs. Nor must readers waiting for a connection.
+            let target = lock(&self.dirty).commits;
+            let flushed = self.flush(target);
+            let _ = self
+                .failed
+                .compare_exchange(0, libc::EIO, Ordering::AcqRel, Ordering::Acquire);
+            self.wake_readers();
+            flushed?;
             return Err(Error::Image(format!(
-                "cannot fold the log of {} into the image: a reader still holds an old snapshot",
+                "cannot fold the log of {} into the image: a reader still uses it",
                 self.path.display()
             )));
         }
@@ -424,10 +436,19 @@ impl Store {
         let _synced = lock(&self.synced);
         self.running()?;
         self.failed.store(libc::EIO, Ordering::Release);
+        self.wake_readers();
         // The last connection removes the log. Then only, others may come.
         w.conn = Connection::open_in_memory()?;
         lock(&self.image).take();
         Ok(())
+    }
+
+    /// Wakes the readers waiting for a connection, so that they see `failed`. The
+    /// lock on the pool makes the wake-up unmissable: a reader either sees `failed`
+    /// before it waits, or is already waiting when this runs.
+    fn wake_readers(&self) {
+        drop(lock(&self.readers));
+        self.reader_back.notify_all();
     }
 
     /// Ends the background threads and waits for them. They return at once and
@@ -518,10 +539,11 @@ impl Store {
         let conn = {
             let mut pool = lock(&self.readers);
             loop {
+                // Checked before a connection is taken: a stopped store serves nothing, not even from its pool.
+                self.running()?;
                 if let Some(conn) = pool.pop() {
                     break conn;
                 }
-                self.running()?;
                 pool = self
                     .reader_back
                     .wait(pool)
@@ -914,16 +936,23 @@ mod tests {
         });
     }
 
-    /// A reader on an old snapshot keeps the copy of the log busy. A stop that
-    /// reports success must then have copied every commit into the image: one that
-    /// left them in `<image>-wal` loses them for whoever copies the image alone.
-    /// Failing the stop is allowed too.
+    /// A reader that still uses the log keeps its copy busy, so a stop cannot fold
+    /// it. A stop that reports success must have copied every commit into the
+    /// image: one that left them in `<image>-wal` loses them for whoever copies the
+    /// image alone. A stop that fails must refuse every change and wake the readers
+    /// waiting for a connection, and the commits must stay in the log, flushed,
+    /// beside the image.
     #[test]
-    fn a_stop_that_reports_success_has_folded_the_log_into_the_image() {
+    fn a_stop_that_cannot_fold_the_log_fails_or_leaves_the_image_whole() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("image");
         create(&path, 0o755, 0, 0).unwrap();
-        let store = Store::open(&path, Options::default()).unwrap();
+        // One connection: a second reader then waits for it.
+        let options = Options {
+            readers: 1,
+            ..Options::default()
+        };
+        let store = Store::open(&path, options).unwrap();
         let (inside, entered) = std::sync::mpsc::channel();
         let (leave, released) = std::sync::mpsc::channel::<()>();
         let released = Mutex::new(released);
@@ -943,24 +972,50 @@ mod tests {
                 ..New::default()
             };
             store.create(ROOT, b"f", &new).unwrap();
+            // Waits for the only connection, which the first reader holds.
+            let waiting = s.spawn(|| store.read(|_| Ok(())));
+            std::thread::sleep(Duration::from_millis(100));
             let closed = store.close();
             leave.send(()).unwrap();
             reader.join().unwrap().unwrap();
-            if closed.is_ok() {
-                let wal = PathBuf::from(format!("{}-wal", path.display()));
-                let left = wal.metadata().map_or(0, |m| m.len());
-                assert_eq!(
-                    left, 0,
-                    "close reported success with commits left in the log"
-                );
-                let copies = tempfile::tempdir().unwrap();
-                let copy = copies.path().join("image");
-                std::fs::copy(&path, &copy).unwrap();
-                let alone = Store::open(&copy, Options::default()).unwrap();
-                assert!(
-                    alone.lookup(ROOT, b"f").unwrap().is_some(),
-                    "close reported success, but the image alone lacks a commit"
-                );
+            assert!(
+                waiting.join().unwrap().is_err(),
+                "a read that waited for a connection was served by a stopped store"
+            );
+            let copies = tempfile::tempdir().unwrap();
+            let copy = copies.path().join("image");
+            std::fs::copy(&path, &copy).unwrap();
+            match closed {
+                Ok(()) => {
+                    let wal =
+                        PathBuf::from(format!("{}-wal", path.canonicalize().unwrap().display()));
+                    let left = wal.metadata().map_or(0, |m| m.len());
+                    assert_eq!(
+                        left, 0,
+                        "close reported success with commits left in the log"
+                    );
+                    let alone = Store::open(&copy, Options::default()).unwrap();
+                    assert!(
+                        alone.lookup(ROOT, b"f").unwrap().is_some(),
+                        "close reported success, but the image alone lacks a commit"
+                    );
+                }
+                Err(_) => {
+                    assert!(
+                        store.create(ROOT, b"g", &new).is_err(),
+                        "a change was accepted after a failed stop"
+                    );
+                    std::fs::copy(
+                        format!("{}-wal", path.canonicalize().unwrap().display()),
+                        format!("{}-wal", copy.display()),
+                    )
+                    .unwrap();
+                    let alone = Store::open(&copy, Options::default()).unwrap();
+                    assert!(
+                        alone.lookup(ROOT, b"f").unwrap().is_some(),
+                        "a failed stop left a commit neither in the image nor in its log"
+                    );
+                }
             }
         });
     }
