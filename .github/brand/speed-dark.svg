@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="476" viewBox="0 0 960 476" role="img" aria-label="Speed compared with regular virtiofs, in a virtual machine. Installing Debian packages: 1.7× faster. Compiling code: same speed. Unpacking a Debian system: 1.4× faster. Writing large files: 3× slower. Small random writes in big files: 13× slower. Deleting many files: 1.5× slower.">
+  <rect width="960" height="476" rx="8" fill="#0b1522"/>
+  <path fill="#e59438" d="M40 26h40v4H40Z"/>
+  <text x="40" y="72" fill="#eaf4f8" font-family="system-ui, sans-serif" font-size="32" font-weight="800" letter-spacing="-0.5">Speed compared with regular virtiofs</text>
+  <path d="M426 114V426" fill="none" stroke="#9db4c2" stroke-width="1.5" stroke-dasharray="4 4"/>
+  <text x="426" y="104" fill="#9db4c2" font-family="system-ui, sans-serif" font-size="14" text-anchor="middle">virtiofs</text>
+
+  <text x="40" y="143" fill="#eaf4f8" font-family="system-ui, sans-serif" font-size="20">Installing Debian packages</text>
+  <rect x="400" y="123" width="15.37" height="26" rx="3" fill="#6fd6a0"/>
+  <text x="440" y="145" fill="#6fd6a0" font-family="system-ui, sans-serif" font-size="24" font-weight="700">1.7× faster</text>
+
+  <text x="40" y="197" fill="#eaf4f8" font-family="system-ui, sans-serif" font-size="20">Compiling code</text>
+  <rect x="400" y="177" width="26.86" height="26" rx="3" fill="#6fd6a0"/>
+  <text x="441" y="199" fill="#6fd6a0" font-family="system-ui, sans-serif" font-size="24" font-weight="700">Same speed</text>
+
+  <text x="40" y="251" fill="#eaf4f8" font-family="system-ui, sans-serif" font-size="20">Unpacking a Debian system</text>
+  <rect x="400" y="231" width="18.56" height="26" rx="3" fill="#6fd6a0"/>
+  <text x="440" y="253" fill="#6fd6a0" font-family="system-ui, sans-serif" font-size="24" font-weight="700">1.4× faster</text>
+
+  <text x="40" y="305" fill="#eaf4f8" font-family="system-ui, sans-serif" font-size="20">Writing large files</text>
+  <rect x="400" y="285" width="75.95" height="26" rx="3" fill="#f0a94f"/>
+  <text x="490" y="307" fill="#f0a94f" font-family="system-ui, sans-serif" font-size="24" font-weight="700">3× slower</text>
+
+  <text x="40" y="359" fill="#eaf4f8" font-family="system-ui, sans-serif" font-size="20">Small random writes in big files</text>
+  <rect x="400" y="339" width="330.8" height="26" rx="3" fill="#ff8073"/>
+  <text x="745" y="361" fill="#ff8073" font-family="system-ui, sans-serif" font-size="24" font-weight="700">13× slower</text>
+
+  <text x="40" y="413" fill="#eaf4f8" font-family="system-ui, sans-serif" font-size="20">Deleting many files</text>
+  <rect x="400" y="393" width="37.96" height="26" rx="3" fill="#f0a94f"/>
+  <text x="452" y="415" fill="#f0a94f" font-family="system-ui, sans-serif" font-size="24" font-weight="700">1.5× slower</text>
+
+  <text x="40" y="452" fill="#9db4c2" font-family="system-ui, sans-serif" font-size="15">In a virtual machine. Shorter is better. Rough figures.</text>
+</svg>
