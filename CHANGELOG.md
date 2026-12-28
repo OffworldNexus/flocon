@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (not released yet)
+## 0.2.0 (2026-12-28)
 
 The first packaged version, rewritten from the prototype.
 
