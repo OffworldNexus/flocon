@@ -74,11 +74,14 @@ write to, such as `/run/user/$UID`.
 
 A signal (`SIGINT`, `SIGTERM` or `SIGHUP`) stops Flocon, and it removes the socket when it stops.
 
+Flocon always offers 63 request queues beside the urgent one. The machine's hypervisor sets how many it uses: with
+`num-request-queues` in QEMU, from `1` to `63` (see [virtual machines](virtual-machines.md)). Each queue has a thread of
+its own, so all 64 threads run while a machine is connected, whatever the number the machine uses.
+
 | Argument or option | Default | Meaning |
 | --- | --- | --- |
 | `<IMAGE>` | | The image to serve. It must exist, and no other Flocon process may use it. |
 | `<SOCKET>` | | The Unix socket that the hypervisor connects to. |
-| `--queues` | `4` | Request queues for the guest, from `1` to `63`, beside one for urgent requests. Usually one per virtual CPU. Each queue has a thread of its own. The guest may not use more queues than this. |
 | `--cache` | `48` | Memory for the database pages of the image, in MiB. Same as for `mount`. |
 | `--threads` | `4` | Threads of a pool shared by the queues, from `1` to `64`. A queue thread runs one waiting request itself and passes the others to the pool. Requests that sync data (`fsync`, `fsyncdir` and `syncfs`) always go to the pool. It also sets the number of connections that read the image. |
 

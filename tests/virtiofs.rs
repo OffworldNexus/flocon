@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use flocon::store::{Options, Store};
 use vhost::VhostBackend;
-use vhost::vhost_user::Frontend;
+use vhost::vhost_user::message::VhostUserProtocolFeatures;
+use vhost::vhost_user::{Frontend, VhostUserFrontend};
 
 const FLOCON: &str = env!("CARGO_BIN_EXE_flocon");
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -346,6 +347,109 @@ fn refuses_a_socket_while_a_machine_is_connected() {
     stop(&mut serving);
 }
 
+/// The number of request queues is not an option: the device always offers 63 beside
+/// the urgent one, and the machine sets its own number in QEMU. Flocon must refuse
+/// the old option rather than take it and serve with another count.
+#[test]
+fn has_no_queues_option() {
+    let scratch = scratch();
+    let image = image_in(scratch.path());
+    let socket = scratch.path().join("flocon.sock");
+    let mut serving = {
+        let _forking = forking();
+        Serving(
+            Command::new(FLOCON)
+                .args(["virtiofs", "--queues", "4"])
+                .arg(&image)
+                .arg(&socket)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = serving.0.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() > PATIENCE {
+            panic!("flocon virtiofs accepted --queues, and kept serving");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut stderr = String::new();
+    if let Some(mut pipe) = serving.0.stderr.take() {
+        use std::io::Read;
+        let _ = pipe.read_to_string(&mut stderr);
+    }
+    assert!(!status.success(), "flocon virtiofs accepted --queues");
+    assert!(
+        stderr.contains("--queues"),
+        "refused, but not because of --queues: {stderr}"
+    );
+}
+
+/// The device offers 64 queues: the urgent one and 63 for requests. QEMU asks the
+/// device how many there are, and takes any number up to that for the machine. Each
+/// queue has a thread, and all of them stop with the server.
+#[test]
+fn offers_63_request_queues_beside_the_urgent_one() {
+    let scratch = scratch();
+    let image = image_in(scratch.path());
+    let socket = scratch.path().join("flocon.sock");
+    let mut serving = Serving(spawn(&image, &socket));
+    wait_until_serving(&mut serving, &socket);
+    let mut machine = assert_serves(&socket);
+    let features = machine.get_features().unwrap();
+    machine.set_features(features).unwrap();
+    machine
+        .set_protocol_features(VhostUserProtocolFeatures::MQ)
+        .unwrap();
+    assert_eq!(machine.get_queue_num().unwrap(), 64);
+    stop(&mut serving);
+}
+
+fn descriptors(pid: u32) -> usize {
+    fs::read_dir(format!("/proc/{pid}/fd")).unwrap().count()
+}
+
+/// Each machine gets a daemon of its own in the server, with threads and descriptors
+/// for its queues. A daemon that leaves a descriptor open after the machine has gone
+/// costs the server one more for each machine, and a long-running server runs out.
+/// The count is taken while a machine is connected, when that machine's daemon is the
+/// only one alive: the descriptors of earlier machines must be gone by then.
+#[test]
+fn keeps_its_descriptors_as_machines_come_and_go() {
+    const MACHINES: usize = 20;
+    let scratch = scratch();
+    let image = image_in(scratch.path());
+    let socket = scratch.path().join("flocon.sock");
+    let mut serving = Serving(spawn(&image, &socket));
+    wait_until_serving(&mut serving, &socket);
+    let pid = serving.0.id();
+    let first = {
+        let machine = assert_serves(&socket);
+        let count = descriptors(pid);
+        drop(machine);
+        count
+    };
+    for _ in 0..MACHINES {
+        drop(assert_serves(&socket));
+    }
+    let machine = assert_serves(&socket);
+    let last = descriptors(pid);
+    stop(&mut serving);
+    drop(machine);
+    assert_eq!(
+        last,
+        first,
+        "the server keeps {} descriptors for {MACHINES} machines",
+        last - first
+    );
+}
+
 #[test]
 fn keeps_a_file_that_replaces_the_socket_while_serving() {
     let scratch = scratch();
@@ -372,7 +476,7 @@ fn an_error_exit_keeps_a_file_that_replaced_the_socket() {
     let path = socket.clone();
     let (done, exited) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = done.send(flocon::virtiofs::serve(served, &path, 1, 1));
+        let _ = done.send(flocon::virtiofs::serve(served, &path, 1));
     });
     let start = Instant::now();
     let stream = loop {

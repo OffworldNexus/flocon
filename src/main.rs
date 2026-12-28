@@ -54,9 +54,6 @@ enum Command {
         image: PathBuf,
         /// Unix socket for the hypervisor to connect to
         socket: PathBuf,
-        /// Request queues, usually one per virtual CPU
-        #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=63))]
-        queues: u8,
         #[command(flatten)]
         tuning: Tuning,
     },
@@ -210,7 +207,7 @@ fn mount(image: &Path, mount_point: &Path, background: bool, tuning: &Tuning) ->
 }
 
 /// Serves virtual machines until a signal.
-fn virtiofs(image: &Path, socket: &Path, queues: u8, tuning: &Tuning) -> AnyResult<()> {
+fn virtiofs(image: &Path, socket: &Path, tuning: &Tuning) -> AnyResult<()> {
     // Before the image is opened: the socket path may be the image, reached by another
     // name, and a socket that another process serves is refused without touching the image.
     flocon::virtiofs::check_socket_path(socket)?;
@@ -220,7 +217,7 @@ fn virtiofs(image: &Path, socket: &Path, queues: u8, tuning: &Tuning) -> AnyResu
     let path = socket.to_owned();
     let threads = tuning.threads.into();
     std::thread::spawn(move || {
-        if let Err(e) = flocon::virtiofs::serve(served, &path, queues.into(), threads) {
+        if let Err(e) = flocon::virtiofs::serve(served, &path, threads) {
             error!("{e}");
             std::process::exit(1);
         }
@@ -273,9 +270,8 @@ fn main() -> ExitCode {
         Command::Virtiofs {
             image,
             socket,
-            queues,
             tuning,
-        } => virtiofs(image, socket, *queues, tuning),
+        } => virtiofs(image, socket, tuning),
         Command::Check { image } => check(image),
     };
     match result {
