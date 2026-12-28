@@ -28,7 +28,7 @@ large ones are only orders of magnitude.
 | Session | |
 | --- | --- |
 | Date | 28 December 2026, from 10:03 UTC |
-| Flocon | 0.2.0, release build of commit `07717c7`, which changes no code of the program |
+| Flocon | 0.2.0, release build of commit `07717c7`, the head of `develop` when it was measured |
 | Host | Intel Core i7-8700, 8 CPUs, Linux 6.12.122 (Debian), storage on XFS |
 | Virtual machine | KVM, 2 CPUs, 1280 MiB; QEMU, the daemon and the page cache: 2 CPUs and 3 GiB |
 | Load average | 4.4 to 11.4 at the start of each run, on 8 CPUs: the machine did other work |
@@ -37,10 +37,10 @@ large ones are only orders of magnitude.
 
 The load was busy during these runs: read the ratios as rough, and the ranges as the measure of their noise.
 
-!!! note "An earlier single run"
+## Earlier single run
 
-    Everything from the next heading on comes from an earlier single run, which compared Flocon with a raw disk image
-    as well. It is kept for its detail. The speed picture uses the runs above, not these.
+The sections from here to "Measure it yourself" come from an earlier single run, which compared Flocon with a raw disk
+image as well. They are kept for their detail. The speed picture uses the runs above, not these.
 
 !!! warning "One busy machine, very few runs"
 
@@ -188,7 +188,8 @@ emptied; the run does not show how much.
 
 ## Measure it yourself
 
-These commands repeat each workload three times, more than was done here. You need Docker, `uv`, `/dev/kvm` and about
+These commands repeat each workload three times, as the comparison with virtiofs above did. The earlier single run ran
+most workloads once. You need Docker, `uv`, `/dev/kvm` and about
 30 GB of free disk. The last one runs only the four workloads measured on the host. From the root of the repository:
 
 ```bash

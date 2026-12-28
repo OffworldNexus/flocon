@@ -53,7 +53,7 @@ The commands of this page use `sudo`. In a root shell, or on a system without `s
     sudo pacman -Syu flocon
     ```
 
-The script installs the latest stable release. Updates then come with those of your system.
+The repository holds the stable releases. Updates then come with those of your system.
 
 To see what the script would change without changing anything, run it with `-s -- --dry-run` after `sh`, for example
 `curl -fsSL https://offworld-nexus.app/install.sh | sudo sh -s -- --dry-run`. With `--uninstall` in the same place, it
