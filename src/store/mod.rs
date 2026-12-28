@@ -72,6 +72,9 @@ const WAL_SOFT: i32 = 16 << 10;
 const WAL_HARD: i32 = 64 << 10;
 /// Space left on the host's disk for the log and for deletions to go through.
 const RESERVE: i64 = 64 << 20;
+/// Copies of the log that `close` tries before it fails. Each one waits for the
+/// readers up to the busy timeout, so a stop is bounded by this many of them.
+const CLOSE_COPIES: usize = 2;
 
 /// Resources the store may use.
 #[derive(Clone, Copy, Debug)]
@@ -402,25 +405,82 @@ impl Store {
     }
 
     /// Commits, flushes and folds the log into the image, which is then a single
-    /// file again. Without this call the image is what a crash would leave.
+    /// file again. Without this call the image is what a crash would leave. Fails
+    /// when a reader keeps the log from being folded: the store then refuses every
+    /// change, and the flushed log stays beside the image.
     pub fn close(&self) -> Result<()> {
         self.join_threads();
         let mut w = self.writer()?;
         self.commit(&mut w)?;
         lock(&self.readers).clear();
-        w.conn.execute_batch("pragma synchronous = full;")?;
-        w.conn
-            .query_row("pragma wal_checkpoint(truncate)", [], |_| Ok(()))?;
+        // A reader that still uses the log makes the copy busy: another program
+        // reading the image, or a read in progress. SQLite waits for it up to the
+        // busy timeout of the connections, then returns with pages still in the
+        // log. Readers are Flocon's own and end, so the copy is tried again;
+        // success is reported only once the log is empty.
+        let copied = self.watch((|| -> Result<bool> {
+            w.conn.execute_batch("pragma synchronous = full;")?;
+            for _ in 0..CLOSE_COPIES {
+                let (busy, log, done): (i64, i64, i64) =
+                    w.conn
+                        .query_row("pragma wal_checkpoint(truncate)", [], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                        })?;
+                if busy == 0 && done == log {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })());
+        let folded = match copied {
+            Ok(folded) => folded,
+            Err(e) => {
+                let _ = self.stop_unfolded();
+                return Err(e);
+            }
+        };
+        if !folded {
+            self.stop_unfolded()?;
+            return Err(Error::Image(format!(
+                "cannot fold the log of {} into the image: a reader still uses it",
+                self.path.display()
+            )));
+        }
         // A flush by another thread may fail while this one runs: it does not take
         // the writer lock. The lock on `synced` waits for a flush in progress, and
         // no flush starts once `failed` is set, so the check below sees its outcome.
         let _synced = lock(&self.synced);
         self.running()?;
         self.failed.store(libc::EIO, Ordering::Release);
+        self.wake_readers();
         // The last connection removes the log. Then only, others may come.
         w.conn = Connection::open_in_memory()?;
         lock(&self.image).take();
         Ok(())
+    }
+
+    /// Stops the store after its log could not be folded into the image. After a
+    /// busy copy the log is flushed, so that its commits survive a power cut beside
+    /// the image. After a failed copy it is not: the failure already set `failed`,
+    /// and the flush is refused, so the log stays as the failure left it. Then every
+    /// operation is refused, and the readers waiting for a connection are woken. The
+    /// caller holds the writer lock, so no change is accepted meanwhile.
+    fn stop_unfolded(&self) -> Result<()> {
+        let target = lock(&self.dirty).commits;
+        let flushed = self.flush(target);
+        let _ = self
+            .failed
+            .compare_exchange(0, libc::EIO, Ordering::AcqRel, Ordering::Acquire);
+        self.wake_readers();
+        flushed
+    }
+
+    /// Wakes the readers waiting for a connection, so that they see `failed`. The
+    /// lock on the pool makes the wake-up unmissable: a reader either sees `failed`
+    /// before it waits, or is already waiting when this runs.
+    fn wake_readers(&self) {
+        drop(lock(&self.readers));
+        self.reader_back.notify_all();
     }
 
     /// Ends the background threads and waits for them. They return at once and
@@ -511,10 +571,16 @@ impl Store {
         let conn = {
             let mut pool = lock(&self.readers);
             loop {
+                // Checked before a connection is taken: a stopped store serves nothing, not even from its pool.
+                if let Err(e) = self.running() {
+                    // A waiter refused here takes no connection, so it passes on no
+                    // wake-up: the others would sleep for ever. Wake them all.
+                    self.reader_back.notify_all();
+                    return Err(e);
+                }
                 if let Some(conn) = pool.pop() {
                     break conn;
                 }
-                self.running()?;
                 pool = self
                     .reader_back
                     .wait(pool)
@@ -903,6 +969,162 @@ mod tests {
             assert!(
                 close.join().unwrap().is_err(),
                 "close returned Ok after a flush of its log failed"
+            );
+        });
+    }
+
+    /// A reader that still uses the log keeps its copy busy, so a stop cannot fold
+    /// it. A stop that reports success must have copied every commit into the
+    /// image: one that left them in `<image>-wal` loses them for whoever copies the
+    /// image alone. A stop that fails must refuse every change and wake the readers
+    /// waiting for a connection, and the commits must stay in the log, flushed,
+    /// beside the image.
+    #[test]
+    fn a_stop_that_cannot_fold_the_log_fails_or_leaves_the_image_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image");
+        create(&path, 0o755, 0, 0).unwrap();
+        // One connection: a second reader then waits for it.
+        let options = Options {
+            readers: 1,
+            ..Options::default()
+        };
+        let store = Store::open(&path, options).unwrap();
+        let (inside, entered) = std::sync::mpsc::channel();
+        let (leave, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                store.read(|conn| {
+                    // The snapshot starts with the first statement.
+                    conn.query_row("select count(*) from inode", [], |_| Ok(()))?;
+                    inside.send(()).unwrap();
+                    lock(&released).recv().unwrap();
+                    Ok(())
+                })
+            });
+            entered.recv_timeout(Duration::from_secs(10)).unwrap();
+            let new = New {
+                mode: libc::S_IFREG | 0o644,
+                ..New::default()
+            };
+            store.create(ROOT, b"f", &new).unwrap();
+            // Waits for the only connection, which the first reader holds. Its answer
+            // is awaited before the reader is released: a stop that does not wake it
+            // then shows as a timeout, not as a hang.
+            let (answered, refused) = std::sync::mpsc::channel();
+            let shared = &store;
+            let waiting = s.spawn(move || answered.send(shared.read(|_| Ok(())).is_err()).unwrap());
+            std::thread::sleep(Duration::from_millis(100));
+            let closed = store.close();
+            let refused = refused.recv_timeout(Duration::from_secs(10));
+            leave.send(()).unwrap();
+            reader.join().unwrap().unwrap();
+            waiting.join().unwrap();
+            assert!(
+                refused.is_ok_and(|refused| refused),
+                "a read that waited for a connection was not refused by the stop"
+            );
+            let copies = tempfile::tempdir().unwrap();
+            let copy = copies.path().join("image");
+            std::fs::copy(&path, &copy).unwrap();
+            match closed {
+                Ok(()) => {
+                    let wal =
+                        PathBuf::from(format!("{}-wal", path.canonicalize().unwrap().display()));
+                    let left = wal.metadata().map_or(0, |m| m.len());
+                    assert_eq!(
+                        left, 0,
+                        "close reported success with commits left in the log"
+                    );
+                    let alone = Store::open(&copy, Options::default()).unwrap();
+                    assert!(
+                        alone.lookup(ROOT, b"f").unwrap().is_some(),
+                        "close reported success, but the image alone lacks a commit"
+                    );
+                }
+                Err(_) => {
+                    // Every commit is on the disk: the flush of the stop recorded them all.
+                    assert!(
+                        *lock(&store.synced) == lock(&store.dirty).commits,
+                        "a failed stop did not flush its log"
+                    );
+                    assert!(
+                        store.create(ROOT, b"g", &new).is_err(),
+                        "a change was accepted after a failed stop"
+                    );
+                    std::fs::copy(
+                        format!("{}-wal", path.canonicalize().unwrap().display()),
+                        format!("{}-wal", copy.display()),
+                    )
+                    .unwrap();
+                    let alone = Store::open(&copy, Options::default()).unwrap();
+                    assert!(
+                        alone.lookup(ROOT, b"f").unwrap().is_some(),
+                        "a failed stop left a commit neither in the image nor in its log"
+                    );
+                }
+            }
+        });
+    }
+
+    /// Two reads wait for the only connection, and the store then stops through a
+    /// failed sync, which wakes nobody. The connection comes back: each waiter must
+    /// be refused. A waiter that is refused takes no connection, so it must wake the
+    /// others itself, or they sleep for ever.
+    #[test]
+    fn every_read_waiting_for_a_connection_is_refused_by_a_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image");
+        create(&path, 0o755, 0, 0).unwrap();
+        let options = Options {
+            readers: 1,
+            ..Options::default()
+        };
+        let store = Store::open(&path, options).unwrap();
+        let (inside, entered) = std::sync::mpsc::channel();
+        let (leave, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let (answered, refused) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let holder = s.spawn(|| {
+                store.read(|conn| {
+                    conn.query_row("select count(*) from inode", [], |_| Ok(()))?;
+                    inside.send(()).unwrap();
+                    lock(&released).recv().unwrap();
+                    Ok(())
+                })
+            });
+            entered.recv_timeout(Duration::from_secs(10)).unwrap();
+            let shared = &store;
+            let waiters: Vec<_> = (0..2)
+                .map(|_| {
+                    let answers = &answered;
+                    s.spawn(move || answers.send(shared.read(|_| Ok(())).is_err()).unwrap())
+                })
+                .collect();
+            std::thread::sleep(Duration::from_millis(100));
+            let new = New {
+                mode: libc::S_IFREG | 0o644,
+                ..New::default()
+            };
+            store.create(ROOT, b"f", &new).unwrap();
+            // The flush of this sync fails, and the failure stops the store.
+            store.fail_next_flush(|| {});
+            assert!(store.sync().is_err(), "the hooked sync fails");
+            leave.send(()).unwrap();
+            let results: Vec<_> = (0..2)
+                .map(|_| refused.recv_timeout(Duration::from_secs(10)))
+                .collect();
+            // Only now, so that a waiter left asleep cannot hang the scope.
+            store.wake_readers();
+            holder.join().unwrap().unwrap();
+            for waiter in waiters {
+                waiter.join().unwrap();
+            }
+            assert!(
+                results.iter().all(|r| matches!(r, Ok(true))),
+                "a read waiting for a connection was not refused by the stop: {results:?}"
             );
         });
     }
