@@ -193,20 +193,30 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Test seam: a hook for the next `fdatasync` of one descriptor. The hook runs
-/// inside that call, which then fails with `EIO`. The kernel cannot be made to
-/// fail a flush on demand; the hook can hold a flush, and the lock it has on
-/// `synced`, while a test starts another one.
+/// Test seam: hooks for the next `fdatasync` of given descriptors, one for each
+/// test that arms one; tests run in parallel. A hook runs inside its call, which
+/// then fails with `EIO`. The kernel cannot be made to fail a flush on demand;
+/// the hook can hold a flush, and the lock it has on `synced`, while a test
+/// starts another one.
 #[cfg(test)]
 type SyncHook = (i32, Box<dyn FnOnce() + Send>);
 
 #[cfg(test)]
-static FAIL_NEXT_SYNC: Mutex<Option<SyncHook>> = Mutex::new(None);
+static FAIL_NEXT_SYNC: Mutex<Vec<SyncHook>> = Mutex::new(Vec::new());
 
 fn fdatasync(file: &File) -> Result<()> {
     #[cfg(test)]
     {
-        let armed = lock(&FAIL_NEXT_SYNC).take_if(|(fd, _)| *fd == file.as_raw_fd());
+        let fd = file.as_raw_fd();
+        // Taken out before the hook runs: the hook may hold this flush while
+        // another one takes the same list.
+        let armed = {
+            let mut hooks = lock(&FAIL_NEXT_SYNC);
+            hooks
+                .iter()
+                .position(|(f, _)| *f == fd)
+                .map(|i| hooks.remove(i))
+        };
         if let Some((_, hook)) = armed {
             hook();
             return Err(std::io::Error::from_raw_os_error(libc::EIO).into());
@@ -791,7 +801,7 @@ mod tests {
             paused.send(()).unwrap();
             released.recv().unwrap();
         };
-        *lock(&FAIL_NEXT_SYNC) = Some((store.wal.as_raw_fd(), Box::new(hook)));
+        lock(&FAIL_NEXT_SYNC).push((store.wal.as_raw_fd(), Box::new(hook)));
         std::thread::scope(|s| {
             let first = s.spawn(|| store.flush(target));
             entered.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -837,7 +847,7 @@ mod tests {
         let record = move || {
             *lock(&seen) = std::fs::read_link(format!("/proc/self/fd/{fd}")).ok();
         };
-        *lock(&FAIL_NEXT_SYNC) = Some((fd, Box::new(record)));
+        lock(&FAIL_NEXT_SYNC).push((fd, Box::new(record)));
         assert!(store.flush(target).is_err(), "the hooked sync fails");
         let log = PathBuf::from(format!("{}-wal", image.canonicalize().unwrap().display()));
         assert_eq!(
