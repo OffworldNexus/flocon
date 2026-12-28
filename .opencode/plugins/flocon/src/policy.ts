@@ -17,7 +17,7 @@ import { BASE_BRANCH, CONDUCTOR, FORGE_HOST, PROTECTED_BRANCHES, READERS, WRITER
 import { dispatch, inside, type WorktreeOwner } from "./dispatch.ts"
 import { githubRead, mentionsGh } from "./github.ts"
 import { type ForgeCommand, forgeCommand, judgeWrite, type Target } from "./forge-command.ts"
-import { type Git, isReadOnly, isShellC, parseGit, segments, UNRESOLVED, waits } from "./shell.ts"
+import { type Git, isReadOnly, isShellC, outsideHeavy, parseGit, segments, UNRESOLVED, waits } from "./shell.ts"
 
 export interface Call {
   tool: string
@@ -217,7 +217,8 @@ function role(call: Call, command: string | undefined, forge: ForgeCommand | und
   if (tool === "question") return "Never block on a question. The conductor opens a `human` issue; other roles put the question in their report."
   if (command !== undefined) {
     const parts = segments(command)
-    if (parts.some((s) => HEAVY_CARGO.test(s))) return "This machine is shared: run builds, tests and benchmarks through `bin/heavy`, for example `bin/heavy cargo test`."
+    // A build inside `bin/heavy bash -c '…'` runs under the lock: only what runs outside it is judged here.
+    if (segments(outsideHeavy(command)).some((s) => HEAVY_CARGO.test(s))) return "This machine is shared: run builds, tests and benchmarks through `bin/heavy`, for example `bin/heavy cargo test`."
     if (mentionsGh(command, parts) && !(agent === CONDUCTOR && githubRead(command))) {
       return agent === CONDUCTOR
         ? "GitHub only mirrors this repository. The conductor reads its packaging runs and nothing else: `gh run list -R OffworldNexus/flocon --event push --branch develop --workflow packages.yml`, then `gh run view <id> -R OffworldNexus/flocon` on an id from that list, with no log, no browser and no other option."
