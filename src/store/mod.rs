@@ -32,6 +32,7 @@ use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::ops::Deref;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -248,6 +249,19 @@ fn take(path: &Path, write: bool) -> Result<Locked> {
         } else {
             cannot_open(path, e)
         });
+    }
+    // Each name of the image would keep its own `-wal`. Opened under another name,
+    // the changes a crash left in one log are not seen, and are lost. Read from the
+    // descriptor that holds the lock, so nothing else is opened or closed here.
+    let links = image.metadata().map_err(|e| cannot_open(path, e))?.nlink();
+    if links > 1 {
+        return Err(Error::Image(format!(
+            "{} has {links} hard links. Each name keeps its own -wal file, so the data a crash \
+             left in one of them would be lost under another name. Remove every name except the \
+             one with a non-empty -wal file beside it (if none has one, keep any name), then open \
+             the image by that name.",
+            path.display()
+        )));
     }
     Ok(Locked(image))
 }

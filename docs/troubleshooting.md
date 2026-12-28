@@ -82,6 +82,23 @@ three. Flocon may start, and print this only later.
 Another Flocon process is mounting, serving or checking this image. `pgrep -a flocon` lists them. Unmount or stop that
 one. There is no lock file to delete: the image is free as soon as the process is gone.
 
+### `IMAGE has N hard links. Each name keeps its own -wal file, so the data a crash left in one of them would be lost under another name. ...`
+
+`N` is the number of names. Flocon refuses such an image, in `mount`, `virtiofs` and `check` alike. SQLite keeps the
+`-wal` file beside the name the image was opened by, and the recent changes are in that file. Opened under another name,
+the image would not see them, and could lose them. The image itself is not damaged.
+
+To keep one name, and open the image by it:
+
+1. List the names. They share one inode number: `ls -li IMAGE*` in the directory, or `find DIRECTORY -samefile IMAGE`.
+2. Find the name with a `-wal` file beside it that is not empty: `ls -l IMAGE*`. If no name has one, keep any name.
+3. Remove every other name with `rm`, and no `-wal` file: the image is the same file under the name you keep, so nothing is
+   lost. An empty `-wal` of a removed name may stay.
+4. Mount or check the image by the name you kept.
+
+If two names each have a `-wal` that is not empty, the recent changes may be in both. Copy each image and its `-wal` to a
+safe place before you remove anything, and keep both copies until you know which one is the newer.
+
 ### `IMAGE is not a Flocon image`
 
 The file is something else: check the path. An empty file or another SQLite database gets this message too, and so can a

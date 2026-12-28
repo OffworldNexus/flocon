@@ -197,6 +197,32 @@ fn an_image_has_one_user() {
     close(&image, &open(&image));
 }
 
+/// Each name of an image keeps its own `-wal`. Opened under another name, a crash
+/// that left acknowledged data in one `-wal` would lose it. So an image with more
+/// than one name is refused by every command that opens it, and the message says
+/// why and which name to keep.
+#[test]
+fn a_hard_linked_image_is_refused_under_every_name() {
+    let image = image();
+    close(&image, &open(&image));
+    let other = image.path.with_file_name("other");
+    std::fs::hard_link(&image.path, &other).unwrap();
+    let path = image.path.display().to_string();
+    let message = refused(Store::open(&image.path, Options::default()).map(|_| ()));
+    assert!(
+        message.contains(&path) && message.contains("2 hard links"),
+        "{message}"
+    );
+    assert!(message.contains("-wal"), "{message}");
+    let message = refused(Store::open(&other, Options::default()).map(|_| ()));
+    assert!(message.contains("2 hard links"), "{message}");
+    let message = refused(check(&other));
+    assert!(message.contains("2 hard links"), "{message}");
+    // Once the other name is gone, the image opens again.
+    std::fs::remove_file(&other).unwrap();
+    close(&image, &open(&image));
+}
+
 #[test]
 fn other_files_are_refused() {
     let dir = tempfile::tempdir().unwrap();

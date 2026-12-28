@@ -84,6 +84,9 @@ Stop Flocon and copy the image. While it runs, or after a crash, recent changes 
 which ends in `-wal`. Through a symbolic link, it is beside the file the link leads to, not beside the link. The two go together: **never copy or move one without the other, and never delete it.** After a
 clean stop there is only the image.
 
+An image with a second hard link, under another name, is refused: each name would keep its own `-wal`. See
+[the image is refused](troubleshooting.md#the-image-is-refused).
+
 To back up without stopping, let SQLite do it. It sees everything up to the last second:
 
 ```bash
