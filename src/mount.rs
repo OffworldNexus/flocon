@@ -1,7 +1,9 @@
 //! Mounts an image on this machine.
 
+use std::ffi::OsString;
 use std::io;
-use std::path::Path;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fuse_backend_rs::api::server::Server;
@@ -15,6 +17,48 @@ use crate::store::Store;
 
 fn other(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
+}
+
+/// The name of a mount's source, which the mount table shows, for the image at `image`. The
+/// mount options split at commas, and a conversion to text alters a name that is not UTF-8, so
+/// each byte that is not a letter, a digit, `.`, `_`, `-` or `/` is written as `%` and two hex
+/// digits. `image_of_name` reads the path back, so that `umount` follows the image itself.
+pub(crate) fn name_of_image(image: &Path) -> String {
+    let mut name = String::new();
+    for &byte in image.as_os_str().as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-' | b'/' => {
+                name.push(char::from(byte))
+            }
+            _ => name.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    name
+}
+
+/// The path that `name_of_image` wrote as `name`. A `%` that is not followed by two hex digits
+/// is taken as it is: `name_of_image` never writes one.
+pub(crate) fn image_of_name(name: &[u8]) -> PathBuf {
+    let mut path = Vec::with_capacity(name.len());
+    let mut i = 0;
+    while i < name.len() {
+        let hex = name.get(i + 1..i + 3).and_then(|digits| {
+            let high = (*digits.first()? as char).to_digit(16)?;
+            let low = (*digits.get(1)? as char).to_digit(16)?;
+            Some((high * 16 + low) as u8)
+        });
+        match (name[i], hex) {
+            (b'%', Some(byte)) => {
+                path.push(byte);
+                i += 3;
+            }
+            (byte, _) => {
+                path.push(byte);
+                i += 1;
+            }
+        }
+    }
+    PathBuf::from(OsString::from_vec(path))
 }
 
 /// Whether `program` is found in `PATH`.
@@ -53,8 +97,7 @@ impl Mount {
         mount_point: &Path,
         workers: usize,
     ) -> io::Result<Mount> {
-        // Tools split the name of the device at commas.
-        let name = image.to_string_lossy().replace(',', "_");
+        let name = name_of_image(image);
         let mut session = FuseSession::new(mount_point, &name, "flocon", false).map_err(other)?;
         let root = unsafe { libc::geteuid() } == 0;
         let mut flags = MsFlags::MS_NOATIME;
@@ -87,5 +130,43 @@ impl Mount {
     /// programs that still use it.
     pub fn detach(&self) -> io::Result<()> {
         self.0.session().detach().map_err(other)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    use super::{image_of_name, name_of_image};
+
+    /// The names of the mount table hold no comma, and are ASCII; each one reads back as its
+    /// path, whatever the path holds: commas, percent signs, spaces, backslashes, bytes that are
+    /// not UTF-8.
+    #[test]
+    fn a_name_has_no_comma_and_reads_back_as_the_path() {
+        let paths: [&[u8]; 7] = [
+            b"/d/a,b",
+            b"/d/a_b",
+            b"/d/100%",
+            b"/d/back\\slash",
+            b"/d/sp ace\nnew",
+            "/d/caf\u{e9}".as_bytes(),
+            b"/d/\xff\xfe",
+        ];
+        for bytes in paths {
+            let path = Path::new(OsStr::from_bytes(bytes));
+            let name = name_of_image(path);
+            assert!(name.is_ascii(), "{name}");
+            assert!(!name.contains(','), "{name}");
+            assert_eq!(image_of_name(name.as_bytes()), path, "{name}");
+        }
+    }
+
+    /// A percent sign that is not an escape is taken as it is.
+    #[test]
+    fn a_percent_sign_without_two_hex_digits_is_taken_as_it_is() {
+        assert_eq!(image_of_name(b"/d/a%zz%4"), Path::new("/d/a%zz%4"));
     }
 }

@@ -205,6 +205,11 @@ The Flocon process that served the image was killed, or crashed, so its mount is
 do that with `fusermount3 -u MOUNT_POINT`. Then, if `IMAGE-wal` exists, mount the image again and run `flocon umount`:
 that folds the log into the image.
 
+### `MOUNT_POINT is also mounted at OTHER`
+
+The same filesystem is bound at two places, for instance with `mount --bind`. Unmounting one leaves Flocon serving the other,
+so `flocon umount` refuses to wait for a stop that would not come. Unmount `OTHER` first, then run `flocon umount MOUNT_POINT`.
+
 ### Ctrl+C prints `unmounting`, and Flocon does not stop
 
 The mount is hidden, and Flocon waits for the programs that still use its files. A second Ctrl+C stops at once, with

@@ -94,9 +94,14 @@ write.
 
 ## Backups
 
-Unmount with `flocon umount MOUNT_POINT`, then copy the image. The command returns 0 only once the image is complete and
-no process holds it. `umount` and `fusermount3 -u` return before Flocon has finished writing, so they cannot tell you that.
-Any user who mounted can run it, with or without `--daemonize` and systemd.
+For an image that is mounted, unmount with `flocon umount MOUNT_POINT`, then copy the image. The command returns 0 only once
+the image is complete and no process holds it. `umount` and `fusermount3 -u` return before Flocon has finished writing, so
+they cannot tell you that. Any user who mounted can run it, with or without `--daemonize` and systemd.
+
+An image served by `flocon virtiofs` has no mount, so `flocon umount` does not apply. Stop that process with Ctrl+C or
+`SIGTERM`, and wait for it to exit. Its last line says `stopped cleanly`, or `stop failed` with the reason and the name of
+the log. Copy the image only after `stopped cleanly`, and then only with a log that is empty or absent: a `stop failed`
+leaves the log with the recent changes, and the image is then not whole.
 
 While a mount runs, or after a crash, recent changes are in a second file next to the image,
 which ends in `-wal`. Through a symbolic link, it is beside the file the link leads to, not beside the link. The two go together: **never copy or move one without the other, and never delete it.** After a

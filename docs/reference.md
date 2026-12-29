@@ -118,6 +118,12 @@ Otherwise it exits with `1`, and prints why:
 - No Flocon process serves the image: its process was killed, and left the mount behind. The command does not remove
   such a mount. Remove it with `fusermount3 -u MOUNT_POINT`, then mount the image again, and run `flocon umount`.
 
+- The same filesystem is also bound at another place. Its daemon would keep serving it there, so the command refuses it,
+  and names that place: unmount it there first.
+
+It works on mounts only. An image served by [`flocon virtiofs`](#virtiofs) is stopped by its own process: see
+[backups](durability.md#backups).
+
 A user who mounted an image can unmount it with this command, as with `fusermount3`. Root unmounts directly. It works the
 same with or without `--daemonize` and systemd.
 
