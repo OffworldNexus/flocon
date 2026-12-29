@@ -23,7 +23,7 @@ use super::{ROOT, vfs};
 const APPLICATION_ID: i64 = 0x464c_434e;
 /// Bumped whenever an older Flocon could misread the image. Images of another
 /// format are refused: there is no migration.
-const FORMAT: i64 = 4;
+const FORMAT: i64 = 5;
 pub const PAGE_SIZE: i64 = 4096;
 
 /// The model. Times are nanoseconds since 1970, in `datetime` columns as the model
@@ -32,10 +32,10 @@ pub const PAGE_SIZE: i64 = 4096;
 /// - `inode.id` is the file's number. A new file takes the row ID SQLite gives it.
 /// - A file is erased when no `link` names it any more and nobody uses it. A file
 ///   removed while in use has no `link` row, and its data stays until then.
-/// - `block` rows are the pieces of 64 KiB of a file: `first_byte` and `last_byte`
-///   are the range a piece covers, and its `data` may be shorter than the range,
-///   what is missing reads as zeros. A `null` `data` is zeros too. A missing piece
-///   is a hole.
+/// - `block` rows are the ranges of a file that were written, cut above 1 MiB:
+///   `first_byte` and `last_byte` are the range a block covers, and its `data` is
+///   exactly that range. The blocks of a file never overlap. A `null` `data` is
+///   zeros. A range with no block is a hole.
 const SCHEMA: &str = "
 -- Main inode table to store file/directory metadata
 create table inode (

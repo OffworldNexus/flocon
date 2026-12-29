@@ -20,20 +20,21 @@ It is a normal SQLite database, with the tables of its model, which the engine i
 | --- | --- |
 | `inode` | One row per file: its number, type, mode, owner, size and times. |
 | `link` | One row per name: the directory, the name, the inode it leads to. A file without a name has none. |
-| `block` | The data, by pieces of 64 KiB: the bytes a piece covers, and its data. |
+| `block` | The data, by ranges as they were written: the bytes a block covers, and its data. |
 | `xattr` | Extended attributes, ACLs included. |
 
 A file's number is the row ID of its `inode`, so it has no limit of Flocon's own, and a new file takes the number SQLite
 gives it. The number of links of a file and the parent of a directory are the rows of `link` that name it. The bytes a
 file holds are the data of its `block` rows, and the column `inode.allocated` holds their sum.
 
-A block is one piece of 64 KiB of a file, at the position its `first_byte` gives. Its data may be shorter than the piece:
-what is missing at its end reads as zeros, so a small file takes little space. A missing block is a hole. Erasing a
-file deletes its blocks in batches, then its row, and the foreign keys delete its names and attributes with it. A directory
+A write is one block of its own, covering exactly the bytes it wrote, and a write above 1 MiB is cut into blocks of 1 MiB.
+Blocks of a file never overlap: a later write, a hole or a truncation that covers part of a block trims it, or splits it
+in two. A missing block is a hole, which reads as zeros. Erasing a file deletes its blocks in batches of at most 8 MiB,
+then its row, and the foreign keys delete its names and attributes with it. A directory
 that still holds names is never erased, since its names would go with it, and the names of its files with them: `flocon
-check` reports a directory that holds names and has none.
+check` reports a directory that holds names and has none. `flocon check` also reports blocks that overlap.
 
-The image has format 4. An image of any other format, such as those of Flocon 0.2.0 or of format 3, is refused: there is no migration.
+The image has format 5. An image of any other format, such as those of Flocon 0.2.0 or of format 4, is refused: there is no migration.
 
 ## Writing
 

@@ -4,12 +4,14 @@
 
 - **The owner's data model:** the image holds the tables `inode`, `link`, `block` and `xattr` of the model the storage
   engine had before its rewrite, with foreign keys and cascading deletes. Two things differ from that model: the
-  duplicate block index is gone, and the table `inode` has the column `allocated` (see image format 4).
+  duplicate block index is gone, and the table `inode` has the column `allocated` (see image format 5).
+- **Blocks as they were written:** a write is one block of its own, covering exactly its bytes, cut only above 1 MiB, as
+  in the engine before the rewrite. Overlapping blocks are trimmed or split, and `flocon check` reports blocks that overlap.
 - **No limit on the number of files:** a file's number is the row ID of its inode, 64 bits, instead of 32 bits of chunk
   ids. The reuse of freed numbers is gone: SQLite gives the number after the highest one in use.
-- **Image format 4:** an image of 0.2.0 is refused, and there is no migration: make the image again. The table `inode`
-  has the column `allocated`, the bytes its blocks hold. Each change of the blocks changes it in the same transaction,
-  and `flocon check` reports a file where it differs from the blocks.
+- **Image format 5:** an image of 0.2.0 or of format 4 is refused, and there is no migration: make the image again. The
+  table `inode` has the column `allocated`, the bytes its blocks hold. Each change of the blocks changes it in the same
+  transaction, and `flocon check` reports a file where it differs from the blocks.
 - **Logging:** messages go to standard error in a terminal, to the journal (or to syslog where there is no journal) with
   their priority under systemd and with `--daemonize`, and to the file of the global `--log-file PATH` option in any
   mode. `flocon mount --daemonize` now refuses to start when there is no journal and no syslog, unless `--log-file` is given:

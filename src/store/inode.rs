@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::error::{Result, refuse};
-use super::{Counts, Ino, ROOT, Store, Tx, acl, data, xattr};
+use super::{Counts, Ino, MAX_SIZE, ROOT, Store, Tx, acl, data, xattr};
 
 /// Times are nanoseconds since 1970.
 pub fn now() -> i64 {
@@ -279,37 +279,45 @@ impl Store {
 
     /// Applies the changes of one `chmod`, `chown`, `truncate` or `utimens`.
     pub fn setattr(&self, ino: Ino, c: &Changes) -> Result<Inode> {
-        self.mutate(0, |tx: &Tx<'_>| {
-            let mut inode = Inode::load_row(tx.conn, ino)?;
-            let now = now();
-            if let Some(size) = c.size {
-                if inode.is_dir() {
-                    return refuse(libc::EISDIR);
+        // A truncation cuts the block that holds the new end, and rewrites what is left
+        // of it: that needs room, as a write does. The blocks it removes whole need none.
+        self.mutate_with(
+            |conn| match c.size {
+                Some(size) => data::cut_bytes(conn, ino, size, MAX_SIZE),
+                None => Ok(0),
+            },
+            |tx: &Tx<'_>| {
+                let mut inode = Inode::load_row(tx.conn, ino)?;
+                let now = now();
+                if let Some(size) = c.size {
+                    if inode.is_dir() {
+                        return refuse(libc::EISDIR);
+                    }
+                    if !inode.is_file() {
+                        return refuse(libc::EINVAL);
+                    }
+                    data::resize(tx.conn, &mut inode, size)?;
+                    inode.mtime = now;
                 }
-                if !inode.is_file() {
-                    return refuse(libc::EINVAL);
+                if c.uid.is_some() || c.gid.is_some() || c.size.is_some() {
+                    let owner = c.uid.is_some() || c.gid.is_some();
+                    inode.drop_privileges(tx.conn, owner || c.drop_suid)?;
                 }
-                data::resize(tx.conn, &mut inode, size)?;
-                inode.mtime = now;
-            }
-            if c.uid.is_some() || c.gid.is_some() || c.size.is_some() {
-                let owner = c.uid.is_some() || c.gid.is_some();
-                inode.drop_privileges(tx.conn, owner || c.drop_suid)?;
-            }
-            inode.uid = c.uid.unwrap_or(inode.uid);
-            inode.gid = c.gid.unwrap_or(inode.gid);
-            if let Some(mode) = c.mode {
-                inode.mode = inode.kind() | (mode & 0o7777);
-                if let Some(raw) = xattr::load(tx.conn, ino, acl::ACCESS)? {
-                    let acl = acl::Acl::parse(&raw)?.with_mode(inode.mode);
-                    xattr::store(tx.conn, ino, acl::ACCESS, &acl.to_bytes())?;
+                inode.uid = c.uid.unwrap_or(inode.uid);
+                inode.gid = c.gid.unwrap_or(inode.gid);
+                if let Some(mode) = c.mode {
+                    inode.mode = inode.kind() | (mode & 0o7777);
+                    if let Some(raw) = xattr::load(tx.conn, ino, acl::ACCESS)? {
+                        let acl = acl::Acl::parse(&raw)?.with_mode(inode.mode);
+                        xattr::store(tx.conn, ino, acl::ACCESS, &acl.to_bytes())?;
+                    }
                 }
-            }
-            inode.atime = c.atime.unwrap_or(inode.atime);
-            inode.mtime = c.mtime.unwrap_or(inode.mtime);
-            inode.ctime = c.ctime.unwrap_or(now);
-            inode.save(tx)?;
-            Inode::load(tx.conn, ino, &tx.counts())
-        })
+                inode.atime = c.atime.unwrap_or(inode.atime);
+                inode.mtime = c.mtime.unwrap_or(inode.mtime);
+                inode.ctime = c.ctime.unwrap_or(now);
+                inode.save(tx)?;
+                Inode::load(tx.conn, ino, &tx.counts())
+            },
+        )
     }
 }

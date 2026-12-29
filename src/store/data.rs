@@ -1,42 +1,29 @@
 //! The content of files.
 //!
-//! See `schema` for the blocks. A file is cut in pieces of `CHUNK` bytes. The piece
-//! at index `i` is the block whose `first_byte` is `i * CHUNK`, and whose `last_byte`
-//! is the last byte of that piece. Its data may be shorter than the piece, and what
-//! is missing reads as zeros. The invariant to keep in mind: nothing lies past the
-//! end of the file, neither a block entirely past it nor data past its size.
-//! Growing a file is then only a matter of changing its size.
+//! See `schema` for the blocks. A write is stored as it came: one block whose
+//! `first_byte` and `last_byte` are the range it covers, cut only above
+//! `BLOCK_SIZE`, as the engine before the rewrite stored it. Blocks of one file never
+//! overlap: a change that covers part of a block trims it, and one that lies inside
+//! a block splits it in two. The data of a block is exactly its range, or null, which
+//! is zeros. A range with no block is a hole. Nothing lies past the end of the file:
+//! no block reaches past `size`, so growing a file is only a matter of changing its
+//! size. No block is longer than `BLOCK_SIZE`, so a block that covers a byte starts
+//! at most `BLOCK_SIZE - 1` bytes before it: every search looks that far back, and no
+//! further. A block that starts before byte 0 is damage, and a search never returns it.
 
 use rusqlite::blob::Blob;
-use rusqlite::{Connection, MAIN_DB, OptionalExtension, params};
+use rusqlite::{Connection, MAIN_DB, params};
 
 use super::error::{Error, Result, refuse};
 use super::inode::{Inode, now};
-use super::{CHUNK, Ino, MAX_SIZE, Store};
+use super::{BLOCK_SIZE, Ino, MAX_SIZE, Store};
 
-const CHUNK64: u64 = CHUNK as u64;
-/// Largest piece copied at once by `copy`.
-const COPY: usize = 1 << 20;
-/// The index of the last piece a file can have.
-const LAST: u64 = MAX_SIZE / CHUNK64 - 1;
-
-/// Where the piece at `index` starts.
-fn start(index: u64) -> i64 {
-    (index * CHUNK64) as i64
-}
-
-/// The block of the piece at `index`, and its length: zero when its data is null.
-fn find(conn: &Connection, ino: Ino, index: u64) -> Result<Option<(i64, usize)>> {
-    let found = conn
-        .prepare_cached(
-            "select id, ifnull(length(data), 0) from block where inode_id = ? and first_byte = ?",
-        )?
-        .query_row(params![ino as i64, start(index)], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as usize))
-        })
-        .optional()?;
-    Ok(found)
-}
+/// Blocks erased in one transaction at most, and the bytes they hold at most. A block
+/// longer than the bytes left in the batch waits for the next one, unless it is the
+/// first: then it is erased alone. Other operations wait for the transaction, and the
+/// bytes bound what it writes to the log: 128 blocks of 64 KiB held 8 MiB.
+pub(super) const ERASE_BLOCKS: i64 = 128;
+pub(super) const ERASE_BYTES: i64 = 8 << 20;
 
 /// Adds `delta` bytes to the allocation in the row of `ino`, and returns the new
 /// allocation. A row that would go negative is damage: the blocks hold fewer bytes
@@ -66,63 +53,45 @@ fn held(conn: &Connection, inode: &mut Inode, delta: i64) -> Result<()> {
     Ok(())
 }
 
-/// Stores the data of a piece: in its block when it has one, with the length it
-/// had (`row`), in a new block otherwise. Returns how many bytes the piece holds
-/// more than before.
-fn store(
-    conn: &Connection,
-    ino: Ino,
-    index: u64,
-    row: Option<(i64, usize)>,
-    data: &[u8],
-) -> Result<i64> {
-    let before = match row {
-        Some((row, len)) => {
-            conn.prepare_cached("update block set data = ? where id = ?")?
-                .execute(params![data, row])?;
-            len
-        }
-        None => {
-            conn.prepare_cached(
-                "insert into block (inode_id, first_byte, last_byte, data) values (?, ?, ?, ?)",
-            )?
-            .execute(params![
-                ino as i64,
-                start(index),
-                start(index) + CHUNK as i64 - 1,
-                data
-            ])?;
-            0
-        }
-    };
-    Ok(data.len() as i64 - before as i64)
-}
-
-fn open_blob(conn: &Connection, row: i64, read_only: bool) -> rusqlite::Result<Blob<'_>> {
-    conn.blob_open(MAIN_DB, "block", "data", row, read_only)
-}
-
-/// Calls `f` with the row, the index and the length of the data of each piece of
-/// `ino` from index `first` to `last`, in order, until `f` returns false.
+/// Calls `f` with the row, the first and the last byte, and the bytes held, of each
+/// block of `ino` that overlaps `from..to`, in order, until `f` returns false.
 fn scan(
     conn: &Connection,
     ino: Ino,
-    first: u64,
-    last: u64,
-    mut f: impl FnMut(i64, u64, usize) -> Result<bool>,
+    from: u64,
+    to: u64,
+    mut f: impl FnMut(i64, u64, u64, usize) -> Result<bool>,
 ) -> Result<()> {
+    if from >= to {
+        return Ok(());
+    }
+    // A block that covers `from` starts at most `BLOCK_SIZE - 1` bytes before it, so the
+    // window starts there. The window never reaches below byte 0: a block that starts
+    // before it is damage, and is not returned.
+    let window = from.saturating_sub(BLOCK_SIZE as u64 - 1);
     let mut query = conn.prepare_cached(
-        "select id, first_byte, ifnull(length(data), 0) from block \
-         where inode_id = ? and first_byte between ? and ? order by first_byte",
+        "select id, first_byte, last_byte, ifnull(length(data), 0) from block \
+         where inode_id = ? and first_byte between ? and ? and last_byte >= ? \
+         order by first_byte",
     )?;
-    let mut rows = query.query(params![ino as i64, start(first), start(last)])?;
+    let mut rows = query.query(params![
+        ino as i64,
+        window as i64,
+        (to - 1) as i64,
+        from as i64
+    ])?;
     while let Some(row) = rows.next()? {
-        let at = row.get::<_, i64>(1)? as u64 / CHUNK64;
-        if !f(row.get(0)?, at, row.get::<_, i64>(2)? as usize)? {
+        let first = row.get::<_, i64>(1)? as u64;
+        let last = row.get::<_, i64>(2)? as u64;
+        if !f(row.get(0)?, first, last, row.get::<_, i64>(3)? as usize)? {
             break;
         }
     }
     Ok(())
+}
+
+fn open_blob(conn: &Connection, row: i64, read_only: bool) -> rusqlite::Result<Blob<'_>> {
+    conn.blob_open(MAIN_DB, "block", "data", row, read_only)
 }
 
 /// Fills `buf`, which must be zeroed and lie within the file, from `offset`.
@@ -132,150 +101,123 @@ fn read(conn: &Connection, ino: Ino, offset: u64, buf: &mut [u8]) -> Result<()> 
     }
     let end = offset + buf.len() as u64;
     let mut blob: Option<Blob<'_>> = None;
-    scan(
-        conn,
-        ino,
-        offset / CHUNK64,
-        (end - 1) / CHUNK64,
-        |row, index, len| {
-            if len == 0 {
-                return Ok(true);
+    scan(conn, ino, offset, end, |row, first, _, len| {
+        if len == 0 {
+            return Ok(true);
+        }
+        let blob = match &mut blob {
+            Some(blob) => {
+                blob.reopen(row)?;
+                blob
             }
-            let blob = match &mut blob {
-                Some(blob) => {
-                    blob.reopen(row)?;
-                    blob
-                }
-                none => none.insert(open_blob(conn, row, true)?),
-            };
-            let piece = index * CHUNK64;
-            let from = piece.max(offset);
-            let to = (piece + len as u64).min(end);
-            if from < to {
-                let target = &mut buf[(from - offset) as usize..(to - offset) as usize];
-                blob.read_at_exact(target, (from - piece) as usize)?;
-            }
-            Ok(true)
-        },
-    )
+            none => none.insert(open_blob(conn, row, true)?),
+        };
+        let from = first.max(offset);
+        let to = (first + len as u64).min(end);
+        if from < to {
+            let target = &mut buf[(from - offset) as usize..(to - offset) as usize];
+            blob.read_at_exact(target, (from - first) as usize)?;
+        }
+        Ok(true)
+    })
 }
 
-/// Writes at `offset` and updates the size. The caller checks the limits and
-/// saves the inode.
-pub fn write(conn: &Connection, inode: &mut Inode, offset: u64, mut data: &[u8]) -> Result<()> {
-    let ino = inode.ino;
-    let known = inode.size.div_ceil(CHUNK64);
-    let end = offset + data.len() as u64;
-    let mut at = offset;
-    while !data.is_empty() {
-        let index = at / CHUNK64;
-        let from = (at % CHUNK64) as usize;
-        let (part, rest) = data.split_at(data.len().min(CHUNK - from));
-        let to = from + part.len();
-        // Nothing lies past the end, so a piece past the old end has no block.
-        let old = if index < known {
-            find(conn, ino, index)?
-        } else {
-            None
-        };
-        let delta = match old {
-            None if from == 0 => store(conn, ino, index, None, part)?,
-            None => {
-                let mut whole = vec![0; to];
-                whole[from..].copy_from_slice(part);
-                store(conn, ino, index, None, &whole)?
-            }
-            Some((row, len)) if from == 0 && to >= len => {
-                store(conn, ino, index, Some((row, len)), part)?
-            }
-            Some((row, len)) if to <= len => {
-                open_blob(conn, row, false)?.write_all_at(part, from)?;
+/// Bytes of the blocks that a write of `from..to` cuts. A block the write covers in
+/// part is rewritten in what is left of it, which needs room; a block it covers
+/// whole is removed, and needs none.
+pub(super) fn cut_bytes(conn: &Connection, ino: Ino, from: u64, to: u64) -> Result<u64> {
+    let mut bytes = 0;
+    scan(conn, ino, from, to, |_, first, last, len| {
+        if first < from || last >= to {
+            bytes += len as u64;
+        }
+        Ok(true)
+    })?;
+    Ok(bytes)
+}
+
+/// Takes the bytes `from..to` away from the blocks of `inode`: a block they cover is
+/// removed, a block they cut is trimmed, and a block they lie inside is split in two.
+/// The bytes held change in the row and in `inode`, in the same transaction.
+fn carve(conn: &Connection, inode: &mut Inode, from: u64, to: u64) -> Result<()> {
+    let mut found = Vec::new();
+    scan(conn, inode.ino, from, to, |row, first, last, len| {
+        found.push((row, first, last, len));
+        Ok(true)
+    })?;
+    let mut delta = 0i64;
+    for (row, first, last, len) in found {
+        let keeps_start = first < from;
+        let keeps_end = last >= to;
+        let now = match (keeps_start, keeps_end) {
+            (false, false) => {
+                conn.prepare_cached("delete from block where id = ?")?
+                    .execute([row])?;
                 0
             }
-            Some((row, len)) => {
-                // The piece grows, and most likely not for the last time: take
-                // some advance, so that a file made of many small appends is not
-                // rewritten each time.
-                let grown = to.next_power_of_two().clamp(4096, CHUNK);
-                let mut whole = vec![0; grown];
-                if len > 0 {
-                    open_blob(conn, row, true)?.read_at_exact(&mut whole[..len], 0)?;
-                }
-                whole[from..to].copy_from_slice(part);
-                store(conn, ino, index, Some((row, len)), &whole)?
+            (true, false) => trim_end(conn, row, first, from)?,
+            (false, true) => conn
+                .prepare_cached(
+                    "update block set first_byte = ?, data = substr(data, ?) where id = ? \
+                     returning ifnull(length(data), 0)",
+                )?
+                .query_row(params![to as i64, (to - first + 1) as i64, row], |r| {
+                    r.get::<_, i64>(0)
+                })?,
+            (true, true) => {
+                // The part after `to` is copied into a block of its own before the
+                // block is cut, so that the copy reads the bytes as they were.
+                let after = conn
+                    .prepare_cached(
+                        "insert into block (inode_id, first_byte, last_byte, data) \
+                         select inode_id, ?, last_byte, substr(data, ?) from block where id = ? \
+                         returning ifnull(length(data), 0)",
+                    )?
+                    .query_row(params![to as i64, (to - first + 1) as i64, row], |r| {
+                        r.get::<_, i64>(0)
+                    })?;
+                trim_end(conn, row, first, from)? + after
             }
         };
-        held(conn, inode, delta)?;
-        at += part.len() as u64;
-        data = rest;
+        delta += now - len as i64;
     }
-    inode.size = inode.size.max(end);
-    Ok(())
+    held(conn, inode, delta)
 }
 
-/// Removes the pieces from `first` to `last`, included.
-fn remove(conn: &Connection, inode: &mut Inode, first: u64, last: u64) -> Result<()> {
-    let bytes: i64 = conn
+/// Keeps the bytes of a block that lie before `from`, and returns how many they are.
+fn trim_end(conn: &Connection, row: i64, first: u64, from: u64) -> Result<i64> {
+    Ok(conn
         .prepare_cached(
-            "select ifnull(sum(length(data)), 0) from block where inode_id = ? and first_byte between ? and ?",
+            "update block set last_byte = ?, data = substr(data, 1, ?) where id = ? \
+             returning ifnull(length(data), 0)",
         )?
         .query_row(
-            params![inode.ino as i64, start(first), start(last)],
+            params![(from - 1) as i64, (from - first) as i64, row],
             |r| r.get(0),
-        )?;
-    conn.prepare_cached("delete from block where inode_id = ? and first_byte between ? and ?")?
-        .execute(params![inode.ino as i64, start(first), start(last)])?;
-    held(conn, inode, -bytes)
+        )?)
 }
 
-/// Zeroes bytes `from..to` of one piece, and gives back what space it can.
-fn clear(conn: &Connection, inode: &mut Inode, index: u64, from: usize, to: usize) -> Result<()> {
-    let Some((row, len)) = find(conn, inode.ino, index)? else {
-        return Ok(());
-    };
-    if from >= len {
-        return Ok(());
+/// Writes at `offset` and updates the size. The blocks it covers are cut, and it is
+/// stored in blocks of at most `BLOCK_SIZE`. The caller checks the limits and saves the
+/// inode.
+pub fn write(conn: &Connection, inode: &mut Inode, offset: u64, data: &[u8]) -> Result<()> {
+    let mut at = offset;
+    for part in data.chunks(BLOCK_SIZE) {
+        let end = at + part.len() as u64;
+        carve(conn, inode, at, end)?;
+        let len: i64 = conn
+            .prepare_cached(
+                "insert into block (inode_id, first_byte, last_byte, data) values (?, ?, ?, ?) \
+                 returning ifnull(length(data), 0)",
+            )?
+            .query_row(
+                params![inode.ino as i64, at as i64, (end - 1) as i64, part],
+                |r| r.get(0),
+            )?;
+        held(conn, inode, len)?;
+        at = end;
     }
-    if to < len {
-        // The length does not change: the bytes are zeroed in place.
-        open_blob(conn, row, false)?.write_all_at(&vec![0; to - from], from)?;
-    } else if from == 0 {
-        remove(conn, inode, index, index)?;
-    } else {
-        conn.prepare_cached("update block set data = substr(data, 1, ?) where id = ?")?
-            .execute(params![from as i64, row])?;
-        held(conn, inode, from as i64 - len as i64)?;
-    }
-    Ok(())
-}
-
-/// Makes a hole.
-fn punch(conn: &Connection, inode: &mut Inode, from: u64, to: u64) -> Result<()> {
-    // Nothing exists past the end, not even the rest of the last piece.
-    let to = if to >= inode.size {
-        inode.size.next_multiple_of(CHUNK64)
-    } else {
-        to
-    };
-    if from >= to {
-        return Ok(());
-    }
-    let (first, start) = (from / CHUNK64, (from % CHUNK64) as usize);
-    let (last, end) = (to / CHUNK64, (to % CHUNK64) as usize);
-    if first == last {
-        return clear(conn, inode, first, start, end);
-    }
-    let mut whole = first;
-    if start > 0 {
-        clear(conn, inode, first, start, CHUNK)?;
-        whole += 1;
-    }
-    if whole < last {
-        remove(conn, inode, whole, last - 1)?;
-    }
-    if end > 0 {
-        clear(conn, inode, last, 0, end)?;
-    }
+    inode.size = inode.size.max(offset + data.len() as u64);
     Ok(())
 }
 
@@ -285,28 +227,32 @@ pub fn resize(conn: &Connection, inode: &mut Inode, size: u64) -> Result<()> {
         return refuse(libc::EFBIG);
     }
     if size < inode.size {
-        punch(conn, inode, size, inode.size)?;
+        carve(conn, inode, size, MAX_SIZE)?;
     }
     inode.size = size;
     Ok(())
 }
 
-/// Erases up to `limit` blocks of a file, and returns how many it erased. The bytes
-/// they held leave the row of the file, in the same transaction.
-pub(super) fn erase(conn: &Connection, ino: Ino, limit: i64) -> Result<usize> {
-    let (erased, bytes) = {
-        let mut query = conn.prepare_cached(
-            "delete from block where id in (select id from block where inode_id = ? limit ?) \
-             returning ifnull(length(data), 0)",
-        )?;
-        let mut rows = query.query(params![ino as i64, limit])?;
-        let (mut erased, mut bytes) = (0, 0i64);
-        while let Some(row) = rows.next()? {
-            erased += 1;
-            bytes += row.get::<_, i64>(0)?;
+/// Erases one batch of the blocks of a file without a name, see `ERASE_BLOCKS` and
+/// `ERASE_BYTES`. Returns true when blocks may be left. The bytes they held leave the
+/// row of the file, in the same transaction.
+pub(super) fn erase(conn: &Connection, ino: Ino) -> Result<bool> {
+    let batch: Vec<(i64, i64)> = conn
+        .prepare_cached("select id, ifnull(length(data), 0) from block where inode_id = ? limit ?")?
+        .query_map(params![ino as i64, ERASE_BLOCKS], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let (mut erased, mut bytes) = (0usize, 0i64);
+    for &(row, len) in &batch {
+        if erased > 0 && bytes + len > ERASE_BYTES {
+            break;
         }
-        (erased, bytes)
-    };
+        conn.prepare_cached("delete from block where id = ?")?
+            .execute([row])?;
+        erased += 1;
+        bytes += len;
+    }
     if bytes != 0 {
         // The row goes away with its file, once its last block is erased. A damaged
         // value must not stop the erasure: the file would be queued again at every
@@ -314,7 +260,7 @@ pub(super) fn erase(conn: &Connection, ino: Ino, limit: i64) -> Result<usize> {
         conn.prepare_cached("update inode set allocated = max(allocated - ?, 0) where id = ?")?
             .execute(params![bytes, ino as i64])?;
     }
-    Ok(erased)
+    Ok(erased < batch.len() || batch.len() as i64 == ERASE_BLOCKS)
 }
 
 /// The whole content of a small file, such as the target of a symlink.
@@ -368,22 +314,28 @@ impl Store {
         {
             return refuse(libc::EFBIG);
         }
-        self.mutate(data.len() as u64, |tx| {
-            let mut inode = load_file(tx.conn, ino)?;
-            write(tx.conn, &mut inode, offset, data)?;
-            inode.drop_privileges(tx.conn, drop_suid)?;
-            inode.mtime = now();
-            inode.ctime = inode.mtime;
-            inode.save(tx)
-        })
+        let end = offset + data.len() as u64;
+        // The room is reserved for what is stored and for the blocks the write cuts,
+        // which are rewritten: they are counted under the writer's lock.
+        self.mutate_with(
+            |conn| Ok(data.len() as u64 + cut_bytes(conn, ino, offset, end)?),
+            |tx| {
+                let mut inode = load_file(tx.conn, ino)?;
+                write(tx.conn, &mut inode, offset, data)?;
+                inode.drop_privileges(tx.conn, drop_suid)?;
+                inode.mtime = now();
+                inode.ctime = inode.mtime;
+                inode.save(tx)
+            },
+        )
     }
 
-    /// Extends, punches or zeroes a range. Does not reserve space.
+    /// Extends, punches or zeroes a range. A punch or a zeroing reserves the room
+    /// for the blocks it cuts, which are rewritten; extending reserves none.
     pub fn fallocate(&self, ino: Ino, mode: i32, offset: u64, len: u64) -> Result<()> {
         let keep = mode & libc::FALLOC_FL_KEEP_SIZE != 0;
         let zero = match mode & !libc::FALLOC_FL_KEEP_SIZE {
-            // Space is not set aside: rewriting a piece needs new space in the
-            // log anyway, so no reservation would hold.
+            // Extending a file rewrites no block, so it needs no room.
             0 => false,
             libc::FALLOC_FL_PUNCH_HOLE if keep => true,
             libc::FALLOC_FL_ZERO_RANGE => true,
@@ -395,19 +347,27 @@ impl Store {
         let Some(end) = offset.checked_add(len).filter(|&end| end <= MAX_SIZE) else {
             return refuse(libc::EFBIG);
         };
-        self.mutate(0, |tx| {
-            let mut inode = load_file(tx.conn, ino)?;
-            if zero {
-                punch(tx.conn, &mut inode, offset, end)?;
-            }
-            if !keep {
-                inode.size = inode.size.max(end);
-            }
-            inode.drop_privileges(tx.conn, true)?;
-            inode.mtime = now();
-            inode.ctime = inode.mtime;
-            inode.save(tx)
-        })
+        // A block the range covers in part is rewritten in what is left of it, and
+        // that needs room, as a write does; a block the range covers whole needs none.
+        self.mutate_with(
+            |conn| match zero {
+                true => cut_bytes(conn, ino, offset, end),
+                false => Ok(0),
+            },
+            |tx| {
+                let mut inode = load_file(tx.conn, ino)?;
+                if zero {
+                    carve(tx.conn, &mut inode, offset, end)?;
+                }
+                if !keep {
+                    inode.size = inode.size.max(end);
+                }
+                inode.drop_privileges(tx.conn, true)?;
+                inode.mtime = now();
+                inode.ctime = inode.mtime;
+                inode.save(tx)
+            },
+        )
     }
 
     /// Finds the next data or hole. The end of the file is a hole.
@@ -417,27 +377,28 @@ impl Store {
             if offset >= inode.size {
                 return refuse(libc::ENXIO);
             }
-            let index = offset / CHUNK64;
             if what == Seek::Data {
+                // The first block that ends after `offset` holds the next data.
                 let mut found = None;
-                scan(conn, ino, index, LAST, |_, at, _| {
-                    found = Some(at);
+                scan(conn, ino, offset, MAX_SIZE, |_, first, _, _| {
+                    found = Some(first.max(offset));
                     Ok(false)
                 })?;
                 return match found {
-                    Some(found) => Ok(offset.max(found * CHUNK64)),
+                    Some(found) => Ok(found),
                     None => refuse(libc::ENXIO),
                 };
             }
-            let mut end = index;
-            scan(conn, ino, index, LAST, |_, at, _| {
-                if at != end {
+            // A hole starts where the blocks from `offset` on stop being contiguous.
+            let mut end = offset;
+            scan(conn, ino, offset, MAX_SIZE, |_, first, last, _| {
+                if first > end {
                     return Ok(false);
                 }
-                end += 1;
+                end = end.max(last + 1);
                 Ok(true)
             })?;
-            Ok((end * CHUNK64).max(offset).min(inode.size))
+            Ok(end.min(inode.size))
         })
     }
 
@@ -449,7 +410,12 @@ impl Store {
         let mut buf = Vec::new();
         let mut copied = 0;
         while copied < len {
-            self.read_file(from, at, (len - copied).min(COPY as u64) as usize, &mut buf)?;
+            self.read_file(
+                from,
+                at,
+                (len - copied).min(BLOCK_SIZE as u64) as usize,
+                &mut buf,
+            )?;
             if buf.is_empty() {
                 break;
             }

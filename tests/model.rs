@@ -12,7 +12,10 @@ use flocon::store::{
 };
 use proptest::prelude::*;
 
-const CHUNK: u64 = store::CHUNK as u64;
+/// A unit of the offsets below: not a size of the store, only a spacing of places.
+const CHUNK: u64 = 64 * 1024;
+/// The block size: writes around it are cut, and blocks end and start around it.
+const BLOCK: u64 = store::BLOCK_SIZE as u64;
 
 #[derive(Clone, Debug)]
 enum Op {
@@ -38,11 +41,23 @@ enum Op {
 /// Positions around the places where something changes.
 fn offset() -> impl Strategy<Value = u64> {
     let edge = (0..5u64, -3..4i64).prop_map(|(c, d)| (c * CHUNK).saturating_add_signed(d));
-    prop_oneof![3 => edge, 2 => 0..5 * CHUNK, 2 => 0..5000u64, 1 => (0..80u64).prop_map(|p| p * 4096)]
+    let block = (0..3u64, -3..4i64).prop_map(|(c, d)| (c * BLOCK).saturating_add_signed(d));
+    prop_oneof![
+        3 => edge,
+        2 => block,
+        2 => 0..5 * CHUNK,
+        2 => 0..5000u64,
+        1 => (0..80u64).prop_map(|p| p * 4096)
+    ]
 }
 
 fn length() -> impl Strategy<Value = usize> {
-    prop_oneof![4 => 1..300usize, 2 => (1..33usize).prop_map(|p| p * 4096), 1 => 1..200_000usize]
+    prop_oneof![
+        4 => 1..300usize,
+        2 => (1..33usize).prop_map(|p| p * 4096),
+        1 => 1..200_000usize,
+        1 => (BLOCK as usize - 100)..=(BLOCK as usize + 100),
+    ]
 }
 
 fn op() -> impl Strategy<Value = Op> {

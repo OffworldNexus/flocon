@@ -654,6 +654,129 @@ fn refused_write_leaves_the_store_running() {
     });
 }
 
+/// A cut of a block rewrites what is left of it, and needs room for that as a write
+/// does. On a disk with less room than the cut needs, the truncation is refused with
+/// "No space left on device", the store keeps answering, and nothing is changed. Without
+/// the room checked, the rewrite fails in the middle of the transaction, and the store
+/// stops with it.
+#[test]
+#[ignore = "needs a user namespace and a small disk: run by tests/conformance/run"]
+fn a_cut_that_needs_room_is_refused_on_a_full_disk() {
+    on_small_disk("a_cut_that_needs_room_is_refused_on_a_full_disk", |dir| {
+        let image = dir.join("image");
+        store::create(&image, 0o755, 0, 0).unwrap();
+        let new = New {
+            mode: libc::S_IFREG | 0o644,
+            ..New::default()
+        };
+        let ino = {
+            let store = Store::open(&image, Options::default()).unwrap();
+            let ino = store.create(ROOT, b"f", &new).unwrap().ino;
+            store
+                .write_file(ino, 0, &vec![7; store::BLOCK_SIZE], false)
+                .expect("one block fits");
+            store.sync().expect("the block is synced");
+            store.close().unwrap();
+            ino
+        };
+        // Less room than the cut of that block needs, and less than Flocon keeps back.
+        fill(dir, 1 << 20);
+        let store = Store::open(&image, Options::default()).unwrap();
+        let cut = store
+            .setattr(
+                ino,
+                &store::Changes {
+                    size: Some(1),
+                    ..store::Changes::default()
+                },
+            )
+            .map_err(io::Error::from);
+        println!("store: cut {cut:?}");
+        assert_eq!(
+            errno(&cut),
+            Some(libc::ENOSPC),
+            "a cut that needs room was not refused"
+        );
+        assert_eq!(
+            store.getattr(ino).expect("the store still answers").size,
+            store::BLOCK_SIZE as u64,
+            "a refused cut changed the file"
+        );
+        store.close().expect("the store closes after the refusal");
+    });
+}
+
+/// A hole in the middle of a block, or a zeroed range there, rewrites what is left of
+/// the block, as a truncation does: on a disk without the room, it is refused with
+/// "No space left on device" and the file is unchanged.
+#[test]
+#[ignore = "needs a user namespace and a small disk: run by tests/conformance/run"]
+fn a_hole_that_needs_room_is_refused_on_a_full_disk() {
+    on_small_disk("a_hole_that_needs_room_is_refused_on_a_full_disk", |dir| {
+        let image = dir.join("image");
+        store::create(&image, 0o755, 0, 0).unwrap();
+        let new = New {
+            mode: libc::S_IFREG | 0o644,
+            ..New::default()
+        };
+        let ino = {
+            let store = Store::open(&image, Options::default()).unwrap();
+            let ino = store.create(ROOT, b"f", &new).unwrap().ino;
+            store
+                .write_file(ino, 0, &vec![7; store::BLOCK_SIZE], false)
+                .expect("one block fits");
+            store.sync().expect("the block is synced");
+            store.close().unwrap();
+            ino
+        };
+        fill(dir, 1 << 20);
+        let store = Store::open(&image, Options::default()).unwrap();
+        let punch = store
+            .fallocate(
+                ino,
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                100,
+                1,
+            )
+            .map_err(io::Error::from);
+        println!("store: punch {punch:?}");
+        assert_eq!(
+            errno(&punch),
+            Some(libc::ENOSPC),
+            "a hole that needs room was not refused"
+        );
+        let zero = store
+            .fallocate(ino, libc::FALLOC_FL_ZERO_RANGE, 200, 1)
+            .map_err(io::Error::from);
+        println!("store: zero range {zero:?}");
+        assert_eq!(
+            errno(&zero),
+            Some(libc::ENOSPC),
+            "a zeroed range that needs room was not refused"
+        );
+        let attr = store.getattr(ino).expect("the store still answers");
+        assert_eq!(
+            attr.size,
+            store::BLOCK_SIZE as u64,
+            "a refused hole changed the size"
+        );
+        assert_eq!(
+            attr.alloc,
+            store::BLOCK_SIZE as u64,
+            "a refused hole changed the bytes held"
+        );
+        let mut buf = Vec::new();
+        store
+            .read_file(ino, 0, store::BLOCK_SIZE, &mut buf)
+            .expect("the file is read");
+        assert!(
+            buf.iter().all(|&b| b == 7),
+            "a refused hole changed the data"
+        );
+        store.close().expect("the store closes after the refusals");
+    });
+}
+
 /// Synced data, then a clean stop and a fresh daemon, and only then the disk fills
 /// up to `RESERVE + SMALL_ROOM`: 128 KiB is left for Flocon beyond what it keeps
 /// back. The stop empties the log, so filling the disk before it would leave more

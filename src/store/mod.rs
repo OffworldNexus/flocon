@@ -56,11 +56,12 @@ use dir::Entry;
 pub type Ino = u64;
 
 pub const ROOT: Ino = 1;
-/// Files are cut in pieces of this size, each a `block` of the database.
-pub const CHUNK: usize = 64 * 1024;
-/// The largest size of a file: 2^31 pieces, 128 TiB. It is a limit of its own,
-/// which the number of a file does not share.
-pub const MAX_SIZE: u64 = (CHUNK as u64) << 31;
+/// The largest block of a file: a write above it is cut into blocks of this size, and
+/// a block is never longer. As in the engine before the rewrite (`block_size`).
+pub const BLOCK_SIZE: usize = 1 << 20;
+/// The largest size of a file: 128 TiB, as it was when files were cut in pieces of
+/// 64 KiB. It is a limit of its own, which the number of a file does not share.
+pub const MAX_SIZE: u64 = 1 << 47;
 
 /// A name, bound as the `text` the model declares. The bytes go to SQLite as they
 /// are: SQLite does not check text that is bound this way, so a name need not be
@@ -87,6 +88,8 @@ const WAL_SOFT: i32 = 16 << 10;
 const WAL_HARD: i32 = 64 << 10;
 /// Space left on the host's disk for the log and for deletions to go through.
 const RESERVE: i64 = 64 << 20;
+/// Room kept for the rows and pages that a write adds beyond its data.
+const SLACK: i64 = 64 << 10;
 /// Copies of the log that `close` tries before it fails. Each one waits for the
 /// readers up to the busy timeout, so a stop is bounded by this many of them.
 const CLOSE_COPIES: usize = 2;
@@ -779,7 +782,18 @@ impl Store {
     /// Applies a change. `f` must refuse before it modifies anything: nothing is
     /// rolled back when it returns an errno. `bytes` is how much it will store.
     fn mutate<T>(&self, bytes: u64, f: impl FnOnce(&Tx<'_>) -> Result<T>) -> Result<T> {
+        self.mutate_with(|_| Ok(bytes), f)
+    }
+
+    /// Same, where the bytes are counted by `bytes` from the connection of the writer,
+    /// under its lock: they depend on the blocks as they are at that moment.
+    fn mutate_with<T>(
+        &self,
+        bytes: impl FnOnce(&Connection) -> Result<u64>,
+        f: impl FnOnce(&Tx<'_>) -> Result<T>,
+    ) -> Result<T> {
         let mut w = self.writer()?;
+        let bytes = self.watch(bytes(&w.conn))?;
         if bytes > 0 {
             self.reserve(&mut w, bytes)?;
         }
@@ -926,8 +940,9 @@ impl Store {
     /// by the host, and nothing is subtracted for it. Without that, a transaction
     /// could take up to `COMMIT_BYTES` more than the disk has.
     fn reserve(&self, w: &mut Writer, bytes: u64) -> Result<()> {
-        // Data is written to the log, then to the image.
-        let need = 2 * bytes as i64 + (CHUNK as i64);
+        // Data is written to the log, then to the image. `bytes` holds what the change
+        // stores and what it rewrites of the blocks it cuts.
+        let need = 2 * bytes as i64 + SLACK;
         if self.space.fetch_sub(need, Ordering::Relaxed) >= need {
             return Ok(());
         }
@@ -1431,8 +1446,8 @@ mod tests {
         };
         let ino = store.create(ROOT, b"f", &file).unwrap().ino;
         store.hold(ino);
-        // 1024 full blocks, and one batch of the erasure takes 128 of them.
-        let size = 1024 * CHUNK as u64;
+        // 64 full blocks, and one batch of the erasure takes at most ERASE_BYTES of them.
+        let size = 64 * BLOCK_SIZE as u64;
         store
             .write_file(ino, 0, &vec![7; size as usize], false)
             .unwrap();
@@ -1443,8 +1458,43 @@ mod tests {
         assert_eq!(store.getattr(ino).unwrap().alloc, size);
         assert!(!store.erase_some(ino).unwrap(), "erased in one batch");
         store.sync().unwrap();
-        assert_eq!(store.getattr(ino).unwrap().alloc, size - 128 * CHUNK as u64);
+        assert_eq!(
+            store.getattr(ino).unwrap().alloc,
+            size - data::ERASE_BYTES as u64
+        );
         store.release([(ino, 1)]);
+    }
+
+    /// A batch of an erasure takes at most 128 blocks, however small they are: the rest
+    /// of the file waits for the next batch, and its bytes stay allocated until then.
+    #[test]
+    fn an_erasure_batch_takes_at_most_128_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image");
+        create(&path, 0o755, 0, 0).unwrap();
+        let store = Store::open(&path, Options::default()).unwrap();
+        store.join_threads();
+        let file = New {
+            mode: libc::S_IFREG | 0o644,
+            ..New::default()
+        };
+        let ino = store.create(ROOT, b"f", &file).unwrap().ino;
+        store.hold(ino);
+        // 200 blocks of 1 KiB, each apart from the next: none is merged with another.
+        for i in 0..200u64 {
+            store.write_file(ino, i * 4096, &[7; 1024], false).unwrap();
+        }
+        store.sync().unwrap();
+        store.unlink(ROOT, b"f").unwrap();
+        store.sync().unwrap();
+        assert_eq!(store.getattr(ino).unwrap().alloc, 200 * 1024);
+        assert!(!store.erase_some(ino).unwrap(), "erased in one batch");
+        store.sync().unwrap();
+        assert_eq!(store.getattr(ino).unwrap().alloc, (200 - 128) * 1024);
+        assert!(store.erase_some(ino).unwrap(), "the rest is not erased");
+        assert!(!store.exists(ino).unwrap());
+        store.release([(ino, 1)]);
+        store.close().unwrap();
     }
 
     /// The number of an erased file goes to the next file, and a second queue entry

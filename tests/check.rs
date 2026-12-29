@@ -61,7 +61,7 @@ fn killed_while_writing() {
     // The row counts the bytes of the block, as the product does: the one problem
     // left is that the block lies past the end.
     conn.execute(
-        "insert into block (inode_id, first_byte, last_byte, data) values (?, 0, 65535, zeroblob(5))",
+        "insert into block (inode_id, first_byte, last_byte, data) values (?, 0, 4, zeroblob(5))",
         [ROOT as i64],
     )
     .unwrap();
@@ -216,6 +216,78 @@ fn check_changes_neither_the_image_nor_the_wal() {
         "the image changed"
     );
     assert_eq!(std::fs::read(&wal).unwrap(), wal_before, "the -wal changed");
+}
+
+/// The blocks of a file never overlap. A block that overlaps another is reported,
+/// even when the rows are written by something other than the store.
+#[test]
+fn overlapping_blocks_are_reported() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let path = dir.path().join("image");
+    store::create(&path, 0o755, 0, 0).unwrap();
+    let s = Store::open(&path, Options::default()).unwrap();
+    let file = store::New {
+        mode: libc::S_IFREG | 0o644,
+        ..store::New::default()
+    };
+    let ino = s.create(ROOT, b"f", &file).unwrap().ino;
+    s.write_file(ino, 0, &[1; 1000], false).unwrap();
+    s.close().unwrap();
+    assert_eq!(check(&path).unwrap(), Vec::<String>::new());
+
+    // The bytes 500 to 999 are held twice: the row and the size agree with the blocks.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute(
+        "insert into block (inode_id, first_byte, last_byte, data) values (?, 500, 1499, zeroblob(1000))",
+        [ino as i64],
+    )
+    .unwrap();
+    conn.execute(
+        "update inode set allocated = allocated + 1000, size = 1500 where id = ?",
+        [ino as i64],
+    )
+    .unwrap();
+    drop(conn);
+    let problems = check(&path).unwrap();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("overlap") && problems[0].contains(&format!("inode {ino}")),
+        "{problems:?}"
+    );
+}
+
+/// A block lies within the file, from byte 0: one that starts before it is reported.
+#[test]
+fn a_block_before_byte_zero_is_reported() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let path = dir.path().join("image");
+    store::create(&path, 0o755, 0, 0).unwrap();
+    let s = Store::open(&path, Options::default()).unwrap();
+    let file = store::New {
+        mode: libc::S_IFREG | 0o644,
+        ..store::New::default()
+    };
+    let ino = s.create(ROOT, b"f", &file).unwrap().ino;
+    s.write_file(ino, 0, &[1; 10], false).unwrap();
+    s.close().unwrap();
+    assert_eq!(check(&path).unwrap(), Vec::<String>::new());
+
+    // Bytes -5 to 4: ten bytes, held and counted, but before the start of the file.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute("delete from block where inode_id = ?", [ino as i64])
+        .unwrap();
+    conn.execute(
+        "insert into block (inode_id, first_byte, last_byte, data) values (?, -5, 4, zeroblob(10))",
+        [ino as i64],
+    )
+    .unwrap();
+    drop(conn);
+    let problems = check(&path).unwrap();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("before byte 0") && problems[0].contains(&format!("inode {ino}")),
+        "{problems:?}"
+    );
 }
 
 /// A file's row holds the bytes its blocks hold, and `check` compares the two: a
