@@ -143,6 +143,9 @@ impl Inode {
     pub(super) fn insert(&self, tx: &Tx<'_>) -> Result<Ino> {
         debug_assert_eq!(self.ino, 0);
         let ino = self.insert_row(tx.conn)?;
+        tx.store
+            .files
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tx.touch(ino);
         Ok(ino)
     }

@@ -131,9 +131,13 @@ impl Store {
                 return Ok(false);
             }
             // The cascading deletes of the model take the attributes with the row.
-            tx.conn
+            let removed = tx
+                .conn
                 .prepare_cached("delete from inode where id = ?")?
                 .execute([ino as i64])?;
+            tx.store
+                .files
+                .fetch_sub(removed as i64, std::sync::atomic::Ordering::Relaxed);
             tx.touch(ino);
             // Still under the writer lock: the number is free from now on, and no
             // entry may refer to it any more.

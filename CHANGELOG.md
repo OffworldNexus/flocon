@@ -5,6 +5,8 @@
 - **The owner's data model:** the image holds the tables `inode`, `link`, `block` and `xattr` of the model the storage
   engine had before its rewrite, with foreign keys and cascading deletes. Two things differ from that model: the
   duplicate block index is gone, and the table `inode` has the column `allocated` (see image format 4).
+- **`df -i` tells the truth:** it counts the files of the image and the numbers left for new ones, instead of 4 billion
+  (`u32::MAX`). Space still limits the files: `df` shows that as before.
 - **No limit on the number of files:** a file's number is the row ID of its inode, 64 bits, instead of 32 bits of chunk
   ids. The reuse of freed numbers is gone: SQLite gives the number after the highest one in use.
 - **Image format 4:** an image of 0.2.0 is refused, and there is no migration: make the image again. The table `inode`

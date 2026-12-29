@@ -1549,6 +1549,48 @@ fn a_restarted_system_log_still_gets_the_stop_line() {
     assert!(text.starts_with("<30>flocon["), "{text}");
 }
 
+/// What `df -i` shows on a mount, as the kernel passes the answer of `statfs` on: the
+/// files in use are the root and the files made, and the numbers left are those above
+/// the highest one in use (see `statfs_counts_the_files_and_the_numbers_left`).
+#[test]
+#[ignore = "needs a user namespace, a mount and /dev/fuse: run by tests/conformance/run"]
+fn df_counts_the_files_of_the_image() {
+    on_small_disk("df_counts_the_files_of_the_image", |dir| {
+        let mount = Mount::new(dir);
+        let top = i64::MAX as u64;
+        let before = statvfs(&mount.mnt);
+        assert_eq!(
+            before.f_files - before.f_ffree,
+            1,
+            "only the root is in use"
+        );
+        assert_eq!(before.f_files, top);
+        fs::write(mount.mnt.join("a"), b"a").unwrap();
+        fs::write(mount.mnt.join("b"), b"b").unwrap();
+        let after = statvfs(&mount.mnt);
+        assert_eq!(
+            after.f_files - after.f_ffree,
+            3,
+            "the root and two files are in use"
+        );
+        assert_eq!(after.f_files, top);
+        mount.check();
+    });
+}
+
+/// `statvfs` of a path, as `df` asks for it.
+fn statvfs(p: &Path) -> libc::statvfs64 {
+    let c = std::ffi::CString::new(path(p)).unwrap();
+    let mut st: libc::statvfs64 = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe { libc::statvfs64(c.as_ptr(), &mut st) },
+        0,
+        "statvfs {}",
+        path(p)
+    );
+    st
+}
+
 /// Whether `mnt` is in the mount table of this process. A mount whose daemon is dead cannot be
 /// canonicalized, so its name is taken as it is given then.
 fn mounted_at(mnt: &Path) -> bool {
