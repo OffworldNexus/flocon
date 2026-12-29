@@ -337,3 +337,29 @@ fn under_systemd_messages_go_to_the_journal_and_not_to_standard_error() {
         String::from_utf8_lossy(&written)
     );
 }
+
+/// A mount that cannot start does not tell its service manager that it is ready. A missing mount
+/// point fails the start before anything is mounted, and nothing is sent to `NOTIFY_SOCKET`.
+#[test]
+fn a_mount_that_cannot_start_does_not_say_it_is_ready() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let image = dir.path().join("disk.flocon");
+    flocon::store::create(&image, 0o755, 0, 0).unwrap();
+    let notify_path = dir.path().join("notify");
+    let notify = std::os::unix::net::UnixDatagram::bind(&notify_path).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_flocon"))
+        .env("NOTIFY_SOCKET", &notify_path)
+        .arg("mount")
+        .arg(&image)
+        .arg(dir.path().join("missing"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "mount succeeded: {stderr}");
+    notify.set_nonblocking(true).unwrap();
+    let mut buf = [0u8; 1024];
+    assert!(
+        notify.recv(&mut buf).is_err(),
+        "the mount said it was ready although its start failed"
+    );
+}

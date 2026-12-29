@@ -2138,3 +2138,118 @@ fn a_dead_daemon_and_an_empty_log_are_not_complete() {
         "the log is not empty, or not there"
     );
 }
+
+/// The program that a mount of a user who is not root runs: the real `fusermount3`, behind a
+/// wrapper that writes whether `NOTIFY_SOCKET` reached it, and then runs the real one.
+fn fusermount_that_records_the_notification(bin: &Path, seen: &Path) {
+    let real = std::env::var_os("PATH")
+        .and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join("fusermount3"))
+                .find(|candidate| candidate.is_file())
+        })
+        .expect("fusermount3 is needed");
+    fs::create_dir(bin).unwrap();
+    let wrapper = bin.join("fusermount3");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\necho \"${{NOTIFY_SOCKET-absent}}\" >> '{}'\nexec '{}' \"$@\"\n",
+            seen.display(),
+            real.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A foreground mount says it is ready once the filesystem is mounted, and not before: the
+/// message arrives, and the mount point is a mount then. The message does not reach `fusermount3`,
+/// which the mount runs. `umount` stops the mount, and the process ends cleanly.
+#[test]
+#[ignore = "needs /dev/fuse, fusermount3 and the right to mount: run by tests/conformance/run"]
+fn a_mount_says_it_is_ready_once_mounted_and_fusermount_does_not_get_the_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let user = mounting_user();
+    let give = |p: &Path| {
+        if let Some(uid) = user {
+            std::os::unix::fs::chown(p, Some(uid), Some(uid)).unwrap();
+        }
+    };
+    give(dir.path());
+    let image = dir.path().join("image");
+    let mnt = dir.path().join("mnt");
+    fs::create_dir(&mnt).unwrap();
+    give(&mnt);
+    let out = flocon_as(user, &["mkfs", path(&image)]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _leftovers = Leftovers {
+        mnt: mnt.clone(),
+        image: image.clone(),
+    };
+    let bin = dir.path().join("bin");
+    let seen = dir.path().join("fusermount.seen");
+    fusermount_that_records_the_notification(&bin, &seen);
+    give(&bin);
+    give(&bin.join("fusermount3"));
+    let notify_path = dir.path().join("notify");
+    let notify = std::os::unix::net::UnixDatagram::bind(&notify_path).unwrap();
+    give(&notify_path);
+    notify
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let search = std::env::var("PATH").unwrap_or_default();
+    let mut command = Command::new(flocon_bin());
+    command
+        .arg("mount")
+        .arg(&image)
+        .arg(&mnt)
+        .env("NOTIFY_SOCKET", &notify_path)
+        .env("PATH", format!("{}:{search}", bin.display()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(File::create(dir.path().join("flocon.err")).unwrap());
+    if let Some(uid) = user {
+        command.uid(uid).gid(uid);
+    }
+    let child = command.spawn().unwrap();
+    let mut mounting = ForegroundMount(
+        child,
+        Leftovers {
+            mnt: mnt.clone(),
+            image: image.clone(),
+        },
+    );
+    let mut buf = [0u8; 256];
+    let n = notify
+        .recv(&mut buf)
+        .unwrap_or_else(|e| panic!("the mount did not say it is ready: {e}"));
+    assert_eq!(&buf[..n], b"READY=1");
+    // The mount table, not a stat of the mount point: a mount of another user without `allow_other`
+    // refuses the stat even to root.
+    assert!(
+        mounted_at(&mnt),
+        "the mount said it was ready before it was mounted"
+    );
+    let fusermount = fs::read_to_string(&seen)
+        .expect("the mount did not go through fusermount3, so the test proves nothing");
+    assert_eq!(
+        fusermount.trim(),
+        "absent",
+        "fusermount3 got the notification socket"
+    );
+    let out = flocon_as(user, &["umount", path(&mnt)]);
+    report(&out);
+    assert!(
+        out.status.success(),
+        "the user could not umount: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (status, _) = wait_for_stop(&mut mounting);
+    assert!(status.success(), "the mount did not stop cleanly: {status}");
+}
