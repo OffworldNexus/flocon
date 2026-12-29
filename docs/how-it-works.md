@@ -29,7 +29,10 @@ file holds are the data of its `block` rows, and the column `inode.allocated` ho
 
 A write is one block of its own, covering exactly the bytes it wrote, and a write above 1 MiB is cut into blocks of 1 MiB.
 Blocks of a file never overlap: a later write, a hole or a truncation that covers part of a block trims it, or splits it
-in two. A missing block is a hole, which reads as zeros. Erasing a file deletes its blocks in batches of at most 8 MiB,
+in two. A write over bytes that blocks already hold, lying end to end with data and not zeros, is an overwrite: it changes
+those bytes where they lie, as develop did, and adds, cuts or trims no block. The bytes held do not change either, so the
+column `inode.allocated` stays as it was. A write that reaches past those blocks, or into zeros, is cut as above. A missing
+block is a hole, which reads as zeros. Erasing a file deletes its blocks in batches of at most 8 MiB,
 then its row, and the foreign keys delete its names and attributes with it. A directory
 that still holds names is never erased, since its names would go with it, and the names of its files with them: `flocon
 check` reports a directory that holds names and has none. `flocon check` also reports blocks that overlap.
@@ -85,7 +88,8 @@ The memory figures are estimates: they are not measured.
 
 `inode.allocated` is the number of bytes the blocks of a file hold: the sum of the lengths of its `block` rows. It is a
 column of the image, so `stat` reads it without adding up the blocks. Each change of the blocks changes it in the same
-transaction: a write, a truncation, a hole, a copy, and each batch of an erasure. `flocon check` compares it with the
+transaction: a write that adds or cuts a block (an overwrite in place does not change it), a truncation, a hole, a copy, and
+each batch of an erasure. `flocon check` compares it with the
 sum of the lengths of the blocks, and reports a file where they differ. A change that would make the column negative
 is damage: the store stops after it, as after an error of the database, and the change is not committed. An erasure is
 the exception: its file's row goes away with the file, so the column saturates at zero and the erasure never stops the

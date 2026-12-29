@@ -363,6 +363,42 @@ fn a_write_that_overlaps_nothing_is_one_block_of_its_range() {
     );
 }
 
+/// A write over bytes that blocks already hold changes them where they lie: no block is
+/// added, cut or trimmed, and the bytes held do not change. Two blocks in a row are one
+/// run of data, and a write over both is in place too.
+#[test]
+fn an_overwrite_of_block_data_changes_the_bytes_in_place() {
+    let image = image();
+    let store = open(&image);
+    let ino = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
+    store.write_file(ino, 0, &[1; 1000], false).unwrap();
+    store.write_file(ino, 1000, &[2; 1000], false).unwrap();
+    close(&image, &store);
+    let before = blocks(&image, ino);
+    assert_eq!(before, [(0, 999, Some(1000)), (1000, 1999, Some(1000))]);
+    let store = open(&image);
+    let held = store.getattr(ino).unwrap().alloc;
+    store.write_file(ino, 900, &[3; 200], false).unwrap(); // across both blocks
+    store.write_file(ino, 150, &[4; 50], false).unwrap(); // inside one block
+    let after = store.getattr(ino).unwrap().alloc;
+    let mut buf = Vec::new();
+    store.read_file(ino, 0, 2000, &mut buf).unwrap();
+    close(&image, &store);
+    assert_eq!(
+        blocks(&image, ino),
+        before,
+        "an overwrite changed the blocks"
+    );
+    assert_eq!(after, held, "an overwrite changed the bytes held");
+    let mut expected = [vec![1u8; 1000], vec![2u8; 1000]].concat();
+    expected[150..200].fill(4);
+    expected[900..1100].fill(3);
+    assert!(
+        buf == expected,
+        "the overwrites did not land where they were written"
+    );
+}
+
 /// Overlapping writes, truncations and holes leave no block that overlaps another, and
 /// the file holds the bytes that the same changes give to a plain array.
 #[test]

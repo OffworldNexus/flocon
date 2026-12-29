@@ -794,6 +794,56 @@ fn a_cut_that_needs_room_is_refused_on_a_full_disk() {
     });
 }
 
+/// An overwrite of bytes that a block already holds changes them where they lie, and
+/// needs only the room for the bytes it stores: a block is not cut. On a disk with that
+/// room and not the room for a cut of a whole block, it is written.
+#[test]
+#[ignore = "needs a user namespace and a small disk: run by tests/conformance/run"]
+fn an_overwrite_in_place_needs_no_room_for_a_cut_on_a_full_disk() {
+    on_small_disk(
+        "an_overwrite_in_place_needs_no_room_for_a_cut_on_a_full_disk",
+        |dir| {
+            let image = dir.join("image");
+            store::create(&image, 0o755, 0, 0).unwrap();
+            let new = New {
+                mode: libc::S_IFREG | 0o644,
+                ..New::default()
+            };
+            let ino = {
+                let store = Store::open(&image, Options::default()).unwrap();
+                let ino = store.create(ROOT, b"f", &new).unwrap().ino;
+                store
+                    .write_file(ino, 0, &vec![7; store::BLOCK_SIZE], false)
+                    .expect("one block fits");
+                store.sync().expect("the block is synced");
+                store.close().unwrap();
+                ino
+            };
+            // Room for a 4 KiB write, and less than a cut of the block needs.
+            fill(dir, RESERVE + SMALL_ROOM);
+            let store = Store::open(&image, Options::default()).unwrap();
+            let over = store
+                .write_file(ino, 100, &[9; 4096], false)
+                .map_err(io::Error::from);
+            println!("store: overwrite {over:?}");
+            assert!(over.is_ok(), "an overwrite in place was refused: {over:?}");
+            let mut buf = Vec::new();
+            store
+                .read_file(ino, 0, store::BLOCK_SIZE, &mut buf)
+                .expect("the file is read");
+            assert!(
+                buf[100..4196].iter().all(|&b| b == 9),
+                "the overwrite did not land"
+            );
+            assert!(
+                buf[..100].iter().chain(&buf[4196..]).all(|&b| b == 7),
+                "bytes outside the overwrite changed"
+            );
+            store.close().expect("the store closes after the overwrite");
+        },
+    );
+}
+
 /// A hole in the middle of a block, or a zeroed range there, rewrites what is left of
 /// the block, as a truncation does: on a disk without the room, it is refused with
 /// "No space left on device" and the file is unchanged.

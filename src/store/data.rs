@@ -2,10 +2,14 @@
 //!
 //! See `schema` for the blocks. A write is stored as it came: one block whose
 //! `first_byte` and `last_byte` are the range it covers, cut only above
-//! `BLOCK_SIZE`, as the engine before the rewrite stored it. Blocks of one file never
-//! overlap: a change that covers part of a block trims it, and one that lies inside
-//! a block splits it in two. The data of a block is exactly its range, or null, which
-//! is zeros. A range with no block is a hole. Nothing lies past the end of the file:
+//! `BLOCK_SIZE`, as the engine before the rewrite stored it. A write over bytes that
+//! blocks already hold, in one run of data, changes those bytes where they lie: as
+//! develop did with `write_all_at`, no block is added, cut or trimmed, and the bytes
+//! held do not change. Blocks of one file never overlap: a change that covers part of
+//! a block trims it, and one that lies inside a block splits it in two. The data of a
+//! block is exactly its range, or null, which is zeros: zeros are not overwritten in
+//! place, they are cut like any other change. A range with no block is a hole. Nothing
+//! lies past the end of the file:
 //! no block reaches past `size`, so growing a file is only a matter of changing its
 //! size. No block is longer than `BLOCK_SIZE`, so a block that covers a byte starts
 //! at most `BLOCK_SIZE - 1` bytes before it: every search looks that far back, and no
@@ -136,6 +140,42 @@ pub(super) fn cut_bytes(conn: &Connection, ino: Ino, from: u64, to: u64) -> Resu
     Ok(bytes)
 }
 
+/// The blocks that hold all of `from..to`, in order, as (row, first byte, last byte),
+/// when they hold data and lie end to end: then a write changes their bytes where they
+/// lie. None otherwise, and the write is cut as any other change: a byte with no block,
+/// a block of zeros, and blocks that overlap are not overwritten in place.
+fn covering(
+    conn: &Connection,
+    ino: Ino,
+    from: u64,
+    to: u64,
+) -> Result<Option<Vec<(i64, u64, u64)>>> {
+    let mut found = Vec::new();
+    scan(conn, ino, from, to, |row, first, last, len| {
+        found.push((row, first, last, len));
+        Ok(true)
+    })?;
+    let mut next = from;
+    for (i, &(_, first, last, len)) in found.iter().enumerate() {
+        // The first block must reach `from`; each one after must start where the last
+        // one ends, so that no two blocks overlap and none is left out of the run.
+        let starts = if i == 0 { first <= from } else { first == next };
+        if !starts || last < next || len == 0 || len as u64 != last - first + 1 {
+            return Ok(None);
+        }
+        next = last + 1;
+    }
+    if found.is_empty() || next < to {
+        return Ok(None);
+    }
+    Ok(Some(
+        found
+            .into_iter()
+            .map(|(row, first, last, _)| (row, first, last))
+            .collect(),
+    ))
+}
+
 /// Takes the bytes `from..to` away from the blocks of `inode`: a block they cover is
 /// removed, a block they cut is trimmed, and a block they lie inside is split in two.
 /// The bytes held change in the row and in `inode`, in the same transaction.
@@ -197,10 +237,23 @@ fn trim_end(conn: &Connection, row: i64, first: u64, from: u64) -> Result<i64> {
         )?)
 }
 
-/// Writes at `offset` and updates the size. The blocks it covers are cut, and it is
-/// stored in blocks of at most `BLOCK_SIZE`. The caller checks the limits and saves the
-/// inode.
+/// Writes at `offset` and updates the size. Over bytes that blocks hold in one run, it
+/// changes them in place, see `covering`. Otherwise the blocks it covers are cut, and it
+/// is stored in blocks of at most `BLOCK_SIZE`. The caller checks the limits and saves
+/// the inode.
 pub fn write(conn: &Connection, inode: &mut Inode, offset: u64, data: &[u8]) -> Result<()> {
+    let end = offset + data.len() as u64;
+    if let Some(blocks) = covering(conn, inode.ino, offset, end)? {
+        for (row, first, last) in blocks {
+            let from = first.max(offset);
+            let to = (last + 1).min(end);
+            let part = &data[(from - offset) as usize..(to - offset) as usize];
+            open_blob(conn, row, false)?.write_all_at(part, (from - first) as usize)?;
+        }
+        // The blocks lie within the size already: nothing is past its end.
+        inode.size = inode.size.max(end);
+        return Ok(());
+    }
     let mut at = offset;
     for part in data.chunks(BLOCK_SIZE) {
         let end = at + part.len() as u64;
@@ -316,9 +369,15 @@ impl Store {
         }
         let end = offset + data.len() as u64;
         // The room is reserved for what is stored and for the blocks the write cuts,
-        // which are rewritten: they are counted under the writer's lock.
+        // which are rewritten: they are counted under the writer's lock. A write in
+        // place cuts nothing, so it reserves for what it stores only.
         self.mutate_with(
-            |conn| Ok(data.len() as u64 + cut_bytes(conn, ino, offset, end)?),
+            |conn| {
+                if covering(conn, ino, offset, end)?.is_some() {
+                    return Ok(data.len() as u64);
+                }
+                Ok(data.len() as u64 + cut_bytes(conn, ino, offset, end)?)
+            },
             |tx| {
                 let mut inode = load_file(tx.conn, ino)?;
                 write(tx.conn, &mut inode, offset, data)?;
