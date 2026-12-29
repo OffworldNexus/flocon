@@ -1,0 +1,17 @@
+[Unit]
+Description=Flocon image %i, mounted
+Documentation=https://offworldnexus.github.io/flocon/service/
+
+[Service]
+# The process tells systemd when the filesystem is mounted: see `flocon mount`. It stays in the foreground, so the
+# journal has its messages.
+Type=notify
+# IMAGE, MOUNT_POINT and OPTIONS, written by the administrator. Without the file the unit does not start.
+EnvironmentFile=/etc/flocon/mount-%i.conf
+# OPTIONS is split on spaces, as on a command line, and is empty for the defaults.
+ExecStart=/usr/bin/flocon mount $OPTIONS ${IMAGE} ${MOUNT_POINT}
+# `flocon umount` waits until the image is complete. When it fails, the unit is failed, and the journal says why.
+ExecStop=/usr/bin/flocon umount ${MOUNT_POINT}
+
+[Install]
+WantedBy=multi-user.target

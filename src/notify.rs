@@ -24,11 +24,15 @@ const VARIABLE: &str = "NOTIFY_SOCKET";
 pub struct Notify(Option<OsString>);
 
 impl Notify {
-    /// Takes `NOTIFY_SOCKET` out of the environment. Called first thing in `main`, when no other
-    /// thread runs, so that no thread reads the environment while it changes.
-    pub fn take() -> Notify {
+    /// Takes `NOTIFY_SOCKET` out of the environment.
+    ///
+    /// # Safety
+    ///
+    /// The process must have one thread: removing a variable while another thread reads the
+    /// environment is undefined behaviour. `main` calls it first, before anything starts a thread.
+    pub unsafe fn take() -> Notify {
         let socket = env::var_os(VARIABLE).filter(|s| !s.is_empty());
-        // SAFETY: the process has one thread, and nothing reads the environment while it changes.
+        // SAFETY: the caller guarantees that no other thread runs.
         unsafe { env::remove_var(VARIABLE) };
         Notify(socket)
     }

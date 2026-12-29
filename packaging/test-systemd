@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+# Tests the systemd units of the package on a machine that runs systemd (#106): installs the .deb as root, then checks
+# that a configuration file and `systemctl enable` mount the image, also after a reboot; that a unit which depends on
+# another starts only once that one is ready; and that a stop which fails leaves its unit failed, with the reason in
+# the journal. The machine is changed: use a temporary one, never one that someone else uses.
+#
+# Usage: packaging/test-systemd <root@address> <ssh key> [package.deb]
+#   The package defaults to the one dist/flocon_*_amd64.deb that packaging/build makes.
+#   Every step's output, and the journal of the units, goes to .opencode/state/systemd-test/<time>/.
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+host="${1:?usage: packaging/test-systemd <root@address> <ssh key> [package.deb]}"
+key="${2:?usage: packaging/test-systemd <root@address> <ssh key> [package.deb]}"
+deb="${3:-}"
+if [ -z "$deb" ]; then
+  shopt -s nullglob
+  debs=("$root"/dist/flocon_*_amd64.deb)
+  shopt -u nullglob
+  [ "${#debs[@]}" = 1 ] || { echo "test-systemd: need one dist/flocon_*_amd64.deb, found ${#debs[@]}" >&2; exit 2; }
+  deb="${debs[0]}"
+fi
+out="$root/.opencode/state/systemd-test/$(date -u +%Y%m%dT%H%M%SZ)"
+mkdir -p "$out"
+log="$out/log.txt"
+ssh_opts=(-i "$key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new
+  -o UserKnownHostsFile="$out/known_hosts" -o ConnectTimeout=15 -o ServerAliveInterval=20)
+
+# One phase: the script on standard input runs as root on the machine, and its output is kept.
+phase() { ssh "${ssh_opts[@]}" "$host" 'bash -s' | tee -a "$log"; }
+say() { echo "== $*" | tee -a "$log"; }
+
+# Whatever happens, the journal of the units is kept, when the machine still answers.
+finish() {
+  ssh "${ssh_opts[@]}" "$host" 'journalctl --no-pager -o short-monotonic -u "flocon-*" 2>/dev/null; journalctl --no-pager -o short-monotonic -b -1 -u "flocon-*" 2>/dev/null' \
+    </dev/null >"$out/journal.txt" 2>&1 || true
+}
+trap finish EXIT
+
+say "the package goes to the machine"
+scp "${ssh_opts[@]}" "$deb" "$host:/root/flocon.deb" </dev/null | tee -a "$log"
+
+say "install, and make the image of the first unit"
+phase <<'PHASE'
+set -eu
+trap 'echo "FAIL: line $LINENO: $BASH_COMMAND" >&2' ERR
+export DEBIAN_FRONTEND=noninteractive
+# A rerun starts clean: the units, the package and the files of an earlier run go, so that the same version is installed
+# again from this package, not kept as it was.
+systemctl stop 'flocon-*' 2>/dev/null || true
+# Disabled too: an enabled instance whose file is gone would fail at the next boot.
+systemctl disable flocon-mount@data.service flocon-virtiofs@vm.service flocon-virtiofs@vm2.service 2>/dev/null || true
+rm -f /etc/systemd/system/flocon-test-*.service
+apt-get purge -y -qq flocon </dev/null >/dev/null 2>&1 || true
+rm -rf /etc/flocon /srv/flocon /srv/data
+apt-get update -qq </dev/null
+apt-get install -y -qq --no-install-recommends /root/flocon.deb </dev/null >/dev/null
+dpkg -s flocon | sed -n '1,2p'
+echo "ok: the package installs"
+units=/usr/lib/systemd/system
+test -f "$units/flocon-mount@.service"
+test -f "$units/flocon-virtiofs@.service"
+echo "ok: the package ships the template units of mount and virtiofs"
+# The journal keeps the messages of a boot after the next one: the stop at a reboot is checked below.
+mkdir -p /var/log/journal
+systemctl restart systemd-journald
+mkdir -p /srv/flocon /srv/data /etc/flocon
+flocon mkfs /srv/flocon/data.flocon
+cat >/etc/flocon/mount-data.conf <<'CONF'
+IMAGE=/srv/flocon/data.flocon
+MOUNT_POINT=/srv/data
+OPTIONS=
+CONF
+systemctl enable --now flocon-mount@data.service
+systemctl is-active --quiet flocon-mount@data.service
+mountpoint -q /srv/data
+echo "ok: writing one configuration file and enabling the service mounts the image"
+echo "kept-across-reboot-$(date +%s%N)" >/root/token
+cp /root/token /srv/data/kept
+sync /srv/data/kept
+echo "ok: a file is written through the mount"
+PHASE
+
+say "reboot: the service must mount the image again, with the file written before it"
+boot_before="$(ssh "${ssh_opts[@]}" "$host" cat /proc/sys/kernel/random/boot_id </dev/null)"
+ssh "${ssh_opts[@]}" "$host" 'systemctl reboot' </dev/null >/dev/null 2>&1 || true
+back=
+for _ in $(seq 120); do
+  boot_now="$(ssh "${ssh_opts[@]}" "$host" cat /proc/sys/kernel/random/boot_id 2>/dev/null </dev/null || true)"
+  if [ -n "$boot_now" ] && [ "$boot_now" != "$boot_before" ]; then back=1; break; fi
+  sleep 3
+done
+[ -n "$back" ] || { echo "FAIL: the machine did not come back after the reboot" | tee -a "$log"; exit 1; }
+phase <<'PHASE'
+set -eu
+trap 'echo "FAIL: line $LINENO: $BASH_COMMAND" >&2' ERR
+systemctl is-active --quiet flocon-mount@data.service
+mountpoint -q /srv/data
+test "$(cat /srv/data/kept)" = "$(cat /root/token)"
+echo "ok: after a reboot the service has mounted the image again, with the file written before"
+journalctl -b -u flocon-mount@data.service --no-pager -o cat | grep -q 'mounted /srv/flocon/data.flocon on /srv/data'
+echo "ok: the journal of this boot holds the messages of the mount"
+journalctl -b -1 -u flocon-mount@data.service --no-pager -o cat | grep -q 'stopped cleanly'
+echo "ok: the stop at the reboot ended cleanly"
+PHASE
+
+say "a unit that depends on a mount starts only once the mount is ready"
+phase <<'PHASE'
+set -eu
+trap 'echo "FAIL: line $LINENO: $BASH_COMMAND" >&2' ERR
+cat >/etc/systemd/system/flocon-test-after-mount.service <<'UNIT'
+[Unit]
+Requires=flocon-mount@data.service
+After=flocon-mount@data.service
+[Service]
+Type=oneshot
+# Stays active, so that its start time can be read: a finished unit clears it.
+RemainAfterExit=yes
+ExecStart=/usr/bin/mountpoint -q /srv/data
+UNIT
+systemctl daemon-reload
+systemctl stop flocon-mount@data.service
+systemctl start flocon-test-after-mount.service
+systemctl is-active --quiet flocon-mount@data.service
+mounted_at="$(systemctl show -p ActiveEnterTimestampMonotonic --value flocon-mount@data.service)"
+ran_at="$(systemctl show -p ExecMainStartTimestampMonotonic --value flocon-test-after-mount.service)"
+test "$mounted_at" -gt 0 && test "$ran_at" -ge "$mounted_at"
+echo "ok: the dependent started at $ran_at, after the mount was ready at $mounted_at"
+PHASE
+
+say "a socket server: two instances share the runtime directory, and a dependent waits for its readiness"
+phase <<'PHASE'
+set -eu
+trap 'echo "FAIL: line $LINENO: $BASH_COMMAND" >&2' ERR
+flocon mkfs /srv/flocon/vm.flocon
+flocon mkfs /srv/flocon/vm2.flocon
+for n in vm vm2; do
+  cat >/etc/flocon/virtiofs-$n.conf <<CONF
+IMAGE=/srv/flocon/$n.flocon
+SOCKET=/run/flocon/$n.sock
+OPTIONS=
+CONF
+done
+systemctl enable --now flocon-virtiofs@vm.service flocon-virtiofs@vm2.service
+systemctl is-active --quiet flocon-virtiofs@vm.service flocon-virtiofs@vm2.service
+echo "ok: enabling two virtiofs services serves both sockets"
+systemctl stop flocon-virtiofs@vm.service
+test -S /run/flocon/vm2.sock
+python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])' /run/flocon/vm2.sock
+echo "ok: stopping one instance keeps the socket of the other"
+cat >/etc/systemd/system/flocon-test-after-socket.service <<'UNIT'
+[Unit]
+Requires=flocon-virtiofs@vm.service
+After=flocon-virtiofs@vm.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 -c "import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])" /run/flocon/vm.sock
+UNIT
+systemctl daemon-reload
+systemctl start flocon-test-after-socket.service
+served_at="$(systemctl show -p ActiveEnterTimestampMonotonic --value flocon-virtiofs@vm.service)"
+ran_at="$(systemctl show -p ExecMainStartTimestampMonotonic --value flocon-test-after-socket.service)"
+test "$served_at" -gt 0 && test "$ran_at" -ge "$served_at"
+echo "ok: the dependent connected to the socket after the server was ready"
+PHASE
+
+say "a stop that fails: a socket server that a reader still uses"
+phase <<'PHASE'
+set -eu
+trap 'echo "FAIL: line $LINENO: $BASH_COMMAND" >&2' ERR
+cat >/root/hold-read.py <<'PY'
+import sqlite3, sys, time
+# The probe makes frames in the log, then a read stays open: the stop cannot fold the log.
+conn = sqlite3.connect(sys.argv[1], isolation_level=None)
+conn.execute("begin")
+conn.execute("create table probe (x)")
+conn.execute("drop table probe")
+conn.execute("commit")
+conn.execute("begin")
+conn.execute("select count(*) from sqlite_master").fetchall()
+print("holding", flush=True)
+time.sleep(600)
+PY
+setsid python3 /root/hold-read.py /srv/flocon/vm2.flocon </dev/null >/root/hold.log 2>&1 &
+for _ in $(seq 60); do grep -q holding /root/hold.log 2>/dev/null && break; sleep 1; done
+grep -q holding /root/hold.log
+systemctl stop flocon-virtiofs@vm2.service || true
+test "$(systemctl is-failed flocon-virtiofs@vm2.service)" = failed
+journalctl -u flocon-virtiofs@vm2.service --no-pager -o cat | grep -q 'stop failed'
+echo "ok: a stop that fails leaves the service failed, and the journal says stop failed"
+pkill -f hold-read.py || true
+systemctl reset-failed flocon-virtiofs@vm2.service
+PHASE
+
+say "a mount that cannot be unmounted: a process still uses it"
+phase <<'PHASE'
+set -eu
+trap 'echo "FAIL: line $LINENO: $BASH_COMMAND" >&2' ERR
+systemctl start flocon-mount@data.service
+mountpoint -q /srv/data
+setsid sh -c 'cd /srv/data && exec sleep 600' </dev/null >/dev/null 2>&1 &
+systemctl stop flocon-mount@data.service || true
+test "$(systemctl is-failed flocon-mount@data.service)" = failed
+journalctl -u flocon-mount@data.service --no-pager -o cat | grep -q 'the unmount failed'
+echo "ok: a stop that fails leaves the mount service failed, and the journal says why"
+pkill -f 'sleep 600' || true
+# The daemon is killed by systemd after the failed stop: its mount may remain, which is cleaned up here.
+umount -l /srv/data 2>/dev/null || true
+systemctl reset-failed flocon-mount@data.service
+PHASE
+
+echo "all checks passed" | tee -a "$log"

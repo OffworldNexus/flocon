@@ -1,0 +1,19 @@
+[Unit]
+Description=Flocon image %i, served to virtual machines
+Documentation=https://offworldnexus.github.io/flocon/service/
+
+[Service]
+# The process tells systemd when its socket listens: see `flocon virtiofs`. It stays in the foreground, so the journal
+# has its messages.
+Type=notify
+# IMAGE, SOCKET and OPTIONS, written by the administrator. Without the file the unit does not start.
+EnvironmentFile=/etc/flocon/virtiofs-%i.conf
+# The sockets are in /run/flocon, which systemd makes for the units that use it. It is kept when one of them stops, as
+# the sockets of the others are in it: each `flocon virtiofs` removes its own socket when it stops cleanly.
+RuntimeDirectory=flocon
+RuntimeDirectoryPreserve=yes
+# OPTIONS is split on spaces, as on a command line, and is empty for the defaults.
+ExecStart=/usr/bin/flocon virtiofs $OPTIONS ${IMAGE} ${SOCKET}
+
+[Install]
+WantedBy=multi-user.target

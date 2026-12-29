@@ -362,8 +362,8 @@ fn check(image: &Path) -> AnyResult<()> {
 }
 
 fn main() -> ExitCode {
-    // First, while the process has one thread: see `Notify::take`.
-    let notify = Notify::take();
+    // SAFETY: first thing in `main`: the process has one thread, see `Notify::take`.
+    let notify = unsafe { Notify::take() };
     let cli = Cli::parse();
     let level = match cli.log_level {
         LogLevel::Trace => Level::TRACE,

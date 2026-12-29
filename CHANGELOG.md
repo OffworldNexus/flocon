@@ -19,6 +19,12 @@
 - **`flocon umount MOUNT_POINT`:** unmounts a mount of Flocon, and returns 0 only once the image is complete and no process
   holds it. `umount` and `fusermount3 -u` return before Flocon has finished writing, so they could not tell that. A failed
   stop exits with 1, says why, and names the log to keep. See [umount](docs/reference.md#umount) and [backups](docs/durability.md#backups).
+- **Services:** the Debian, Ubuntu, Fedora, Rocky Linux, openSUSE and Arch Linux packages ship the template units `flocon-mount@.service` and
+  `flocon-virtiofs@.service`. Each instance reads one file in `/etc/flocon/`, and `systemctl enable` starts it at boot. A
+  unit that depends on another starts once it is ready, and a stop that fails leaves the unit failed, with the reason in
+  the journal. See [services](docs/service.md).
+- **Readiness:** `flocon mount` and `flocon virtiofs` tell systemd when they are ready, through `NOTIFY_SOCKET`, once the
+  filesystem is mounted or the socket listens. They send nothing when the start fails.
 
 ## 0.2.0 (2026-12-28)
 
