@@ -20,14 +20,21 @@ EOF
 sudo systemctl enable --now flocon-mount@data.service
 ```
 
-- `IMAGE` is the image, and `MOUNT_POINT` an existing directory.
-- An image on a disk that `/etc/fstab` mounts with `nofail`: add `RequiresMountsFor=/srv/flocon` to the unit, with
-  `systemctl edit flocon-mount@data.service`, so the unit waits for that disk and does not start before it is there.
+- `IMAGE` is the image, and `MOUNT_POINT` an existing directory. Two instances must not share an `IMAGE` or a
+  `MOUNT_POINT`.
 - `OPTIONS` takes the options of [`flocon mount`](reference.md#mount), such as `--cache 256 --threads 8`. Leave it empty
   for the defaults. Do not put `--daemonize` in it: the unit runs `flocon` in the foreground.
+- An image on a disk that `/etc/fstab` mounts with `nofail` starts before that disk is there, unless the unit waits for
+  it. Add a `[Unit]` section to the unit, with `systemctl edit flocon-mount@data.service`:
+
+  ```ini
+  [Unit]
+  RequiresMountsFor=/srv/flocon
+  ```
 
 The service is ready once the filesystem is mounted, so a unit that depends on it starts after the mount. `enable --now`
-returns at that point. At boot the image is mounted again, and at a shutdown the unit stops it.
+returns at that point. A start may take up to ten minutes (`TimeoutStartSec` in the units): an image with much to fold
+can take minutes to mount. At boot the image is mounted again, and at a shutdown the unit stops it.
 
 ## Set up a server for virtual machines
 
@@ -43,20 +50,21 @@ EOF
 sudo systemctl enable --now flocon-virtiofs@vm.service
 ```
 
-`SOCKET` is in `/run/flocon`, which systemd creates for the units that use it. Only root can connect to the socket by default.
-To let the hypervisor's user connect, give the group of that user the socket, with `systemctl edit flocon-virtiofs@vm.service`:
+`SOCKET` is in `/run/flocon`, which systemd creates for the units that use it. All the instances share that directory, so
+each needs its own socket name in it. Only root can connect to a socket by default. To let the hypervisor's user connect,
+give every instance the group of that user, on the template, with `systemctl edit flocon-virtiofs@.service`:
 
 ```ini
 [Service]
 Group=GROUP
 UMask=0007
-RuntimeDirectoryGroup=GROUP
 RuntimeDirectoryMode=0750
 ```
 
-`GROUP` is the group of the hypervisor's user. The directory and the socket then belong to it, and a user outside that
-group cannot connect. The service is ready once the socket is listening, so a unit that depends on it starts after the
-server is ready.
+Put it on the template, not on one instance. Each start gives the shared directory, and the sockets in it, the group of the
+instance that starts: a drop-in on one instance takes the group away from the sockets of the others. `GROUP` is the group
+of the hypervisor's user. The directory and the sockets then belong to it, and a user outside that group cannot connect.
+The service is ready once the socket is listening, so a unit that depends on it starts after the server is ready.
 
 ## Depend on a service
 
@@ -73,8 +81,12 @@ After=flocon-mount@data.service
 `systemctl stop flocon-mount@data.service` runs `flocon umount` on the mount point: it unmounts, and returns once the
 image is complete and no process holds it. systemd sends no signal to the mount's process: the process unmounts only
 when `flocon umount` says so. `systemctl stop flocon-virtiofs@vm.service` sends the signal that stops `flocon virtiofs`,
-which removes its socket after a clean stop. A mount is stopped cleanly at a shutdown, too, and a stop may take minutes
-after many writes: systemd waits for it (`TimeoutStopSec`, ten minutes in the units).
+which removes its socket after a clean stop. A stop may take minutes after many writes: systemd waits for it
+(`TimeoutStopSec`, ten minutes in the units).
+
+At a shutdown the unit stops the mount the same way. When a program still holds the mount, that stop fails as described
+below, and the final kill of the shutdown ends the process without a clean stop. Everything that an `fsync` returned for
+survives that, as it survives a crash; the writes after the last `fsync` may be lost. See [durability](durability.md).
 
 A mount that is unmounted by hand, with `umount` or `flocon umount`, ends its unit: the process exits and the unit is
 inactive, with no failed stop.
@@ -86,31 +98,39 @@ each other instance. Removing the package does not disable them, and their enabl
 
 ## When a stop fails
 
-A stop fails when the image cannot be completed: a mount that a program still uses, or a server whose image a reader still
-holds. The unit is then in the `failed` state, and `systemctl status` shows it. The reason is in the journal, under the
-name of the unit, with the priority of an error:
+A stop fails when the image cannot be completed. The unit is then in the `failed` state, `systemctl status` shows it, and
+the reason is in the journal, under the name of the unit, with the priority of an error:
 
 ```bash
 journalctl -u flocon-mount@data.service -p err
 ```
 
-What follows a failed stop, which is what to do next:
+What is left after a failed stop depends on the cause:
 
-- **A mount** stays as it was: still mounted, and still served by its process. Writes made after the failed stop go to
-  the image, and the programs keep working. systemd does not stop a failed unit again, so `systemctl stop` changes nothing
-  there. Close the programs that use the mount, then run the unmount by hand, which is what the stop ran, and clear the
-  failure:
+- **A program still uses the mount.** The mount stays as it was: still mounted, and served by its process. Writes made
+  after the failed stop go to the image, and the programs keep working. systemd does not stop a failed unit again, so
+  `systemctl stop` changes nothing. Close the programs that use the mount, then run the unmount by hand, which is what
+  the stop ran, and clear the failure:
 
   ```bash
   sudo flocon umount /srv/data
   sudo systemctl reset-failed flocon-mount@data.service
   ```
 
-  The kernel can still count a program as using the mount for a moment after it has exited: if `flocon umount` says the
-  mount is busy just after that, run it again.
+  The kernel can count a program as using the mount for a moment after it has exited: if `flocon umount` says the mount is
+  busy just after that, run it again. systemd does not kill the process when a stop fails.
 
-  Recent changes may be in the `-wal` file beside the image: the message names it. Do not copy the image without its
-  `-wal` file. systemd does not kill the process when a stop fails.
+- **The log cannot be folded into the image.** A reader still holds the image, or a full disk stops the store. The mount
+  is then gone: the stop unmounts first, and only then fails to complete the image. The changes are in the `-wal` file
+  beside the image, and the message names it: do not copy the image without that file. When the reader has ended, or the
+  disk has room again, start the unit, which reads the log, and then stop it cleanly, which folds the log into the image:
+
+  ```bash
+  sudo systemctl reset-failed flocon-mount@data.service
+  sudo systemctl start flocon-mount@data.service
+  sudo systemctl stop flocon-mount@data.service
+  ```
+
 - **A server for virtual machines** leaves its socket in place, as [the reference](reference.md#virtiofs) says, and the
   next start replaces it. Clear the failure and start it again:
 

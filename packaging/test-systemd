@@ -2,8 +2,11 @@
 # Tests the systemd units of the package on a machine that runs systemd (#106): installs the .deb as root, then checks
 # that a configuration file and `systemctl enable` mount the image, also after a reboot; that a unit which depends on
 # another starts only once that one is ready; that a stop which fails leaves the mount served by its process, with
-# nothing signalled; that a stop slower than 90 seconds ends cleanly; and that a stop which fails leaves its unit failed,
-# with the reason in the journal. The machine is changed: use a temporary one, never one that someone else uses.
+# nothing signalled, and that a mount unmounted by hand ends its unit without a failed stop; that a stop or a start
+# slower than 90 seconds is waited for; that a stop which fails leaves its unit failed, with the reason in the journal;
+# that a store stopped by a full disk fails its unit; that a group on the template gives the sockets of two instances
+# the group; and that a reader which blocks the log leaves the unit failed, and the next start folds the log. The machine
+# is changed: use a temporary one, never one that someone else uses.
 #
 # Usage: packaging/test-systemd <root@address> <ssh key> [package.deb]
 #   The package defaults to the one dist/flocon_*_amd64.deb that packaging/build makes.
@@ -52,7 +55,12 @@ systemctl stop 'flocon-*' 2>/dev/null || true
 # Disabled too: an enabled instance whose file is gone would fail at the next boot.
 systemctl disable flocon-mount@data.service flocon-virtiofs@vm.service flocon-virtiofs@vm2.service 2>/dev/null || true
 rm -f /etc/systemd/system/flocon-test-*.service
-rm -rf /etc/systemd/system/flocon-mount@data.service.d
+rm -rf /etc/systemd/system/flocon-mount@data.service.d /etc/systemd/system/flocon-virtiofs@.service.d
+# A run that stopped in the middle leaves the disk of the stopped-store phase mounted: unmounted lazily, then removed.
+umount -l /srv/small-mnt 2>/dev/null || true
+umount -l /srv/small 2>/dev/null || true
+rm -rf /srv/small /srv/small-mnt /root/small.img /root/hold-only.py /root/hold-only.fifo
+userdel hvtest 2>/dev/null || true
 systemctl daemon-reload
 apt-get purge -y -qq flocon </dev/null >/dev/null 2>&1 || true
 rm -rf /etc/flocon /srv/flocon /srv/data
@@ -87,7 +95,8 @@ PHASE
 say "reboot: the service must mount the image again, with the file written before it"
 boot_before="$(ssh "${ssh_opts[@]}" "$host" cat /proc/sys/kernel/random/boot_id </dev/null)"
 ssh "${ssh_opts[@]}" "$host" 'systemctl reboot' </dev/null >/dev/null 2>&1 || true
-# The one wait of this script: the machine boots, and a new boot id says so. It is bounded.
+# The wait for the reboot: the machine boots, and a new boot id says so. It is bounded, so a machine that does not come
+# back fails the test instead of waiting for ever.
 back=
 for _ in $(seq 120); do
   boot_now="$(ssh "${ssh_opts[@]}" "$host" cat /proc/sys/kernel/random/boot_id 2>/dev/null </dev/null || true)"
@@ -192,7 +201,7 @@ rm -f /root/holding.fifo
 mkfifo /root/holding.fifo
 setsid python3 /root/hold-read.py /srv/flocon/vm2.flocon /root/holding.fifo </dev/null >/root/hold.log 2>&1 &
 reader=$!
-read -r _ </root/holding.fifo
+timeout 60 sh -c 'read -r _ </root/holding.fifo'
 systemctl stop flocon-virtiofs@vm2.service || true
 test "$(systemctl is-failed flocon-virtiofs@vm2.service)" = failed
 journalctl -u flocon-virtiofs@vm2.service --no-pager -o cat | grep -q 'stop failed'
@@ -216,7 +225,7 @@ mkfifo /root/holder.fifo
 # The FIFO tells the test that the directory is the holder's working directory, so the mount is busy.
 setsid sh -c 'cd /srv/data && echo ready >/root/holder.fifo && exec sleep 600' </dev/null >/dev/null 2>&1 &
 holder=$!
-read -r _ </root/holder.fifo
+timeout 60 sh -c 'read -r _ </root/holder.fifo'
 systemctl stop flocon-mount@data.service || true
 test "$(systemctl is-failed flocon-mount@data.service)" = failed
 journalctl -u flocon-mount@data.service --no-pager -o cat | grep -q 'the unmount failed'
@@ -286,11 +295,11 @@ phase <<'PHASE'
 set -eu
 trap 'echo "FAIL: line $LINENO: $BASH_COMMAND" >&2' ERR
 mkdir -p /etc/systemd/system/flocon-mount@data.service.d
-# The stop itself takes 100 s, then runs the real command: the unit's own stop, with its check of MAINPID.
+# The stop itself takes 100 s, then runs the unit's own stop: the same command, after the same test of the exit status.
 cat >/etc/systemd/system/flocon-mount@data.service.d/slow-stop.conf <<'CONF'
 [Service]
 ExecStop=
-ExecStop=/bin/sh -c 'sleep 100; mountpoint -q "$0" || exit 0; exec /usr/bin/flocon umount "$0"' ${MOUNT_POINT}
+ExecStop=/bin/sh -c 'sleep 100; test -n "$$EXIT_CODE" && exit 0; exec /usr/bin/flocon umount "$0"' ${MOUNT_POINT}
 CONF
 systemctl daemon-reload
 systemctl start flocon-mount@data.service
@@ -309,6 +318,146 @@ systemctl start flocon-mount@data.service
 test "$(cat /srv/data/slow)" = slow
 systemctl stop flocon-mount@data.service
 echo "ok: a stop that took $took seconds ended cleanly, and the file is in the image"
+PHASE
+
+say "a stopped store: a disk that another program fills stops Flocon, and the stop of the mount says so"
+phase <<'PHASE'
+set -eu
+trap 'echo "FAIL: line $LINENO: $BASH_COMMAND" >&2' ERR
+# A disk of its own, which a program can fill: then the room that Flocon needs is gone.
+truncate -s 256M /root/small.img
+mkfs.ext4 -q -F /root/small.img
+mkdir -p /srv/small /srv/small-mnt
+mount -o loop /root/small.img /srv/small
+flocon mkfs /srv/small/small.flocon
+cat >/etc/flocon/mount-small.conf <<'CONF'
+IMAGE=/srv/small/small.flocon
+MOUNT_POINT=/srv/small-mnt
+OPTIONS=
+CONF
+systemctl start flocon-mount@small.service
+mountpoint -q /srv/small-mnt
+echo kept >/srv/small-mnt/kept
+sync /srv/small-mnt/kept
+echo open >/srv/small-mnt/open
+# The program that fills the disk is not Flocon: the commit of the open write then fails, and the store stops.
+dd if=/dev/zero of=/srv/small/filler bs=1M 2>/dev/null || true
+! sync /srv/small-mnt/open 2>/dev/null
+echo "ok: the disk filled up, and the commit of the open write failed"
+# A lookup that the stopped store refuses, then a pause: the kernel then stops keeping the attributes of the mount root, and
+# mountpoint may say that the path is no longer a mount, although the process still serves the image. Whether it does
+# depends on the kernel's cache, so the test does not rely on it: the stop must end the same way either way.
+ls /srv/small-mnt >/dev/null 2>&1 || true
+sleep 5
+kill -0 "$(systemctl show -p MainPID --value flocon-mount@small.service)"
+mark="$(journalctl -u flocon-mount@small.service -n 1 --show-cursor --no-pager | sed -n 's/^-- cursor: //p')"
+systemctl stop flocon-mount@small.service || true
+test "$(systemctl is-failed flocon-mount@small.service)" = failed
+journalctl -u flocon-mount@small.service --after-cursor="$mark" --no-pager -o cat | grep -q 'stop failed'
+! mountpoint -q /srv/small-mnt
+echo "ok: a stop of a stopped store leaves the unit failed, the mount gone, and the journal says stop failed"
+# With room on the disk again, the image starts, and a clean stop ends it.
+rm -f /srv/small/filler
+systemctl reset-failed flocon-mount@small.service
+systemctl start flocon-mount@small.service
+mountpoint -q /srv/small-mnt
+test "$(cat /srv/small-mnt/kept)" = kept
+echo after >/srv/small-mnt/after
+sync /srv/small-mnt/after
+systemctl stop flocon-mount@small.service
+test "$(systemctl is-active flocon-mount@small.service)" = inactive
+umount /srv/small
+echo "ok: with room on the disk the image starts again, and a clean stop ends it"
+PHASE
+
+say "a stop that cannot fold the log: a reader holds the image, the unit fails and the mount is gone, the next start folds the log"
+phase <<'PHASE'
+set -eu
+trap 'echo "FAIL: line $LINENO: $BASH_COMMAND" >&2' ERR
+cat >/root/hold-only.py <<'PY'
+import sqlite3, sys, time
+# A read stays open on the image, so the stop cannot fold the log into it. The FIFO tells the test that it is open.
+conn = sqlite3.connect(sys.argv[1], isolation_level=None)
+conn.execute("begin")
+conn.execute("select count(*) from sqlite_master").fetchall()
+with open(sys.argv[2], "w") as ready:
+    ready.write("holding\n")
+time.sleep(600)
+PY
+systemctl start flocon-mount@data.service
+mountpoint -q /srv/data
+echo pending >/srv/data/pending
+sync /srv/data/pending
+rm -f /root/hold-only.fifo
+mkfifo /root/hold-only.fifo
+setsid python3 /root/hold-only.py /srv/flocon/data.flocon /root/hold-only.fifo </dev/null >/root/hold-only.log 2>&1 &
+reader=$!
+timeout 60 sh -c 'read -r _ </root/hold-only.fifo'
+mark="$(journalctl -u flocon-mount@data.service -n 1 --show-cursor --no-pager | sed -n 's/^-- cursor: //p')"
+systemctl stop flocon-mount@data.service || true
+test "$(systemctl is-failed flocon-mount@data.service)" = failed
+! mountpoint -q /srv/data
+journalctl -u flocon-mount@data.service --after-cursor="$mark" --no-pager -o cat | grep -q 'stop failed'
+echo "ok: a stop that cannot fold the log fails the unit, the mount is gone, and the journal says stop failed"
+kill "$reader" 2>/dev/null || true
+systemctl reset-failed flocon-mount@data.service
+systemctl start flocon-mount@data.service
+mountpoint -q /srv/data
+test "$(cat /srv/data/pending)" = pending
+systemctl stop flocon-mount@data.service
+test "$(systemctl is-active flocon-mount@data.service)" = inactive
+echo "ok: the next start folds the log, and the file written before the failed stop is in the image"
+PHASE
+
+say "two instances and a group on the template: both sockets keep the group, and a user outside it cannot connect"
+phase <<'PHASE'
+set -eu
+trap 'echo "FAIL: line $LINENO: $BASH_COMMAND" >&2' ERR
+groupadd -f hv-test
+id hvtest >/dev/null 2>&1 || useradd -M -g hv-test hvtest
+mkdir -p /etc/systemd/system/flocon-virtiofs@.service.d
+cat >/etc/systemd/system/flocon-virtiofs@.service.d/hypervisor.conf <<'CONF'
+[Service]
+Group=hv-test
+UMask=0007
+RuntimeDirectoryMode=0750
+CONF
+systemctl daemon-reload
+systemctl restart flocon-virtiofs@vm.service flocon-virtiofs@vm2.service
+test "$(stat -c %a:%G /run/flocon)" = 750:hv-test
+test "$(stat -c %a:%G /run/flocon/vm.sock)" = 770:hv-test
+test "$(stat -c %a:%G /run/flocon/vm2.sock)" = 770:hv-test
+connect='import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])'
+runuser -u hvtest -- python3 -c "$connect" /run/flocon/vm.sock
+runuser -u hvtest -- python3 -c "$connect" /run/flocon/vm2.sock
+! runuser -u nobody -- python3 -c "$connect" /run/flocon/vm.sock 2>/dev/null
+echo "ok: both sockets belong to the group, its user connects to each, and nobody else does"
+systemctl restart flocon-virtiofs@vm.service
+test "$(stat -c %a:%G /run/flocon/vm2.sock)" = 770:hv-test
+test "$(stat -c %a:%G /run/flocon/vm.sock)" = 770:hv-test
+echo "ok: restarting one instance keeps the group of the other's socket"
+systemctl stop flocon-virtiofs@vm.service flocon-virtiofs@vm2.service
+rm -rf /etc/systemd/system/flocon-virtiofs@.service.d
+systemctl daemon-reload
+PHASE
+
+say "a start slower than 90 seconds is waited for, and the mount is there afterwards"
+phase <<'PHASE'
+set -eu
+trap 'echo "FAIL: line $LINENO: $BASH_COMMAND" >&2' ERR
+mkdir -p /etc/systemd/system/flocon-mount@data.service.d
+cat >/etc/systemd/system/flocon-mount@data.service.d/slow-start.conf <<'CONF'
+[Service]
+ExecStartPre=/bin/sleep 100
+CONF
+systemctl daemon-reload
+systemctl start flocon-mount@data.service
+mountpoint -q /srv/data
+systemctl is-active --quiet flocon-mount@data.service
+systemctl stop flocon-mount@data.service
+rm -rf /etc/systemd/system/flocon-mount@data.service.d
+systemctl daemon-reload
+echo "ok: a start of 100 seconds, before the mount, ended in a mounted image"
 PHASE
 
 echo "all checks passed" | tee -a "$log"
