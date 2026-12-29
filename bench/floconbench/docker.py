@@ -47,6 +47,8 @@ def run_spec(spec: dict[str, Any], out: Path, suite: Path, limits: Limits) -> in
     scratch = HOME / "scratch" / name
     scratch.mkdir(parents=True)
     backend = spec["backend"]
+    # A stack mounts overlayfs, which takes the same capability as the host backends.
+    in_userland = backend in HOST_BACKENDS or spec["kind"] == "stack"
     command = [
         "docker", "run", "--rm", "--init", "--name", name,
         "--cpus", str(limits.cpus), "--memory", limits.memory, "--memory-swap", limits.memory,
@@ -54,7 +56,7 @@ def run_spec(spec: dict[str, Any], out: Path, suite: Path, limits: Limits) -> in
         "-v", f"{suite}:/suite:ro", "-v", f"{out}:/out", "-v", f"{scratch}:/scratch",
         "-e", f"FLOCON_BENCH_SPEC={json.dumps(spec)}", "-e", "PYTHONDONTWRITEBYTECODE=1",
     ]  # fmt: skip
-    if backend in HOST_BACKENDS:
+    if in_userland:
         # mount(2) needs this capability, and the default AppArmor profile denies it.
         command += ["--cap-add", "SYS_ADMIN", "--security-opt", "apparmor=unconfined"]
         if Path("/dev/fuse").exists():
@@ -67,6 +69,8 @@ def run_spec(spec: dict[str, Any], out: Path, suite: Path, limits: Limits) -> in
         image = TOOLS_IMAGE
     if spec["workload"] == "fsync-probe":
         command += ["--cap-add", "SYS_PTRACE"]
+    if spec.get("pids_limit"):
+        command += ["--pids-limit", str(spec["pids_limit"])]
     if backend in FLOCON_BACKENDS:
         command += ["-v", f"{flocon_binary()}:/opt/flocon:ro"]
     command += [image, "python3", "/suite/floconbench/inner/main.py"]

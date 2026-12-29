@@ -4,18 +4,39 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import json
 import os
 import sys
 from pathlib import Path
 from typing import Any
 
-from . import image
+from . import environment, image, stack_report
 from .compare import REFUSED, compare, refusal
-from .config import BACKENDS, FLOCON_BACKENDS, HOST_BACKENDS, PROBE, SUITE, VM_BACKENDS, WORKLOADS
-from .docker import Limits, flocon_binary
+from .config import (
+    BACKENDS,
+    FLOCON_BACKENDS,
+    HOST_BACKENDS,
+    PROBE,
+    STACK_FREE_GIB,
+    STACK_MAX_LAYERS,
+    SUITE,
+    VM_BACKENDS,
+    WORKLOADS,
+)  # fmt: skip
+from .docker import Limits, flocon_binary, run_spec
 from .report import table
-from .results import load
-from .session import Session, check_space, warn_without_kvm
+from .results import SCHEMA, load
+from .session import Session, check_free, check_space, warn_without_kvm
+
+
+def counts(text: str) -> list[int]:
+    try:
+        values = [int(part) for part in text.split(",")]
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"not a list of counts: {text}") from error
+    if any(not 1 <= value <= STACK_MAX_LAYERS for value in values):
+        raise argparse.ArgumentTypeError(f"the counts go from 1 to {STACK_MAX_LAYERS}")
+    return sorted(set(values))
 
 
 def names(allowed: tuple[str, ...]):  # type: ignore[no-untyped-def]
@@ -81,6 +102,22 @@ def parser() -> argparse.ArgumentParser:
         "--kill-after-acks", type=int, default=50, help="commits per client before the kill"
     )
     os_test.add_argument("--kill-after-seconds", type=float, default=20)
+
+    stack = commands.add_parser(
+        "stack", parents=[limits],
+        help="stack package-sized images with overlayfs and measure it (no VM)",
+    )  # fmt: skip
+    stack.add_argument(
+        "--layers", type=counts, default=[10, 100, 1000, STACK_MAX_LAYERS],
+        help="layers of the stacks asked for; above the limit of overlayfs, the limit itself is measured",
+    )  # fmt: skip
+    stack.add_argument("--repeat", type=int, default=3, help="mounts of each measurement")
+    stack.add_argument(
+        "--pids-limit", type=int,
+        help="processes and threads of the container; the default of the host applies when unset. A daemon runs several"
+        " threads: a host default that is low stops the mounts before the memory does",
+    )  # fmt: skip
+    stack.add_argument("--out", type=Path, help="directory of the results")
     return root
 
 
@@ -108,6 +145,8 @@ def main() -> int:
         return 0
     if args.command == "compare":
         return run_compare(args)
+    if args.command == "stack":
+        return run_stack(args)
 
     backends = [args.backend] if args.command == "os-test" else args.backends
     if any(name in FLOCON_BACKENDS for name in backends):
@@ -130,6 +169,41 @@ def main() -> int:
         ok = run_os_test(session, args)
     warn_without_kvm(backends)
     return 0 if ok else 1
+
+
+def run_stack(args: argparse.Namespace) -> int:
+    """Stacks of package-sized images, in one container with the userland image: see inner/stack.py."""
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    out = (args.out or SUITE / "results" / f"{stamp}-stack").resolve()
+    if (out / "stack.json").exists():
+        raise SystemExit(f"{out} already has a stack result")
+    (out / "logs").mkdir(parents=True, exist_ok=True)
+    image.require_userland()
+    flocon_binary()  # the binary under test: its mount is the thing measured
+    check_free(STACK_FREE_GIB, "`bench/run stack`")
+    limits = Limits(args.cpus, args.memory)
+    spec = {
+        "id": "stack", "kind": "stack", "backend": "flocon", "workload": "stack",
+        "uid": os.getuid(), "gid": os.getgid(), "layers": args.layers, "repeat": args.repeat,
+        "pids_limit": args.pids_limit,
+    }  # fmt: skip
+    load_average = os.getloadavg()[0]
+    status = run_spec(spec, out, SUITE, limits)
+    path = out / "stack.json"
+    if path.exists():
+        result: dict[str, Any] = json.loads(path.read_text())
+    else:
+        result = {
+            "backend": "flocon", "workload": "stack", "status": "failed",
+            "error": f"the container gave no result: status {status}",
+        }  # fmt: skip
+    result["load_average"] = load_average
+    alone = {"schema": SCHEMA, "environment": environment.collect(limits, {}), **result}
+    path.write_text(json.dumps(alone, indent=1) + "\n")
+    text = stack_report.render(alone)
+    (out / "stack.md").write_text(text + "\n")
+    print(text)
+    return 0 if result["status"] == "ok" else 1
 
 
 def run_compare(args: argparse.Namespace) -> int:

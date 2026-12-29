@@ -33,6 +33,7 @@ nav = [
   { "Contributing" = [
     "contributing.md",
     { "VM tests and benchmarks" = "development/benchmarks.md" },
+    { "Stacked images" = "development/stacked-images.md" },
     { "Agentic harness" = "development/harness.md" },
     { "Mascot" = "brand/mascot-artwork.md" },
   ] },

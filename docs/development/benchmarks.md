@@ -9,7 +9,7 @@ The suite in `bench/` answers two questions:
     root is Flocon over virtio-fs, installs packages, loads PostgreSQL, kills the
     VM, and checks that nothing acknowledged was lost.
 
-You need Docker, `uv`, and about 5 GB of disk. QEMU, virtiofsd and the rest live
+You need Docker with BuildKit (on Debian, the `docker-buildx` package), `uv`, and about 5 GB of disk. QEMU, virtiofsd and the rest live
 in Docker images. You also want `/dev/kvm`: without it the suite still works,
 but only [proves that things work](#without-kvm).
 
@@ -41,9 +41,9 @@ bin/heavy bash -c 'cargo build --release && FLOCON_BIN=$CARGO_TARGET_DIR/release
 ```
 
 Containers run without privileges, network or access to anything but the suite,
-the output and the scratch directories. Two cases need more: the `host-*`
-backends mount a file system, which takes `SYS_ADMIN` and no AppArmor profile,
-and `durability` traces a process, which takes `SYS_PTRACE`.
+the output and the scratch directories. Three cases need more: the `host-*`
+backends and `stack` mount a file system, which takes `SYS_ADMIN` and no AppArmor
+profile, and `durability` traces a process, which takes `SYS_PTRACE`.
 
 The binary runs in a Debian trixie container: build it on trixie or older, or
 link it statically.
@@ -58,6 +58,51 @@ which git ignores):
 | `NNNN-*.json`          | One run, with its own environment                       |
 | `logs/NNNN-*`          | Guest console, daemon output, QEMU output               |
 | `suite/`               | The code that ran, so that you can edit during a session |
+
+## Stacked images
+
+`bench/run stack` is the baseline of composable images (issue #32): one Flocon
+image per package, each mounted by the binary under test (`FLOCON_BIN`), stacked
+read-only with the overlayfs of Linux, a writable layer on top, and what each
+costs. Package-sized directories stacked the same way are measured beside them,
+as a labelled comparison. It runs in one container with the userland image,
+without a VM, and needs `CAP_SYS_ADMIN` for the mounts. [Stacked images with
+overlayfs](stacked-images.md) gives the figures of a full run.
+
+```bash
+# The binary is built and run under the lock, as the other examples do.
+bin/heavy bash -c 'cargo build --release && FLOCON_BIN=$CARGO_TARGET_DIR/release/flocon bench/run stack --layers 10,100,1000,10000 --cpus 8 --memory 28g --pids-limit 200000 --out bench/results/stack'
+```
+
+It writes `stack.json` and `stack.md`. One overlay takes at most a few hundred
+layers, so a bigger stack is cut into overlays of that size under one more:
+overlayfs takes two levels of stacking, and the levels column says which.
+
+Each daemon runs about eight threads, so the container's pids limit is reached
+first when it is low: the host default was 2,457 on the machine measured, which
+stops a stack at about 300 images. `--pids-limit` raises it for the run; set it
+to at least eight times the largest count. Without it, a stack above 1,000 images
+is reported as stopped by the pids limit, not measured.
+
+A count that does not fit in memory is not forced: mounting stops when the
+container's anonymous and kernel memory reach 90% of its limit, and the row says
+how many images were mounted and why it stopped. A row is labelled with the
+number mounted, and its levels follow from that number. Above 1,000 images, a
+stop by memory or by the pids limit is accepted as a measured limit; any other
+failed mount, or any shortfall at 1,000 or fewer, fails the run.
+
+The memory is the container's own (its cgroup's `anon` and `kernel`) and the
+daemons' proportional set size, not the host's slab, which other processes share.
+The page cache of the image or layer files is dropped before a mount. In a Flocon
+stack every daemon is new, so the first access is cold for the data and for the
+names. In the directory comparison the names are warm: the dentries of the disk
+file system stay cached (a container cannot drop them). Its first-time figures
+come from the first repeat only, since later ones find more cached.
+
+In the writable layer, the files to change are looked up before their copy-up,
+and the two are timed apart. The copies of that layer are forced to a real copy
+with `--reflink=never`; the disk is read after a sync, so a block that a copy
+shares adds nothing.
 
 ## Options
 
