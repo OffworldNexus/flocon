@@ -30,3 +30,6 @@ PROBE = "fsync-probe"
 TIMEOUTS = {"smoke": 300, "standard": 1800, "full": 7200}
 # What a run may leave on the scratch disk at worst, in GiB.
 FREE_SPACE = {"smoke": 4, "standard": 30, "full": 90}
+# Stacked images (`bench/run stack`): the most layers one overlay is asked for, and the free space its run may need.
+STACK_MAX_LAYERS = 10000
+STACK_FREE_GIB = 20  # the images, the directories, the big file and the copies: a floor, not yet measured at 10,000

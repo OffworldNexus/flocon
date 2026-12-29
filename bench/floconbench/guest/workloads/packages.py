@@ -32,9 +32,11 @@ def run(ctx: Context) -> None:
         policy.write_text("#!/bin/sh\nexit 101\n")
         policy.chmod(0o755)
         with ctx.timed("dpkg_install", flush=True):
+            # Host backends: the container sets TMPDIR=/scratch, which the chroot does not have, and the
+            # ssl-cert postinst fails in mktemp. The VM has no TMPDIR, so its postinsts use /tmp: so do we.
             ctx.run(
                 ["chroot", root, "dpkg", "-i", *(f"/pool/{deb.name}" for deb in debs)],
-                env={"DEBIAN_FRONTEND": "noninteractive"},
+                env={"DEBIAN_FRONTEND": "noninteractive", "TMPDIR": "/tmp"},
             )
         ctx.note(f"{len(debs)} packages installed")
         ctx.drop_caches()

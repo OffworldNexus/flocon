@@ -91,13 +91,17 @@ The last message says how it ended, in every mode: `stopped cleanly`, or `stop f
 | --- | --- | --- |
 | `<IMAGE>` | | The image to mount. It must exist, and no other Flocon process may use it. |
 | `<MOUNT_POINT>` | | An existing directory. |
-| `--daemonize` | off | Return once the filesystem is mounted, and serve it in the background. Errors before the mount are shown, and the command exits with `1`. Once the mount is ready, the background process writes to the system log, not to the terminal: see [where messages go](#where-messages-go). It refuses to start when there is no system log and no `--log-file`. |
+| `--daemonize` | off | Return once the filesystem is mounted, and serve it in the background. Errors before the mount are shown, and the command exits with `1`. Once the mount is ready, the background process writes to the system log, not to the terminal: see [where messages go](#where-messages-go). It refuses to start when there is no system log and no `--log-file`. Not for a systemd service: the unit runs the command in the foreground, see [services](service.md). |
 | `--cache` | `48` | Memory for the database pages of the image, in MiB. Values below `4` count as `4`. Half of it is for writes, and half for reads. |
 | `--threads` | `4` | Requests handled at the same time, from `1` to `64`. It also sets the number of connections that read the image. |
 
 Mounted by root, the files are visible to every user, according to their permissions. Mounted by anyone else, only that
 user sees them, and setuid programs and device files on the mount do not work. Reading a file does not update its access
 time.
+
+When `NOTIFY_SOCKET` is set, as systemd sets it for a unit of `Type=notify`, the process that serves the mount sends
+`READY=1` to that socket once the filesystem is mounted. It sends nothing when the mount fails. The variable is removed
+from the environment at start, so `fusermount3` does not get it.
 
 ## umount
 
@@ -144,6 +148,9 @@ flocon virtiofs [OPTIONS] <IMAGE> <SOCKET>
 Serves the image to virtual machines as a virtio-fs device. Flocon creates the Unix socket at `SOCKET`, and waits for the
 hypervisor to connect to it. It serves one machine after another. When a machine leaves, Flocon syncs what it wrote, and
 waits for the next one.
+
+When `NOTIFY_SOCKET` is set, as systemd sets it for a unit of `Type=notify`, Flocon sends `READY=1` to that socket once
+`SOCKET` listens. It sends nothing when the start fails.
 
 Nothing may be at `SOCKET`, or only a socket that no program listens on, such as one left by an earlier run: it is
 replaced. A socket that another process listens on is refused, and so is anything else, such as a file, a link or the

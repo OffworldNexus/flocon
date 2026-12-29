@@ -47,6 +47,12 @@ def export_guest(limits: Limits) -> None:
     print(f"{GUEST_IMAGE}: {used:.0f} MiB on disk")
 
 
+def require_userland() -> None:
+    """A stack needs no VM: only the userland image."""
+    if not image_id(USERLAND_IMAGE):
+        raise SystemExit(f"the Docker image {USERLAND_IMAGE} is missing, run `bench/run image`")
+
+
 def require_built(needs_guest_disk: bool) -> None:
     if not image_id(TOOLS_IMAGE) or not image_id(USERLAND_IMAGE):
         raise SystemExit("the Docker images are missing, run `bench/run image`")

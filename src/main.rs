@@ -1,4 +1,5 @@
 mod logging;
+mod notify;
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -12,6 +13,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use flocon::mount::Mount;
 use flocon::store::{self, Options, Store};
 use flocon::unmount;
+use notify::Notify;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 use tracing::{Level, error, info, warn};
@@ -235,7 +237,13 @@ fn leave_terminal() {
     }
 }
 
-fn mount(image: &Path, mount_point: &Path, background: bool, tuning: &Tuning) -> AnyResult<()> {
+fn mount(
+    image: &Path,
+    mount_point: &Path,
+    background: bool,
+    tuning: &Tuning,
+    notify: &Notify,
+) -> AnyResult<()> {
     // Relative paths would otherwise be lost if the directory changes. Named, so
     // that a missing image is not reported as a bare `os error`.
     let image = image
@@ -256,6 +264,7 @@ fn mount(image: &Path, mount_point: &Path, background: bool, tuning: &Tuning) ->
         tuning.threads.into(),
     )?);
     info!("mounted {} on {}", image.display(), mount_point.display());
+    notify.ready();
     if background {
         foreground.ready();
         leave_terminal();
@@ -297,7 +306,7 @@ fn mount(image: &Path, mount_point: &Path, background: bool, tuning: &Tuning) ->
 }
 
 /// Serves virtual machines until a signal.
-fn virtiofs(image: &Path, socket: &Path, tuning: &Tuning) -> AnyResult<()> {
+fn virtiofs(image: &Path, socket: &Path, tuning: &Tuning, notify: Notify) -> AnyResult<()> {
     // Before the image is opened: the socket path may be the image, reached by another
     // name, and a socket that another process serves is refused without touching the image.
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
@@ -315,7 +324,10 @@ fn virtiofs(image: &Path, socket: &Path, tuning: &Tuning) -> AnyResult<()> {
     let ended = ending.clone();
     let (watch, shown) = (store.clone(), socket.to_owned());
     std::thread::spawn(move || {
-        if let Err(e) = flocon::virtiofs::serve_on(served, listener, threads) {
+        // Told by the server once its device is set up and it accepts machines: a failure
+        // before that is a failed start, which is not announced.
+        let ready = move || notify.ready();
+        if let Err(e) = flocon::virtiofs::serve_on_ready(served, listener, threads, ready) {
             // The server ends on its own, and nothing removes the socket.
             let clean = ended.finish(|| Err(e), || kept(&watch, Some(&shown)));
             std::process::exit(if clean { 0 } else { 1 });
@@ -350,6 +362,8 @@ fn check(image: &Path) -> AnyResult<()> {
 }
 
 fn main() -> ExitCode {
+    // SAFETY: first thing in `main`: the process has one thread, see `Notify::take`.
+    let notify = unsafe { Notify::take() };
     let cli = Cli::parse();
     let level = match cli.log_level {
         LogLevel::Trace => Level::TRACE,
@@ -385,13 +399,13 @@ fn main() -> ExitCode {
             mount_point,
             daemonize,
             tuning,
-        } => mount(image, mount_point, *daemonize, tuning),
+        } => mount(image, mount_point, *daemonize, tuning, &notify),
         Command::Umount { mount_point } => unmount::unmount(mount_point).map_err(Into::into),
         Command::Virtiofs {
             image,
             socket,
             tuning,
-        } => virtiofs(image, socket, tuning),
+        } => virtiofs(image, socket, tuning, notify),
         Command::Check { image } => check(image),
     };
     match result {

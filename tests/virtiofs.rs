@@ -1,10 +1,12 @@
 //! `flocon virtiofs` never deletes a file that is not a socket, whatever path it
 //! is given. Run through the command line, as an operator runs it.
 
+use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::os::linux::net::SocketAddrExt;
 use std::os::unix::fs::{FileTypeExt, symlink};
 use std::os::unix::io::AsRawFd;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::{SocketAddr, UnixDatagram, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard};
@@ -84,17 +86,50 @@ impl Drop for Serving {
 }
 
 fn spawn(image: &Path, socket: &Path) -> Child {
+    spawn_with_notify(image, socket, None)
+}
+
+/// `spawn`, with `NOTIFY_SOCKET` set to `notify` when there is one, as systemd sets it.
+fn spawn_with_notify(image: &Path, socket: &Path, notify: Option<&OsStr>) -> Child {
     let _forking = forking();
-    Command::new(FLOCON)
+    let mut command = Command::new(FLOCON);
+    command
         .arg("virtiofs")
         .arg(image)
         .arg(socket)
         .env_remove("NO_COLOR")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap()
+        .stderr(Stdio::piped());
+    if let Some(notify) = notify {
+        command.env("NOTIFY_SOCKET", notify);
+    }
+    command.spawn().unwrap()
+}
+
+/// The socket that receives what a server sends to its service manager, bound in `dir`, and the
+/// value of `NOTIFY_SOCKET` that names it: a path, or an abstract name, which systemd writes with
+/// a leading `@`.
+fn bind_notify(dir: &Path, abstract_name: bool) -> (UnixDatagram, OsString) {
+    if abstract_name {
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let addr = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+        let socket = UnixDatagram::bind_addr(&addr).unwrap();
+        (socket, format!("@{name}").into())
+    } else {
+        let path = dir.join("notify");
+        (UnixDatagram::bind(&path).unwrap(), path.into_os_string())
+    }
+}
+
+/// The next message that the server sent to its service manager, for at most `PATIENCE`.
+fn next_notification(notify: &UnixDatagram) -> String {
+    notify.set_read_timeout(Some(PATIENCE)).unwrap();
+    let mut buf = [0u8; 1024];
+    let n = notify
+        .recv(&mut buf)
+        .expect("the server did not tell its service manager that it is ready");
+    String::from_utf8_lossy(&buf[..n]).into_owned()
 }
 
 /// What `flocon virtiofs` said, and how it ended. No status: it was still
@@ -831,6 +866,11 @@ fn a_machine_that_leaves_after_the_close_is_not_an_error() {
 
 /// Log rotation is truncation: `SIGHUP` means stop, so the log is cut back in place. The
 /// messages that come after it are written at its new end, with no gap.
+///
+/// The test waits for the start message, and does not connect to the socket to wait for
+/// the server. A machine that connects and leaves makes the server log "waiting" a second
+/// time, a few milliseconds after the first; that second message could come after the
+/// truncation and be kept in the log.
 #[test]
 fn a_log_file_truncated_while_serving_gets_the_next_messages_at_its_end() {
     let scratch = scratch();
@@ -853,9 +893,12 @@ fn a_log_file_truncated_while_serving_gets_the_next_messages_at_its_end() {
             .unwrap()
     };
     let mut serving = Serving(child);
-    wait_until_serving(&mut serving, &socket);
+    // The start message is logged once the socket is bound and listening.
     let start = Instant::now();
     while !fs::read_to_string(&log).is_ok_and(|t| t.contains("waiting for a virtual machine")) {
+        if let Some(status) = serving.0.try_wait().unwrap() {
+            panic!("flocon virtiofs stopped before it served: {status}");
+        }
         assert!(
             start.elapsed() < PATIENCE,
             "the log file has no start message"
@@ -873,4 +916,47 @@ fn a_log_file_truncated_while_serving_gets_the_next_messages_at_its_end() {
         !kept.contains("waiting for"),
         "the truncated message came back: {kept}"
     );
+}
+
+/// A server that runs under a service manager says that it is ready once its socket listens. The
+/// message comes after the socket exists: a machine connects as soon as it arrives. It is sent
+/// to a path, and to an abstract name.
+#[test]
+fn says_it_is_ready_once_its_socket_listens() {
+    for abstract_name in [false, true] {
+        let scratch = scratch();
+        let image = image_in(scratch.path());
+        let socket = scratch.path().join("flocon.sock");
+        let (notify, value) = bind_notify(scratch.path(), abstract_name);
+        let mut serving = Serving(spawn_with_notify(&image, &socket, Some(&value)));
+        assert_eq!(next_notification(&notify).trim_end(), "READY=1");
+        assert!(
+            UnixStream::connect(&socket).is_ok(),
+            "{} is not listening when the server says it is ready (abstract name: {abstract_name})",
+            socket.display()
+        );
+        let machine = assert_serves(&socket);
+        drop(machine);
+        stop(&mut serving);
+    }
+}
+
+/// A server that cannot start does not say that it is ready. A missing image fails the start
+/// after the socket is bound, and nothing is sent.
+#[test]
+fn does_not_say_it_is_ready_when_it_cannot_start() {
+    let scratch = scratch();
+    let (notify, value) = bind_notify(scratch.path(), false);
+    let image = scratch.path().join("missing.flocon");
+    let socket = scratch.path().join("flocon.sock");
+    let mut child = spawn_with_notify(&image, &socket, Some(&value));
+    let status = child.wait().unwrap();
+    assert!(!status.success(), "the server started without its image");
+    notify.set_nonblocking(true).unwrap();
+    let mut buf = [0u8; 1024];
+    assert!(
+        notify.recv(&mut buf).is_err(),
+        "the server said it was ready although its start failed"
+    );
+    assert!(!socket.exists(), "the failed start left its socket behind");
 }
