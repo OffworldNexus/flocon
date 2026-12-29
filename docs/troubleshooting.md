@@ -187,6 +187,24 @@ state. If the disk of the host was full, the error is [`No space left on device`
 A program still has a file open on the mount, or has its current directory there. `fuser -vm MOUNT_POINT` shows which.
 Close it, then unmount again.
 
+### `the unmount failed: MOUNT_POINT could not be unmounted`
+
+`flocon umount` could not unmount: a program still has a file open on the mount. Nothing was stopped, and Flocon keeps
+serving the image. Close the program, then run `flocon umount MOUNT_POINT` again. See [umount](reference.md#umount).
+
+### `the stop failed: Flocon stopped without folding its log into IMAGE`
+
+`flocon umount` unmounted, but the image is not complete: its log, `IMAGE-wal`, holds changes that are not in the image
+yet. Do not copy the image without that log. The reason is in the messages of the mount, with `--log-file` or in the
+system log, as `stop failed`. Most often it is `a reader still uses it`: a program read the image while Flocon stopped.
+Mount the image again, close the readers, and run `flocon umount` again: the stop folds the log into the image.
+
+### `no process serves IMAGE, so MOUNT_POINT is not a mount of it`
+
+The Flocon process that served the image was killed, or crashed, so its mount is dead. `flocon umount` does not remove it:
+do that with `fusermount3 -u MOUNT_POINT`. Then, if `IMAGE-wal` exists, mount the image again and run `flocon umount`:
+that folds the log into the image.
+
 ### Ctrl+C prints `unmounting`, and Flocon does not stop
 
 The mount is hidden, and Flocon waits for the programs that still use its files. A second Ctrl+C stops at once, with

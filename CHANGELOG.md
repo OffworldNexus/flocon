@@ -12,6 +12,9 @@
   their priority under systemd and with `--daemonize`, and to the file of the global `--log-file PATH` option in any
   mode. `flocon mount --daemonize` now refuses to start when there is no journal and no syslog, unless `--log-file` is given:
   before, its messages were lost. A panic is logged as an error too. See [where messages go](docs/reference.md#where-messages-go).
+- **`flocon umount MOUNT_POINT`:** unmounts a mount of Flocon, and returns 0 only once the image is complete and no process
+  holds it. `umount` and `fusermount3 -u` return before Flocon has finished writing, so they could not tell that. A failed
+  stop exits with 1, says why, and names the log to keep. See [umount](docs/reference.md#umount) and [backups](docs/durability.md#backups).
 
 ## 0.2.0 (2026-12-28)
 

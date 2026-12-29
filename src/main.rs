@@ -11,6 +11,7 @@ use std::sync::{Arc, OnceLock};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use flocon::mount::Mount;
 use flocon::store::{self, Options, Store};
+use flocon::unmount;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 use tracing::{Level, error, info, warn};
@@ -56,6 +57,11 @@ enum Command {
         #[command(flatten)]
         tuning: Tuning,
     },
+    /// Unmount a mount of Flocon, and wait until its image is complete and alone
+    ///
+    /// Returns 0 once the log is folded into the image and no process holds it: only then
+    /// is the image safe to copy. Otherwise it fails and says why, and names the log to keep.
+    Umount { mount_point: PathBuf },
     /// Serve an image to virtual machines, over virtio-fs
     Virtiofs {
         image: PathBuf,
@@ -380,6 +386,7 @@ fn main() -> ExitCode {
             daemonize,
             tuning,
         } => mount(image, mount_point, *daemonize, tuning),
+        Command::Umount { mount_point } => unmount::unmount(mount_point).map_err(Into::into),
         Command::Virtiofs {
             image,
             socket,
