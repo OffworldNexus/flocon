@@ -9,7 +9,7 @@ The suite in `bench/` answers two questions:
     root is Flocon over virtio-fs, installs packages, loads PostgreSQL, kills the
     VM, and checks that nothing acknowledged was lost.
 
-You need Docker, `uv`, and about 5 GB of disk. QEMU, virtiofsd and the rest live
+You need Docker with BuildKit (on Debian, the `docker-buildx` package), `uv`, and about 5 GB of disk. QEMU, virtiofsd and the rest live
 in Docker images. You also want `/dev/kvm`: without it the suite still works,
 but only [proves that things work](#without-kvm).
 
@@ -66,7 +66,8 @@ image per package, each mounted by the binary under test (`FLOCON_BIN`), stacked
 read-only with the overlayfs of Linux, a writable layer on top, and what each
 costs. Package-sized directories stacked the same way are measured beside them,
 as a labelled comparison. It runs in one container with the userland image,
-without a VM, and needs `CAP_SYS_ADMIN` for the mounts:
+without a VM, and needs `CAP_SYS_ADMIN` for the mounts. [Stacked images with
+overlayfs](stacked-images.md) gives the figures of a full run.
 
 ```bash
 # The binary is built and run under the lock, as the other examples do.
