@@ -31,7 +31,10 @@ ssh_opts=(-i "$key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new
   -o UserKnownHostsFile="$out/known_hosts" -o ConnectTimeout=15 -o ServerAliveInterval=20)
 
 # One phase: the script on standard input runs as root on the machine, and its output is kept.
-phase() { ssh "${ssh_opts[@]}" "$host" 'bash -s' | tee -a "$log"; }
+# A check that must fail is `fails CMD`: it ends the phase when CMD succeeds. A command that starts with `!` does not do that
+# under `set -e`, so it is never used for a check.
+fails_prelude='fails() { if "$@"; then echo "FAIL: this must fail: $*" >&2; exit 1; fi; }'
+phase() { { echo "$fails_prelude"; cat; } | ssh "${ssh_opts[@]}" "$host" 'bash -s' | tee -a "$log"; }
 say() { echo "== $*" | tee -a "$log"; }
 
 # Whatever happens, the journal of the units is kept, when the machine still answers.
@@ -253,7 +256,7 @@ for _ in $(seq 20); do
   sleep 1
 done
 test -n "$ended"
-! mountpoint -q /srv/data
+fails mountpoint -q /srv/data
 systemctl reset-failed flocon-mount@data.service
 test "$(systemctl is-active flocon-mount@data.service)" = inactive
 journalctl -u flocon-mount@data.service --after-cursor="$mark" --no-pager -o cat | grep -q 'stopped cleanly'
@@ -342,19 +345,21 @@ sync /srv/small-mnt/kept
 echo open >/srv/small-mnt/open
 # The program that fills the disk is not Flocon: the commit of the open write then fails, and the store stops.
 dd if=/dev/zero of=/srv/small/filler bs=1M 2>/dev/null || true
-! sync /srv/small-mnt/open 2>/dev/null
+fails sync /srv/small-mnt/open 2>/dev/null
 echo "ok: the disk filled up, and the commit of the open write failed"
 # A lookup that the stopped store refuses, then a pause: the kernel then stops keeping the attributes of the mount root, and
 # mountpoint may say that the path is no longer a mount, although the process still serves the image. Whether it does
 # depends on the kernel's cache, so the test does not rely on it: the stop must end the same way either way.
 ls /srv/small-mnt >/dev/null 2>&1 || true
 sleep 5
-kill -0 "$(systemctl show -p MainPID --value flocon-mount@small.service)"
+main="$(systemctl show -p MainPID --value flocon-mount@small.service)"
+test "$main" -gt 0
+kill -0 "$main"
 mark="$(journalctl -u flocon-mount@small.service -n 1 --show-cursor --no-pager | sed -n 's/^-- cursor: //p')"
 systemctl stop flocon-mount@small.service || true
 test "$(systemctl is-failed flocon-mount@small.service)" = failed
 journalctl -u flocon-mount@small.service --after-cursor="$mark" --no-pager -o cat | grep -q 'stop failed'
-! mountpoint -q /srv/small-mnt
+fails mountpoint -q /srv/small-mnt
 echo "ok: a stop of a stopped store leaves the unit failed, the mount gone, and the journal says stop failed"
 # With room on the disk again, the image starts, and a clean stop ends it.
 rm -f /srv/small/filler
@@ -396,7 +401,7 @@ timeout 60 sh -c 'read -r _ </root/hold-only.fifo'
 mark="$(journalctl -u flocon-mount@data.service -n 1 --show-cursor --no-pager | sed -n 's/^-- cursor: //p')"
 systemctl stop flocon-mount@data.service || true
 test "$(systemctl is-failed flocon-mount@data.service)" = failed
-! mountpoint -q /srv/data
+fails mountpoint -q /srv/data
 journalctl -u flocon-mount@data.service --after-cursor="$mark" --no-pager -o cat | grep -q 'stop failed'
 echo "ok: a stop that cannot fold the log fails the unit, the mount is gone, and the journal says stop failed"
 kill "$reader" 2>/dev/null || true
@@ -430,7 +435,7 @@ test "$(stat -c %a:%G /run/flocon/vm2.sock)" = 770:hv-test
 connect='import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])'
 runuser -u hvtest -- python3 -c "$connect" /run/flocon/vm.sock
 runuser -u hvtest -- python3 -c "$connect" /run/flocon/vm2.sock
-! runuser -u nobody -- python3 -c "$connect" /run/flocon/vm.sock 2>/dev/null
+fails runuser -u nobody -- python3 -c "$connect" /run/flocon/vm.sock 2>/dev/null
 echo "ok: both sockets belong to the group, its user connects to each, and nobody else does"
 systemctl restart flocon-virtiofs@vm.service
 test "$(stat -c %a:%G /run/flocon/vm2.sock)" = 770:hv-test

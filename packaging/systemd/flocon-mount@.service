@@ -17,7 +17,7 @@ ExecStart=/usr/bin/flocon mount $OPTIONS ${IMAGE} ${MOUNT_POINT}
 # and no message. A failed stop leaves the process serving the mount, or leaves the mount gone when the log could not be
 # folded, and the unit is failed with the reason in the journal. systemd does not run the stop of a failed unit again.
 ExecStop=/bin/sh -c 'test -n "$$EXIT_CODE" && exit 0; exec /usr/bin/flocon umount "$0"' ${MOUNT_POINT}
-# A start may take minutes for an image with much to fold, so it is waited for as long as a stop, not killed at 90 s.
+# A start that takes longer than the default 90 seconds is waited for, up to ten minutes, and is not killed at 90 s.
 TimeoutStartSec=10min
 # No signal is sent to the process. Its signal handler unmounts lazily, and then writes go past the image, so systemd
 # must not send one, and must not kill it: a stop that is slow is waited for. systemd warns that KillMode=none is

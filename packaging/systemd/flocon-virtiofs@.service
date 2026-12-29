@@ -15,7 +15,7 @@ RuntimeDirectoryPreserve=yes
 # OPTIONS is split on spaces, as on a command line, and is empty for the defaults.
 ExecStart=/usr/bin/flocon virtiofs $OPTIONS ${IMAGE} ${SOCKET}
 # A stop closes the image, which can take minutes after many writes: it is waited for, not ended by a kill after 90 s.
-# A start can take as long, for the same reason.
+# A start that takes longer than the default 90 seconds is waited for, up to ten minutes, and is not killed at 90 s.
 TimeoutStartSec=10min
 TimeoutStopSec=10min
 

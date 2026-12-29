@@ -33,8 +33,8 @@ sudo systemctl enable --now flocon-mount@data.service
   ```
 
 The service is ready once the filesystem is mounted, so a unit that depends on it starts after the mount. `enable --now`
-returns at that point. A start may take up to ten minutes (`TimeoutStartSec` in the units): an image with much to fold
-can take minutes to mount. At boot the image is mounted again, and at a shutdown the unit stops it.
+returns at that point. A start that takes longer than the default 90 seconds is waited for, up to ten minutes
+(`TimeoutStartSec` in the units). At boot the image is mounted again, and at a shutdown the unit stops it.
 
 ## Set up a server for virtual machines
 
@@ -63,7 +63,9 @@ RuntimeDirectoryMode=0750
 
 Put it on the template, not on one instance. Each start gives the shared directory, and the sockets in it, the group of the
 instance that starts: a drop-in on one instance takes the group away from the sockets of the others. `GROUP` is the group
-of the hypervisor's user. The directory and the sockets then belong to it, and a user outside that group cannot connect.
+of the hypervisor's user. The directory and the sockets then belong to it, and a user outside that group cannot connect. Every member of that group
+can read and change everything in every image served through these sockets, so use a dedicated group for the hypervisor's
+users, not a broad one such as `kvm`.
 The service is ready once the socket is listening, so a unit that depends on it starts after the server is ready.
 
 ## Depend on a service
@@ -138,6 +140,9 @@ What is left after a failed stop depends on the cause:
   sudo systemctl reset-failed flocon-virtiofs@vm.service
   sudo systemctl start flocon-virtiofs@vm.service
   ```
+
+A crash, or a kill for lack of memory, of the process is not a failed stop: the mount may stay dead, and programs get
+`Transport endpoint is not connected`. See [troubleshooting](troubleshooting.md#while-mounted) for how to remove it.
 
 ## Messages
 
