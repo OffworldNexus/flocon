@@ -3,8 +3,8 @@
 ## 0.3.0 (not released yet)
 
 - **The owner's data model:** the image holds the tables `inode`, `link`, `block` and `xattr` of the model the storage
-  engine had before its rewrite, with foreign keys and cascading deletes. The only additions are `inode.flags`, and the
-  duplicate block index is gone.
+  engine had before its rewrite, with foreign keys and cascading deletes. The only difference is that the duplicate
+  block index is gone.
 - **No limit on the number of files:** a file's number is the row ID of its inode, 64 bits, instead of 32 bits of chunk
   ids. The reuse of freed numbers is gone: SQLite gives the number after the highest one in use.
 - **Image format 3:** images of the previous format, such as those of 0.2.0, are refused. There is no migration.

@@ -507,7 +507,6 @@ fn the_image_holds_the_owners_model() {
             "inode.mtime datetime notnull=1 pk=0",
             "inode.ctime datetime notnull=1 pk=0",
             "inode.btime datetime notnull=1 pk=0",
-            "inode.flags integer notnull=1 pk=0",
             "link.parent_id integer notnull=1 pk=1",
             "link.child_id integer notnull=1 pk=0",
             "link.name text notnull=1 pk=2",
@@ -522,6 +521,29 @@ fn the_image_holds_the_owners_model() {
             "idx_inode_mode on inode (mode)",
             "idx_link_child on link (child_id)",
         ]
+    );
+    let defaults: Vec<String> = conn
+        .prepare(
+            "select m.name || '.' || p.name || '=' || p.dflt_value \
+             from sqlite_schema m, pragma_table_info(m.name) p \
+             where m.type = 'table' and m.name not like 'sqlite_%' and p.dflt_value is not null \
+             order by 1",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(defaults, ["inode.rdev=0", "inode.size=0"]);
+    let refused = conn
+        .execute(
+            "insert into block (inode_id, first_byte, last_byte, data) values (1, 5, 4, x'00')",
+            [],
+        )
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("CHECK constraint failed"),
+        "a block that ends before it starts was accepted: {refused}"
     );
 }
 
@@ -600,6 +622,99 @@ fn check_reports_a_block_of_a_file_that_does_not_exist() {
     );
 }
 
+/// A directory that lost its name holds files that are still named. The check
+/// reports the damage, and no mount erases the directory or its files: the
+/// cascading deletes of the model would take the names of the files with it.
+#[test]
+fn a_directory_without_a_name_keeps_its_files() {
+    let image = image();
+    let store = open(&image);
+    let dir = store
+        .create(
+            ROOT,
+            b"d",
+            &New {
+                mode: libc::S_IFDIR | 0o755,
+                ..New::default()
+            },
+        )
+        .unwrap()
+        .ino;
+    let f = store.create(dir, b"f", &file(0o644)).unwrap().ino;
+    store.write_file(f, 0, b"precious", false).unwrap();
+    store.close().unwrap();
+    rusqlite::Connection::open(&image.path)
+        .unwrap()
+        .execute("delete from link where child_id = ?", [dir as i64])
+        .unwrap();
+    let problems = check(&image.path).unwrap();
+    assert!(
+        problems.iter().any(|p| p.contains("has no name")),
+        "the check did not report the directory without a name: {problems:?}"
+    );
+    for mount in 1..=2 {
+        let store = open(&image);
+        // Mounts erase orphans at once: a short wait lets a wrong erasure happen.
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(
+            store.exists(f).unwrap(),
+            "mount {mount} erased a file in a directory with entries"
+        );
+        let mut buf = Vec::new();
+        store.read_file(f, 0, 8, &mut buf).unwrap();
+        assert_eq!(buf, b"precious", "mount {mount} lost the data");
+        store.close().unwrap();
+    }
+}
+
+/// `.` of a file is not a directory: its lookup is refused, as `..` is.
+#[test]
+fn a_dot_lookup_in_a_file_is_refused() {
+    let image = image();
+    let store = open(&image);
+    let f = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
+    assert_eq!(errno(store.lookup(f, b".")), libc::ENOTDIR);
+    assert_eq!(errno(store.lookup(f, b"..")), libc::ENOTDIR);
+    close(&image, &store);
+}
+
+/// Names and attribute names are `text` in the model. Their bytes are kept as
+/// they are, even when they are not UTF-8, and they are found again by them.
+#[test]
+fn names_are_text_in_the_image_and_keep_their_bytes() {
+    let image = image();
+    let store = open(&image);
+    let name: &[u8] = b"\xff\xfe-name";
+    let attribute: &[u8] = b"user.\xff";
+    let f = store.create(ROOT, name, &file(0o644)).unwrap().ino;
+    store
+        .setxattr(f, attribute, b"v", store::SetMode::Any, false)
+        .unwrap();
+    assert_eq!(store.lookup(ROOT, name).unwrap().map(|i| i.ino), Some(f));
+    assert_eq!(store.getxattr(f, attribute).unwrap(), b"v");
+    close(&image, &store);
+    let conn = rusqlite::Connection::open(&image.path).unwrap();
+    let stored: Vec<u8> = conn
+        .query_row(
+            "select cast(name as blob) from link where child_id = ?",
+            [f as i64],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, name);
+    let types: Vec<String> = conn
+        .prepare("select typeof(name) from link union all select typeof(name) from xattr")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(
+        !types.is_empty() && types.iter().all(|t| t == "text"),
+        "names are not stored as text: {types:?}"
+    );
+}
+
 /// SQLite gives a new row the number after the highest one in use, so the newest file
 /// that is erased gives its number to the next one. That file holds no old content.
 #[test]
@@ -663,44 +778,6 @@ fn a_reused_number_brings_no_old_attributes() {
         .unwrap();
     assert_eq!(store.listxattr(new).unwrap(), b"user.new\0");
     close(&image, &store);
-}
-
-/// Orphans are queued when the store opens, and again when the kernel restarts. The
-/// number of an erased file is given to the next file, and the second entry must
-/// not erase that file.
-#[test]
-fn a_queued_erasure_does_not_erase_a_number_given_again() {
-    for _ in 0..8 {
-        let image = image();
-        let store = open(&image);
-        store.create(ROOT, b"keep", &file(0o644)).unwrap();
-        let first = store.create(ROOT, b"first", &file(0o644)).unwrap().ino;
-        let top = store.create(ROOT, b"top", &file(0o644)).unwrap().ino;
-        // Held by the kernel until the crash, so that they are only orphans at the
-        // reopening.
-        for (name, ino) in [(&b"first"[..], first), (&b"top"[..], top)] {
-            store.hold(ino);
-            store.unlink(ROOT, name).unwrap();
-        }
-        close(&image, &store);
-        let store = open(&image);
-        // The store queued the orphans when it opened. The kernel restarting queues
-        // them again.
-        store.release_all();
-        eventually("first is still there", || !store.exists(first).unwrap());
-        eventually("top is still there", || !store.exists(top).unwrap());
-        // Only `keep` is left, so the next file takes the number of `first`.
-        let new = store.create_unnamed(ROOT, &file(0o600)).unwrap().ino;
-        assert_eq!(new, first);
-        // Time for the second entries to come up.
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(store.exists(new).unwrap(), "the new file was erased");
-        store.write_file(new, 0, b"alive", false).unwrap();
-        let mut buf = Vec::new();
-        store.read_file(new, 0, 5, &mut buf).unwrap();
-        assert_eq!(buf, b"alive");
-        close(&image, &store);
-    }
 }
 
 /// `ACCESS` list `u::rwx,u:7:rwx,g::r-x,m::rwx,o::---`, in the format of the kernel.

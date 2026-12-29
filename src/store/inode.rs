@@ -7,16 +7,6 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use super::error::{Result, refuse};
 use super::{Ino, ROOT, Store, Tx, acl, data, xattr};
 
-/// The file may have extended attributes. Kernels ask for some of them on every
-/// access, and this answers without a query for the many files without any.
-pub const HAS_XATTR: u32 = 1;
-/// The file has an access ACL, which must follow changes of the mode.
-pub const HAS_ACCESS_ACL: u32 = 2;
-/// The directory has a default ACL, which new files inherit.
-pub const HAS_DEFAULT_ACL: u32 = 4;
-/// The file has capabilities (`security.capability`), lost when it is modified.
-pub const HAS_CAPS: u32 = 8;
-
 /// Times are nanoseconds since 1970.
 pub fn now() -> i64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
@@ -25,8 +15,8 @@ pub fn now() -> i64 {
     }
 }
 
-/// What the kernel is told about a file. `ino` and the times, mode, owner, size
-/// and flags are columns of the `inode` row.
+/// What the kernel is told about a file. `ino`, the times, mode, owner, size and
+/// rdev are columns of the `inode` row.
 ///
 /// `nlink`, `parent` and `alloc` are not columns: the model keeps the names in
 /// `link` and the data in `block`, and they are counted from those. [`Inode::load`]
@@ -42,7 +32,6 @@ pub struct Inode {
     /// Names that lead to the file. A directory counts its `.` and the `..` of
     /// each subdirectory, and an erased-to-be file has none.
     pub nlink: u32,
-    pub flags: u32,
     /// The directory that names a directory: its own for the root.
     pub parent: Ino,
     pub size: u64,
@@ -66,7 +55,6 @@ macro_rules! columns {
                           where l.parent_id = i.id and c.mode & 61440 = 16384) \
                 else 0 end) \
           else (select count(*) from link where child_id = i.id) end), \
-         i.flags, \
          (case when i.id = 1 then 1 else ifnull((select parent_id from link where child_id = i.id limit 1), 0) end), \
          i.size, \
          (select ifnull(sum(length(b.data)), 0) from block b where b.inode_id = i.id), \
@@ -78,7 +66,7 @@ pub(super) use columns;
 /// The same columns as `columns!`, for the loads that leave the derived ones at zero.
 macro_rules! row {
     () => {
-        "i.id, i.mode, i.uid, i.gid, i.rdev, 0, i.flags, 0, i.size, 0, i.atime, i.mtime, i.ctime, i.btime"
+        "i.id, i.mode, i.uid, i.gid, i.rdev, 0, 0, i.size, 0, i.atime, i.mtime, i.ctime, i.btime"
     };
 }
 
@@ -91,14 +79,13 @@ impl Inode {
             gid: r.get(3)?,
             rdev: r.get(4)?,
             nlink: r.get(5)?,
-            flags: r.get(6)?,
-            parent: r.get::<_, i64>(7)? as u64,
-            size: r.get::<_, i64>(8)? as u64,
-            alloc: r.get::<_, i64>(9)? as u64,
-            atime: r.get(10)?,
-            mtime: r.get(11)?,
-            ctime: r.get(12)?,
-            btime: r.get(13)?,
+            parent: r.get::<_, i64>(6)? as u64,
+            size: r.get::<_, i64>(7)? as u64,
+            alloc: r.get::<_, i64>(8)? as u64,
+            atime: r.get(9)?,
+            mtime: r.get(10)?,
+            ctime: r.get(11)?,
+            btime: r.get(12)?,
         })
     }
 
@@ -155,8 +142,8 @@ impl Inode {
     /// Writes the row. With `ino` 0, SQLite gives it a number.
     pub fn insert_row(&self, conn: &Connection) -> Result<Ino> {
         conn.prepare_cached(
-            "insert into inode (id, mode, uid, gid, rdev, flags, size, atime, mtime, ctime, btime) \
-             values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "insert into inode (id, mode, uid, gid, rdev, size, atime, mtime, ctime, btime) \
+             values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )?
         .execute(params![
             (self.ino != 0).then_some(self.ino as i64),
@@ -164,7 +151,6 @@ impl Inode {
             self.uid,
             self.gid,
             self.rdev,
-            self.flags,
             self.size as i64,
             self.atime,
             self.mtime,
@@ -179,14 +165,13 @@ impl Inode {
         tx.touch(self.ino);
         tx.conn
             .prepare_cached(
-                "update inode set mode = ?, uid = ?, gid = ?, flags = ?, size = ?, \
+                "update inode set mode = ?, uid = ?, gid = ?, size = ?, \
                  atime = ?, mtime = ?, ctime = ? where id = ?",
             )?
             .execute(params![
                 self.mode,
                 self.uid,
                 self.gid,
-                self.flags,
                 self.size as i64,
                 self.atime,
                 self.mtime,
@@ -224,9 +209,7 @@ impl Inode {
                 self.mode &= !libc::S_ISGID;
             }
         }
-        if self.flags & HAS_CAPS != 0 {
-            xattr::delete(conn, self, xattr::CAPS)?;
-        }
+        xattr::delete(conn, self.ino, xattr::CAPS)?;
         Ok(())
     }
 }
@@ -240,6 +223,14 @@ pub(super) fn linked(conn: &Connection, ino: Ino) -> Result<bool> {
     Ok(conn
         .prepare_cached("select exists (select 1 from link where child_id = ?)")?
         .query_row([ino as i64], |r| r.get(0))?)
+}
+
+/// Whether a directory holds names. One that does is never erased: its names
+/// would go with it, and then the names of the files in it.
+pub(super) fn has_entries(conn: &Connection, dir: Ino) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("select exists (select 1 from link where parent_id = ?)")?
+        .query_row([dir as i64], |r| r.get(0))?)
 }
 
 /// The directory that names `dir`. The root is its own. A directory without a
@@ -297,11 +288,9 @@ impl Store {
             inode.gid = c.gid.unwrap_or(inode.gid);
             if let Some(mode) = c.mode {
                 inode.mode = inode.kind() | (mode & 0o7777);
-                if inode.flags & HAS_ACCESS_ACL != 0
-                    && let Some(raw) = xattr::load(tx.conn, ino, acl::ACCESS)?
-                {
+                if let Some(raw) = xattr::load(tx.conn, ino, acl::ACCESS)? {
                     let acl = acl::Acl::parse(&raw)?.with_mode(inode.mode);
-                    xattr::store(tx.conn, &mut inode, acl::ACCESS, &acl.to_bytes())?;
+                    xattr::store(tx.conn, ino, acl::ACCESS, &acl.to_bytes())?;
                 }
             }
             inode.atime = c.atime.unwrap_or(inode.atime);

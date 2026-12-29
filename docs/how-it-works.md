@@ -18,7 +18,7 @@ It is a normal SQLite database, with the tables of its model, which the engine i
 
 | Table | Content |
 | --- | --- |
-| `inode` | One row per file: its number, type, mode, owner, size, times, and flags. |
+| `inode` | One row per file: its number, type, mode, owner, size and times. |
 | `link` | One row per name: the directory, the name, the inode it leads to. A file without a name has none. |
 | `block` | The data, by pieces of 64 KiB: the bytes a piece covers, and its data. |
 | `xattr` | Extended attributes, ACLs included. |
@@ -29,7 +29,9 @@ file holds are the data of its `block` rows.
 
 A block is one piece of 64 KiB of a file, at the position its `first_byte` gives. Its data may be shorter than the piece:
 what is missing at its end reads as zeros, so a small file takes little space. A missing block is a hole. Erasing a
-file deletes its blocks in batches, then its row, and the foreign keys delete its names and attributes with it.
+file deletes its blocks in batches, then its row, and the foreign keys delete its names and attributes with it. A directory
+that still holds names is never erased, since its names would go with it, and the names of its files with them: `flocon
+check` reports a directory that holds names and has none.
 
 The image has format 3. An image of any other format, such as those of Flocon 0.2.0, is refused: there is no migration.
 

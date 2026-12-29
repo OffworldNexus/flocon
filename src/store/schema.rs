@@ -1,10 +1,10 @@
 //! The on-disk format, and how connections to it are configured.
 //!
 //! The tables are the owner's model, as it was before the rewrite of the storage
-//! engine: `migrations/2025-07-05-000001_create_tables/up.sql` at `9bad63d~1`. Two
-//! differences only: `inode.flags` has been added, and of the two identical block
-//! indexes, `idx_block_range` is the one kept. The engine is built on the model,
-//! not the other way round. Images of the previous format are refused.
+//! engine: `migrations/2025-07-05-000001_create_tables/up.sql` at `9bad63d~1`. One
+//! difference only: of the two identical block indexes, `idx_block_range` is the
+//! one kept. The engine is built on the model, not the other way round. Images of
+//! the previous format are refused.
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
@@ -46,8 +46,7 @@ create table inode (
     atime datetime not null,         -- Access time
     mtime datetime not null,         -- Modification time
     ctime datetime not null,         -- Change time
-    btime datetime not null,         -- Birth/creation time
-    flags integer not null default 0 -- Immutable, append-only, and which attributes the file has
+    btime datetime not null          -- Birth/creation time
 );
 
 -- Directory structure - links between parent and child inodes
@@ -132,7 +131,6 @@ pub fn create(path: &Path, mode: u32, uid: u32, gid: u32) -> Result<()> {
         gid,
         rdev: 0,
         nlink: 2,
-        flags: 0,
         parent: ROOT,
         size: 0,
         alloc: 0,

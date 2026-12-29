@@ -7,8 +7,7 @@ use std::path::Path;
 use rusqlite::Connection;
 
 use super::error::Result;
-use super::inode::{HAS_ACCESS_ACL, HAS_CAPS, HAS_DEFAULT_ACL, HAS_XATTR};
-use super::{CHUNK, Ino, ROOT, acl, resolve, schema, take, xattr};
+use super::{CHUNK, Ino, ROOT, resolve, schema, take};
 
 /// Lists what is wrong with an image, in sentences. Nothing is written to the
 /// image or to its `-wal`, which is read as it is. SQLite may create an empty
@@ -31,7 +30,6 @@ pub fn check(path: &Path) -> Result<Vec<String>> {
     check_foreign_keys(&conn, &mut problems)?;
     check_tree(&conn, &mut problems)?;
     check_data(&conn, &mut problems)?;
-    check_xattrs(&conn, &mut problems)?;
     Ok(problems)
 }
 
@@ -50,11 +48,13 @@ fn check_foreign_keys(conn: &Connection, problems: &mut Vec<String>) -> Result<(
     Ok(())
 }
 
-/// Every directory has one name, except the root, which has none. Every name
-/// leads from a directory, and every directory leads to the root.
+/// Every name leads from a directory, and every directory that holds names has
+/// one itself. Every directory has one name, except the root, which has none, and
+/// every directory leads to the root.
 fn check_tree(conn: &Connection, problems: &mut Vec<String>) -> Result<()> {
     let mut names: HashMap<Ino, u32> = HashMap::new();
     let mut parents: HashMap<Ino, Ino> = HashMap::new();
+    let mut holders: HashSet<Ino> = HashSet::new();
     let mut query = conn.prepare(
         "select l.parent_id, l.child_id, ifnull(p.mode, 0), ifnull(c.mode, 0), hex(l.name) \
          from link l left join inode p on p.id = l.parent_id left join inode c on c.id = l.child_id",
@@ -76,12 +76,20 @@ fn check_tree(conn: &Connection, problems: &mut Vec<String>) -> Result<()> {
             ));
         }
         *names.entry(child).or_default() += 1;
+        holders.insert(parent);
         if is_dir(mode) && parents.insert(child, parent).is_some() {
             problems.push(format!("directory {child} has more than one name"));
         }
     }
     if names.contains_key(&ROOT) {
         problems.push("the root has a name".to_string());
+    }
+    // A directory without a name, holding entries, is damage: the mount would erase
+    // it with its entries, and then the files they name.
+    for &dir in &holders {
+        if dir != ROOT && !names.contains_key(&dir) {
+            problems.push(format!("directory {dir} holds entries but has no name"));
+        }
     }
     // Every directory has one parent, so whatever does not lead to the root is
     // in a loop, or in a directory nobody names.
@@ -155,36 +163,6 @@ fn check_data(conn: &Connection, problems: &mut Vec<String>) -> Result<()> {
         problems.push(format!(
             "inode {ino} has more than one block at byte {first}"
         ));
-    }
-    Ok(())
-}
-
-/// Every attribute belongs to an inode, whose flags announce it.
-fn check_xattrs(conn: &Connection, problems: &mut Vec<String>) -> Result<()> {
-    let mut query = conn.prepare(
-        "select x.inode_id, x.name, i.flags from xattr x left join inode i on i.id = x.inode_id",
-    )?;
-    let mut rows = query.query([])?;
-    while let Some(r) = rows.next()? {
-        let ino: i64 = r.get(0)?;
-        let name: Vec<u8> = r.get(1)?;
-        let needed = HAS_XATTR
-            | match name.as_slice() {
-                acl::ACCESS => HAS_ACCESS_ACL,
-                acl::DEFAULT => HAS_DEFAULT_ACL,
-                xattr::CAPS => HAS_CAPS,
-                _ => 0,
-            };
-        match r.get::<_, Option<u32>>(2)? {
-            None => problems.push(format!(
-                "an extended attribute belongs to inode {ino}, which does not exist"
-            )),
-            Some(flags) if flags & needed != needed => problems.push(format!(
-                "inode {ino} does not say it has attribute {}",
-                String::from_utf8_lossy(&name)
-            )),
-            Some(_) => {}
-        }
     }
     Ok(())
 }

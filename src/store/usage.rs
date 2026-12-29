@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::collections::hash_map::{Entry, HashMap};
 
 use super::error::Result;
-use super::inode::linked;
+use super::inode::{has_entries, linked};
 use super::{Ino, Inode, Store, data, lock};
 
 /// Blocks erased at once: other operations wait in the meantime.
@@ -111,12 +111,15 @@ impl Store {
     /// Erases part of a file without a name. Returns true when nothing is left.
     pub(super) fn erase_some(&self, ino: Ino) -> Result<bool> {
         self.mutate(0, |tx| {
-            // It may have a name again. Then it is not erased, and not queued either.
+            // It may have a name again, or hold names if it is a directory: then it
+            // is not erased, and not queued either. Erasing a directory would take
+            // its names, and those of the files in it, with it.
             let orphan = tx
                 .conn
                 .prepare_cached("select 1 from inode where id = ?")?
                 .exists([ino as i64])?
-                && !linked(tx.conn, ino)?;
+                && !linked(tx.conn, ino)?
+                && !has_entries(tx.conn, ino)?;
             if !orphan {
                 let mut usage = lock(&self.usage);
                 usage.queued.remove(&ino);

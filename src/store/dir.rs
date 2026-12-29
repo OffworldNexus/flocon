@@ -6,8 +6,8 @@
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::error::{Result, refuse};
-use super::inode::{HAS_DEFAULT_ACL, Inode, columns, linked, now, parent_of};
-use super::{Ino, Store, Tx, acl, data, xattr};
+use super::inode::{Inode, columns, linked, now, parent_of};
+use super::{Ino, Name, Store, Tx, acl, data, xattr};
 
 const NAME_MAX: usize = 255;
 /// Positions 1 and 2 of a listing are `.` and `..`.
@@ -76,7 +76,7 @@ fn check_name(name: &[u8]) -> Result<()> {
 fn find(conn: &Connection, parent: Ino, name: &[u8]) -> Result<Option<Dirent>> {
     Ok(conn
         .prepare_cached("select rowid, child_id from link where parent_id = ? and name = ?")?
-        .query_row(params![parent as i64, name], |r| {
+        .query_row(params![parent as i64, Name(name)], |r| {
             Ok(Dirent {
                 rowid: r.get(0)?,
                 child: r.get::<_, i64>(1)? as u64,
@@ -101,7 +101,7 @@ fn load_target(conn: &Connection, parent: Ino, name: &[u8]) -> Result<Inode> {
 fn add(tx: &Tx<'_>, parent: Ino, name: &[u8], child: Ino) -> Result<()> {
     tx.conn
         .prepare_cached("insert into link (parent_id, child_id, name) values (?, ?, ?)")?
-        .execute(params![parent as i64, child as i64, name])?;
+        .execute(params![parent as i64, child as i64, Name(name)])?;
     Ok(())
 }
 
@@ -143,7 +143,6 @@ fn create_inode(tx: &Tx<'_>, dir: &Inode, new: &New<'_>) -> Result<Inode> {
         gid: new.gid,
         rdev: 0,
         nlink: 0,
-        flags: 0,
         parent: 0,
         size: 0,
         alloc: 0,
@@ -163,10 +162,10 @@ fn create_inode(tx: &Tx<'_>, dir: &Inode, new: &New<'_>) -> Result<Inode> {
         }
     }
     let symlink = inode.kind() == libc::S_IFLNK;
-    let inherited = if dir.flags & HAS_DEFAULT_ACL != 0 && !symlink {
-        xattr::load(tx.conn, dir.ino, acl::DEFAULT)?
-    } else {
+    let inherited = if symlink {
         None
+    } else {
+        xattr::load(tx.conn, dir.ino, acl::DEFAULT)?
     };
     // A default ACL takes the place of the umask.
     let access = match &inherited {
@@ -183,15 +182,15 @@ fn create_inode(tx: &Tx<'_>, dir: &Inode, new: &New<'_>) -> Result<Inode> {
     }
     inode.ino = inode.insert(tx)?;
     if let Some(access) = access.filter(|a| a.is_extended()) {
-        xattr::store(tx.conn, &mut inode, acl::ACCESS, &access.to_bytes())?;
+        xattr::store(tx.conn, inode.ino, acl::ACCESS, &access.to_bytes())?;
     }
     if let (true, Some(raw)) = (inode.is_dir(), &inherited) {
-        xattr::store(tx.conn, &mut inode, acl::DEFAULT, raw)?;
+        xattr::store(tx.conn, inode.ino, acl::DEFAULT, raw)?;
     }
     if !new.target.is_empty() {
         data::write(tx.conn, &mut inode, 0, new.target)?;
     }
-    if inode.flags != 0 || inode.size != 0 {
+    if inode.size != 0 {
         inode.save(tx)?;
     }
     Ok(inode)
@@ -218,7 +217,13 @@ impl Store {
             return refuse(libc::ENAMETOOLONG);
         }
         if name == b"." {
-            return self.getattr(parent).map(Some);
+            // A file has no `.`, as it has no entries: the lookup is refused, as `..` is.
+            return self
+                .view(parent, |conn| {
+                    Inode::load_dir(conn, parent)?;
+                    Inode::load(conn, parent)
+                })
+                .map(Some);
         }
         if name == b".." {
             let up = self.view(parent, |conn| {
@@ -232,7 +237,7 @@ impl Store {
             |conn| {
                 let found = conn
                     .prepare_cached(LOOKUP)?
-                    .query_row(params![parent as i64, name], Inode::from_row)
+                    .query_row(params![parent as i64, Name(name)], Inode::from_row)
                     .optional()?;
                 if found.is_none() {
                     // Tells a missing name from a missing or unsuitable parent.
@@ -278,8 +283,12 @@ impl Store {
                 let read = |r: &Row<'_>| {
                     Ok(DirItem {
                         inode: Inode::from_row(r)?,
-                        name: r.get(14)?,
-                        position: r.get::<_, i64>(15)? as u64 + DOTS,
+                        name: r
+                            .get_ref(13)?
+                            .as_bytes()
+                            .map_err(rusqlite::Error::from)?
+                            .to_vec(),
+                        position: r.get::<_, i64>(14)? as u64 + DOTS,
                     })
                 };
                 let mut query = conn.prepare_cached(LIST)?;
@@ -469,7 +478,7 @@ impl Store {
                         orphan = unlinked(tx, replaced, now)?.then_some(ino);
                     }
                     conn.prepare_cached("update link set parent_id = ?, name = ? where rowid = ?")?
-                        .execute(params![to as i64, new_name, entry.rowid])?;
+                        .execute(params![to as i64, Name(new_name), entry.rowid])?;
                     if mode == RenameMode::Whiteout {
                         let new = New {
                             mode: libc::S_IFCHR,
