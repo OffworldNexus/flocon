@@ -1397,3 +1397,48 @@ fn a_failed_stop_of_a_daemonized_mount_is_an_error_in_the_journal() {
         "not named flocon"
     );
 }
+
+/// The next datagram that holds `needle`, from a fake system log, for at most `STOP_PATIENCE`.
+fn datagram_with(socket: &std::os::unix::net::UnixDatagram, needle: &str) -> String {
+    socket.set_read_timeout(Some(STOP_PATIENCE)).unwrap();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = socket
+            .recv(&mut buf)
+            .unwrap_or_else(|e| panic!("no datagram holds {needle:?}: {e}"));
+        let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+        if text.contains(needle) {
+            return text;
+        }
+    }
+}
+
+/// A system log that restarts is a new socket at the same path. The daemon's connection to the
+/// old one is dead, so its stop line must be sent again on a new connection, or it is lost.
+#[test]
+#[ignore = "needs /dev/fuse and the right to mount: run by tests/conformance/run"]
+fn a_restarted_system_log_still_gets_the_stop_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("image");
+    store::create(&image, 0o755, 0, 0).unwrap();
+    let mnt = dir.path().join("mnt");
+    fs::create_dir(&mnt).unwrap();
+    let syslog_path = dir.path().join("syslog");
+    let first = std::os::unix::net::UnixDatagram::bind(&syslog_path).unwrap();
+    let started = Command::new(flocon_bin())
+        .env("FLOCON_JOURNAL_SOCKET", "/nonexistent/journal")
+        .env("FLOCON_SYSLOG_SOCKET", &syslog_path)
+        .args(["mount", "--daemonize"])
+        .arg(&image)
+        .arg(&mnt)
+        .output()
+        .unwrap();
+    report(&started);
+    assert!(started.status.success(), "the daemon did not start");
+    drop(first);
+    fs::remove_file(&syslog_path).unwrap();
+    let second = std::os::unix::net::UnixDatagram::bind(&syslog_path).unwrap();
+    unmount(&mnt);
+    let text = datagram_with(&second, "stopped cleanly");
+    assert!(text.starts_with("<30>flocon["), "{text}");
+}

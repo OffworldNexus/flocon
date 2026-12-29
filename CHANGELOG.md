@@ -8,6 +8,10 @@
 - **No limit on the number of files:** a file's number is the row ID of its inode, 64 bits, instead of 32 bits of chunk
   ids. The reuse of freed numbers is gone: SQLite gives the number after the highest one in use.
 - **Image format 3:** images of the previous format, such as those of 0.2.0, are refused. There is no migration.
+- **Logging:** messages go to standard error in a terminal, to the journal (or to syslog where there is no journal) with
+  their priority under systemd and with `--daemonize`, and to the file of the global `--log-file PATH` option in any
+  mode. `flocon --daemonize` now refuses to start when there is no journal and no syslog, unless `--log-file` is given:
+  before, its messages were lost. A panic is logged as an error too. See [where messages go](docs/reference.md#where-messages-go).
 
 ## 0.2.0 (2026-12-28)
 

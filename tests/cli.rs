@@ -192,3 +192,93 @@ fn a_daemon_with_a_log_file_keeps_its_messages_without_a_system_log() {
     let kept = std::fs::read_to_string(&log).unwrap_or_default();
     assert!(kept.contains("invalid mountpoint"), "the file has: {kept}");
 }
+
+/// The next datagram that holds `needle`, from a fake system log. It fails after five seconds
+/// without one.
+fn datagram_with(socket: &std::os::unix::net::UnixDatagram, needle: &str) -> String {
+    socket
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = socket
+            .recv(&mut buf)
+            .unwrap_or_else(|e| panic!("no datagram holds {needle:?}: {e}"));
+        let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+        if text.contains(needle) {
+            return text;
+        }
+    }
+}
+
+/// A daemon that fails to start sends the failure to the system log, when there is one: the
+/// syslog socket here, since the journal is absent. The failure is an error (priority 3).
+#[test]
+fn a_failed_daemon_start_is_sent_to_the_system_log() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let image = dir.path().join("disk.flocon");
+    flocon::store::create(&image, 0o755, 0, 0).unwrap();
+    let syslog_path = dir.path().join("syslog");
+    let syslog = std::os::unix::net::UnixDatagram::bind(&syslog_path).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_flocon"))
+        .env("FLOCON_JOURNAL_SOCKET", "/nonexistent/journal")
+        .env("FLOCON_SYSLOG_SOCKET", &syslog_path)
+        .args(["mount", "--daemonize"])
+        .arg(&image)
+        .arg(dir.path().join("missing"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let text = datagram_with(&syslog, "invalid mountpoint");
+    assert!(
+        text.starts_with("<27>flocon["),
+        "not an error from flocon: {text}"
+    );
+}
+
+/// Under systemd, standard error is the journal's own stream: `JOURNAL_STREAM` names it. The
+/// messages go to the journal alone, with their priority, and none is written to the stream.
+#[test]
+fn under_systemd_messages_go_to_the_journal_and_not_to_standard_error() {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::net::{UnixDatagram, UnixStream};
+    use std::process::Stdio;
+
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let journal_path = dir.path().join("journal");
+    let journal = UnixDatagram::bind(&journal_path).unwrap();
+    let (mut stream, child_end) = UnixStream::pair().unwrap();
+    let stream_id = {
+        let meta = std::fs::metadata(format!("/proc/self/fd/{}", child_end.as_raw_fd())).unwrap();
+        format!("{}:{}", meta.dev(), meta.ino())
+    };
+    let status = Command::new(env!("CARGO_BIN_EXE_flocon"))
+        .env("FLOCON_JOURNAL_SOCKET", &journal_path)
+        .env("FLOCON_SYSLOG_SOCKET", "/nonexistent/syslog")
+        .env("JOURNAL_STREAM", stream_id)
+        .arg("mount")
+        .arg(dir.path().join("missing.flocon"))
+        .arg(dir.path().join("mnt"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(OwnedFd::from(child_end)))
+        .status()
+        .unwrap();
+    assert!(!status.success());
+    let text = datagram_with(&journal, "cannot open");
+    assert!(
+        text.starts_with("PRIORITY=3\n"),
+        "not an error in the journal: {text}"
+    );
+    stream.set_nonblocking(true).unwrap();
+    let mut written = Vec::new();
+    let _ = stream.read_to_end(&mut written);
+    assert!(
+        written.is_empty(),
+        "standard error got: {}",
+        String::from_utf8_lossy(&written)
+    );
+}

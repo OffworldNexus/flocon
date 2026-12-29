@@ -30,9 +30,19 @@ internals. Nothing is written per request at `info`.
 - A daemon with no system log, which is neither the journal nor syslog, does not start unless `--log-file` is given. It
   says so on standard error, before it goes to the background, so that its messages have a home.
 - A log file that cannot be opened stops the command before anything else, and the message names the file.
-- A destination that fails, such as a log file whose disk is full, is dropped. Its failure is written to the others as an
-  error: `cannot write to the log file PATH: ...; its messages are not written from now on`. A message that has no
-  destination left is not written. Keep a terminal, a system log or a log file where you can read the messages.
+- A destination that fails is kept, and the next message tries it again. Its failure is written to the others once, as an
+  error when it starts: `cannot write to the log file PATH: ...; its messages are lost until it writes again`. When it
+  writes again, the others are told once more, at `info`. A destination that fails for one message loses that message.
+- A system log that restarted is a new socket. Flocon connects to it again when a message fails, and tries that message
+  once more, so the stop line of a daemon reaches a restarted journal or syslog.
+- A message longer than one datagram is cut into pieces: 64 KiB for the journal, 8 KiB for syslog, which cuts long lines.
+- A panic is written to the same destinations, at `error`, with its thread and its place in the source. Without a
+  terminal, a panic that was only printed to standard error would be lost. A message that waits for the lock, because a
+  panic happened while it was held, goes out with the next message; if the process aborts first, it is lost with it.
+- Libraries that log through the `log` crate are written too. Their `log.*` fields, which name the paths of the machine
+  that built them, are left out.
+- Keep a terminal, a system log or a log file where you can read the messages: a message has no destination once all
+  of them have failed, and then it is lost.
 - To rotate a log file, truncate it in place, for example with `truncate -s 0 PATH`. Flocon does not reopen files, and it
   keeps writing to a file that was moved away, so moving it is no rotation.
 
