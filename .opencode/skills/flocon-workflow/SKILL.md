@@ -164,8 +164,9 @@ someone who will not read the diff:
 - at least one check ran, and every check passed
 - the reviewer recorded PASS with `flocon_verdict`
 - no human feedback waits for a reply, and no approver requested changes
-- an approver commented `/approve <head sha>`, if the PR is labelled `needs-approval`, comes from `release/*`, or touches
-  the harness: `.opencode/`, `bin/`, `.forgejo/`, `AGENTS.md`, or another file that coding agents load
+- an approver commented `/approve <head sha>`, if the PR is labelled `needs-approval`, comes from `release/*`, touches
+  the harness: `.opencode/`, `bin/`, `.forgejo/`, `AGENTS.md`, or another file that coding agents load, or changes the
+  data model: `src/store/schema.rs`, also when it is renamed away or deleted
 
 A new push needs a new review, and a new approval where one is needed. Agents never write an approval.
 

@@ -7,6 +7,8 @@
   duplicate block index is gone, and the table `inode` has the column `allocated` (see image format 5).
 - **Blocks as they were written:** a write is one block of its own, covering exactly its bytes, cut only above 1 MiB, as
   in the engine before the rewrite. Overlapping blocks are trimmed or split, and `flocon check` reports blocks that overlap.
+- **`df -i` tells the truth:** it counts the files of the image and the numbers left for new ones, instead of 4 billion
+  (`u32::MAX`). Space still limits the files: `df` shows that as before.
 - **No limit on the number of files:** a file's number is the row ID of its inode, 64 bits, instead of 32 bits of chunk
   ids. The reuse of freed numbers is gone: SQLite gives the number after the highest one in use.
 - **Image format 5:** an image of 0.2.0 or of format 4 is refused, and there is no migration: make the image again. The
@@ -16,6 +18,9 @@
   their priority under systemd and with `--daemonize`, and to the file of the global `--log-file PATH` option in any
   mode. `flocon mount --daemonize` now refuses to start when there is no journal and no syslog, unless `--log-file` is given:
   before, its messages were lost. A panic is logged as an error too. See [where messages go](docs/reference.md#where-messages-go).
+- **`flocon umount MOUNT_POINT`:** unmounts a mount of Flocon, and returns 0 only once the image is complete and no process
+  holds it. `umount` and `fusermount3 -u` return before Flocon has finished writing, so they could not tell that. A failed
+  stop exits with 1, says why, and names the log to keep. See [umount](docs/reference.md#umount) and [backups](docs/durability.md#backups).
 
 ## 0.2.0 (2026-12-28)
 

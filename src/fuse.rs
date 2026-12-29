@@ -451,10 +451,13 @@ impl FileSystem for Fuse {
         st.f_blocks = (used + free) / BLOCK;
         st.f_bfree = free / BLOCK;
         st.f_bavail = st.f_bfree;
-        // There is no table of inodes to fill up: only space limits them.
-        st.f_files = u32::MAX.into();
-        st.f_ffree = st.f_files;
-        st.f_favail = st.f_files;
+        // A file's number is a 64-bit row ID, so the files that can still be made are the
+        // numbers above the highest one in use (`Store::inodes`). Not 32-bit: that once
+        // showed 4 billion files. Space still limits them, which `f_bfree` shows.
+        let (used, free) = self.0.inodes()?;
+        st.f_files = used + free;
+        st.f_ffree = free;
+        st.f_favail = free;
         st.f_namemax = 255;
         Ok(st)
     }
