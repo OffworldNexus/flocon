@@ -10,8 +10,16 @@ Type=notify
 EnvironmentFile=/etc/flocon/mount-%i.conf
 # OPTIONS is split on spaces, as on a command line, and is empty for the defaults.
 ExecStart=/usr/bin/flocon mount $OPTIONS ${IMAGE} ${MOUNT_POINT}
-# `flocon umount` waits until the image is complete. When it fails, the unit is failed, and the journal says why.
-ExecStop=/usr/bin/flocon umount ${MOUNT_POINT}
+# A stop is `flocon umount`, which waits until the image is complete. When the mount is already gone, unmounted by hand
+# with `umount` or `flocon umount`, there is nothing to unmount and the stop ends. A failed stop leaves the mount as it
+# is, served by the process, and the unit failed. The check is on the mount, not on the process: after a failed stop
+# systemd no longer tracks the main process, so MAINPID is empty then. A failed unit is not stopped again by systemd.
+ExecStop=/bin/sh -c 'mountpoint -q "$0" || exit 0; exec /usr/bin/flocon umount "$0"' ${MOUNT_POINT}
+# No signal is sent to the process. Its signal handler unmounts lazily, and then writes go past the image, so systemd
+# must not send one, and must not kill it: a stop that is slow is waited for. systemd warns that KillMode=none is
+# deprecated, and it is the only setting that sends nothing and does not wait for the process of a failed stop.
+KillMode=none
+TimeoutStopSec=10min
 
 [Install]
 WantedBy=multi-user.target

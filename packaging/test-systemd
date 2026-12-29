@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Tests the systemd units of the package on a machine that runs systemd (#106): installs the .deb as root, then checks
 # that a configuration file and `systemctl enable` mount the image, also after a reboot; that a unit which depends on
-# another starts only once that one is ready; and that a stop which fails leaves its unit failed, with the reason in
-# the journal. The machine is changed: use a temporary one, never one that someone else uses.
+# another starts only once that one is ready; that a stop which fails leaves the mount served by its process, with
+# nothing signalled; that a stop slower than 90 seconds ends cleanly; and that a stop which fails leaves its unit failed,
+# with the reason in the journal. The machine is changed: use a temporary one, never one that someone else uses.
 #
 # Usage: packaging/test-systemd <root@address> <ssh key> [package.deb]
 #   The package defaults to the one dist/flocon_*_amd64.deb that packaging/build makes.
@@ -51,6 +52,8 @@ systemctl stop 'flocon-*' 2>/dev/null || true
 # Disabled too: an enabled instance whose file is gone would fail at the next boot.
 systemctl disable flocon-mount@data.service flocon-virtiofs@vm.service flocon-virtiofs@vm2.service 2>/dev/null || true
 rm -f /etc/systemd/system/flocon-test-*.service
+rm -rf /etc/systemd/system/flocon-mount@data.service.d
+systemctl daemon-reload
 apt-get purge -y -qq flocon </dev/null >/dev/null 2>&1 || true
 rm -rf /etc/flocon /srv/flocon /srv/data
 apt-get update -qq </dev/null
@@ -84,6 +87,7 @@ PHASE
 say "reboot: the service must mount the image again, with the file written before it"
 boot_before="$(ssh "${ssh_opts[@]}" "$host" cat /proc/sys/kernel/random/boot_id </dev/null)"
 ssh "${ssh_opts[@]}" "$host" 'systemctl reboot' </dev/null >/dev/null 2>&1 || true
+# The one wait of this script: the machine boots, and a new boot id says so. It is bounded.
 back=
 for _ in $(seq 120); do
   boot_now="$(ssh "${ssh_opts[@]}" "$host" cat /proc/sys/kernel/random/boot_id 2>/dev/null </dev/null || true)"
@@ -171,7 +175,8 @@ set -eu
 trap 'echo "FAIL: line $LINENO: $BASH_COMMAND" >&2' ERR
 cat >/root/hold-read.py <<'PY'
 import sqlite3, sys, time
-# The probe makes frames in the log, then a read stays open: the stop cannot fold the log.
+# The probe makes frames in the log, then a read stays open: the stop cannot fold the log. The FIFO tells the test
+# that the read is open.
 conn = sqlite3.connect(sys.argv[1], isolation_level=None)
 conn.execute("begin")
 conn.execute("create table probe (x)")
@@ -179,35 +184,131 @@ conn.execute("drop table probe")
 conn.execute("commit")
 conn.execute("begin")
 conn.execute("select count(*) from sqlite_master").fetchall()
-print("holding", flush=True)
+with open(sys.argv[2], "w") as ready:
+    ready.write("holding\n")
 time.sleep(600)
 PY
-setsid python3 /root/hold-read.py /srv/flocon/vm2.flocon </dev/null >/root/hold.log 2>&1 &
-for _ in $(seq 60); do grep -q holding /root/hold.log 2>/dev/null && break; sleep 1; done
-grep -q holding /root/hold.log
+rm -f /root/holding.fifo
+mkfifo /root/holding.fifo
+setsid python3 /root/hold-read.py /srv/flocon/vm2.flocon /root/holding.fifo </dev/null >/root/hold.log 2>&1 &
+reader=$!
+read -r _ </root/holding.fifo
 systemctl stop flocon-virtiofs@vm2.service || true
 test "$(systemctl is-failed flocon-virtiofs@vm2.service)" = failed
 journalctl -u flocon-virtiofs@vm2.service --no-pager -o cat | grep -q 'stop failed'
 echo "ok: a stop that fails leaves the service failed, and the journal says stop failed"
-pkill -f hold-read.py || true
+kill "$reader" 2>/dev/null || pkill -f hold-read.py || true
 systemctl reset-failed flocon-virtiofs@vm2.service
 PHASE
 
-say "a mount that cannot be unmounted: a process still uses it"
+say "a stop that fails: a busy mount stays as it is, served by its process; a second stop changes nothing; flocon umount by hand ends it"
 phase <<'PHASE'
 set -eu
 trap 'echo "FAIL: line $LINENO: $BASH_COMMAND" >&2' ERR
 systemctl start flocon-mount@data.service
 mountpoint -q /srv/data
-setsid sh -c 'cd /srv/data && exec sleep 600' </dev/null >/dev/null 2>&1 &
+echo before >/srv/data/before
+sync /srv/data/before
+main="$(systemctl show -p MainPID --value flocon-mount@data.service)"
+test "$main" -gt 0
+rm -f /root/holder.fifo
+mkfifo /root/holder.fifo
+# The FIFO tells the test that the directory is the holder's working directory, so the mount is busy.
+setsid sh -c 'cd /srv/data && echo ready >/root/holder.fifo && exec sleep 600' </dev/null >/dev/null 2>&1 &
+holder=$!
+read -r _ </root/holder.fifo
 systemctl stop flocon-mount@data.service || true
 test "$(systemctl is-failed flocon-mount@data.service)" = failed
 journalctl -u flocon-mount@data.service --no-pager -o cat | grep -q 'the unmount failed'
-echo "ok: a stop that fails leaves the mount service failed, and the journal says why"
-pkill -f 'sleep 600' || true
-# The daemon is killed by systemd after the failed stop: its mount may remain, which is cleaned up here.
-umount -l /srv/data 2>/dev/null || true
+echo "ok: a stop that fails leaves the unit failed, and the journal says why"
+mountpoint -q /srv/data
+kill -0 "$main"
+echo during >/srv/data/during
+sync /srv/data/during
+test "$(cat /srv/data/during)" = during
+echo "ok: the mount, its process and the writes made after the failed stop are where they were"
+# systemd does not run the stop of a failed unit again: a second stop changes nothing, and the mount stays.
+systemctl stop flocon-mount@data.service || true
+test "$(systemctl is-failed flocon-mount@data.service)" = failed
+mountpoint -q /srv/data
+kill -0 "$main"
+echo "ok: a second stop leaves the failed unit as it is"
+kill "$holder" 2>/dev/null || true
+wait "$holder" 2>/dev/null || true
+mark="$(journalctl -u flocon-mount@data.service -n 1 --show-cursor --no-pager | sed -n 's/^-- cursor: //p')"
+# The unmount is run by hand, as the message of the failure says. The kernel lets go of the mount a moment after the
+# program has exited, so it is run again until it succeeds: up to 20 times.
+ended=
+for _ in $(seq 20); do
+  if flocon umount /srv/data; then ended=1; break; fi
+  sleep 1
+done
+test -n "$ended"
+! mountpoint -q /srv/data
 systemctl reset-failed flocon-mount@data.service
+test "$(systemctl is-active flocon-mount@data.service)" = inactive
+journalctl -u flocon-mount@data.service --after-cursor="$mark" --no-pager -o cat | grep -q 'stopped cleanly'
+echo "ok: flocon umount by hand ends the mount, and reset-failed clears the failure"
+systemctl start flocon-mount@data.service
+test "$(cat /srv/data/during)" = during
+test "$(cat /srv/data/before)" = before
+systemctl stop flocon-mount@data.service
+echo "ok: the writes made while the stop failed are in the image"
+PHASE
+
+say "a mount unmounted from outside systemd: the unit ends inactive, and no stop runs that fails"
+phase <<'PHASE'
+set -eu
+trap 'echo "FAIL: line $LINENO: $BASH_COMMAND" >&2' ERR
+for unmount in "flocon umount" "umount"; do
+  systemctl start flocon-mount@data.service
+  mountpoint -q /srv/data
+  mark="$(journalctl -u flocon-mount@data.service -n 1 --show-cursor --no-pager | sed -n 's/^-- cursor: //p')"
+  # The follower starts after `mark`, the last entry before the unmount, so an earlier stop cannot end it early. When the
+  # process ends by itself, systemd logs no Stopping or Stopped line: it logs "Deactivated successfully" (or a failure).
+  timeout 120 sh -c "journalctl -f --after-cursor='$mark' --no-pager -o cat -u flocon-mount@data.service | grep -m1 -E 'Deactivated successfully|^Stopped |Failed with result'" >/root/ended.txt &
+  follower=$!
+  $unmount /srv/data
+  wait "$follower"
+  test "$(systemctl is-active flocon-mount@data.service)" = inactive
+  test "$(systemctl is-failed flocon-mount@data.service)" = inactive
+  if journalctl -u flocon-mount@data.service --after-cursor="$mark" --no-pager -o cat | grep -q 'is not mounted'; then
+    echo "FAIL: a stop ran after $unmount and found nothing mounted" >&2
+    exit 1
+  fi
+  journalctl -u flocon-mount@data.service --after-cursor="$mark" --no-pager -o cat | grep -q 'stopped cleanly'
+  echo "ok: after $unmount from outside, the unit ends inactive, with no failed stop"
+done
+PHASE
+
+say "a stop slower than 90 seconds is waited for, and ends cleanly"
+phase <<'PHASE'
+set -eu
+trap 'echo "FAIL: line $LINENO: $BASH_COMMAND" >&2' ERR
+mkdir -p /etc/systemd/system/flocon-mount@data.service.d
+# The stop itself takes 100 s, then runs the real command: the unit's own stop, with its check of MAINPID.
+cat >/etc/systemd/system/flocon-mount@data.service.d/slow-stop.conf <<'CONF'
+[Service]
+ExecStop=
+ExecStop=/bin/sh -c 'sleep 100; mountpoint -q "$0" || exit 0; exec /usr/bin/flocon umount "$0"' ${MOUNT_POINT}
+CONF
+systemctl daemon-reload
+systemctl start flocon-mount@data.service
+echo slow >/srv/data/slow
+sync /srv/data/slow
+mark="$(journalctl -u flocon-mount@data.service -n 1 --show-cursor --no-pager | sed -n 's/^-- cursor: //p')"
+begun="$(date +%s)"
+systemctl stop flocon-mount@data.service
+took="$(( $(date +%s) - begun ))"
+test "$took" -ge 100
+test "$(systemctl is-active flocon-mount@data.service)" = inactive
+journalctl -u flocon-mount@data.service --after-cursor="$mark" --no-pager -o cat | grep -q 'stopped cleanly'
+rm -rf /etc/systemd/system/flocon-mount@data.service.d
+systemctl daemon-reload
+systemctl start flocon-mount@data.service
+test "$(cat /srv/data/slow)" = slow
+systemctl stop flocon-mount@data.service
+echo "ok: a stop that took $took seconds ended cleanly, and the file is in the image"
 PHASE
 
 echo "all checks passed" | tee -a "$log"
