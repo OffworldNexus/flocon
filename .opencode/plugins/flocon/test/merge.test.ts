@@ -110,6 +110,9 @@ describe("a change that needs an approver", () => {
     ["a release", { head: "release/1.0" }],
     ...[".opencode/agents/reviewer.md", "AGENTS.md", "bin/check", ".forgejo/APPROVERS", ".forgejo/workflows/ci.yml", "opencode.json", "src/CLAUDE.md", "docs/.claude/settings.json"].map((f): [string, Partial<FakePull>] => [f, { files: ["src/main.rs", f] }]),
     ["a file moved out of the harness", { files: [{ from: "bin/check", to: "docs/check" }] }],
+    ["the data model", { files: ["src/store/schema.rs"] }],
+    ["the data model, renamed away", { files: [{ from: "src/store/schema.rs", to: "src/store/model.rs" }] }],
+    ["a file renamed onto the data model", { files: [{ from: "src/store/old.rs", to: "src/store/schema.rs" }] }],
     ["a protected file beyond the first page of files", { files: [...Array.from({ length: 70 }, (_, i) => `src/f${i}.rs`), "bin/check"] }],
   ]
   for (const [name, pull] of protectedChanges) {
@@ -118,6 +121,8 @@ describe("a change that needs an approver", () => {
       expect(await merge({ ...pull, comments: [approve(1, T0)] })).toMatchObject({ code: 0, line: expect.stringContaining(`approved by ${OWNER}`) })
     })
   }
+
+  test("another store file does not need one", () => expect(merge({ files: ["src/store/inode.rs"] })).resolves.toMatchObject({ code: 0 }))
 
   test("an unreadable file list needs one too", () => expectRefusal(merge({}, { forge: (f) => f.broken.push("/files") }), "file list could not be read"))
 

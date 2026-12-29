@@ -28,7 +28,7 @@ sequenceDiagram
   R->>A: flocon_verdict on the branch's head
   C->>F: push, pull request
   F-->>A: checks passed
-  opt the change touches the harness or a release
+  opt the change touches the harness, the data model or a release
     O->>F: /approve <head sha>
   end
   A->>C: merge:#pr@sha
@@ -89,8 +89,8 @@ Its tests are the detailed list.
   plugin in `.opencode/state/reviews.json`, for the commit the reviewer was sent to, if the worktree was clean and did not
   move. A comment that claims a PASS counts for nothing. The forge gets the head sha with the merge request and refuses it
   if the branch moved.
-- **Approval.** A change to what guards or instructs the agents needs the owner, as do releases and anything labelled
-  `needs-approval`. No agent can write the approval.
+- **Approval.** A change to what guards or instructs the agents needs the owner, as do a change to the data model
+  (`src/store/schema.rs`), releases and anything labelled `needs-approval`. No agent can write the approval.
 - **Lanes.** At most two writers and two reviewers, one writer per worktree, never a writer and a reviewer in the same
   one. A worktree's writer is resumed, not replaced, except to climb the model ladder.
 - **GitHub.** It only mirrors this repository. The conductor reads the runs of the packaging workflow on `develop`, with
