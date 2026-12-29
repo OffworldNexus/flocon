@@ -240,6 +240,15 @@ pub fn resize(conn: &Connection, inode: &mut Inode, size: u64) -> Result<()> {
     Ok(())
 }
 
+/// The bytes that the blocks of a file hold: what `stat` reports as its allocation.
+/// Reads every block, see `Dirty::allocated` for why it is not always asked.
+pub(super) fn allocated(conn: &Connection, ino: Ino) -> Result<u64> {
+    let bytes: i64 = conn
+        .prepare_cached("select ifnull(sum(length(data)), 0) from block where inode_id = ?")?
+        .query_row([ino as i64], |r| r.get(0))?;
+    Ok(bytes as u64)
+}
+
 /// Erases up to `limit` blocks of a file, and returns how many it erased.
 pub(super) fn erase(conn: &Connection, ino: Ino, limit: i64) -> Result<usize> {
     Ok(conn

@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use flocon::fuse::Fuse;
-use flocon::store::{self, Changes, Error, Ino, New, Options, ROOT, Store, check::check};
+use flocon::store::{
+    self, Changes, Error, Ino, New, Options, ROOT, RenameMode, Store, check::check,
+};
 use fuse_backend_rs::api::filesystem::{Context, FileSystem};
 use rusqlite::params;
 
@@ -777,6 +779,300 @@ fn a_reused_number_brings_no_old_attributes() {
         .setxattr(new, b"user.new", b"fresh", store::SetMode::Any, false)
         .unwrap();
     assert_eq!(store.listxattr(new).unwrap(), b"user.new\0");
+    close(&image, &store);
+}
+
+/// What the three paths that answer with a link count say about `ino`, which is
+/// named `name` in `dir`: `getattr`, `lookup` and a listing.
+fn link_counts(store: &Store, dir: Ino, name: &[u8], ino: Ino) -> [u32; 3] {
+    [
+        store.getattr(ino).unwrap().nlink,
+        store.lookup(dir, name).unwrap().unwrap().nlink,
+        store
+            .list(dir, 0, 1000)
+            .unwrap()
+            .iter()
+            .find(|e| e.name == name)
+            .unwrap()
+            .inode
+            .nlink,
+    ]
+}
+
+/// A directory has two links, its `.` and the `..` of each subdirectory. Each
+/// change that adds or removes a subdirectory moves the count, whichever path
+/// answers, before and after a commit, and after a restart.
+#[test]
+fn a_directory_counts_its_subdirectories_through_every_change() {
+    let image = image();
+    let store = open(&image);
+    let dir = New {
+        mode: libc::S_IFDIR | 0o755,
+        ..New::default()
+    };
+    let mkdir =
+        |store: &Store, parent: Ino, name: &[u8]| store.create(parent, name, &dir).unwrap().ino;
+    let check = |store: &Store, expected: &[(Ino, Ino, &[u8], u32)]| {
+        for &(parent, ino, name, links) in expected {
+            assert_eq!(
+                link_counts(store, parent, name, ino),
+                [links; 3],
+                "{} in {parent}",
+                String::from_utf8_lossy(name)
+            );
+        }
+    };
+    let root = |links: u32| (ROOT, ROOT, &b"."[..], links);
+
+    let a = mkdir(&store, ROOT, b"a");
+    check(&store, &[root(3), (ROOT, a, b"a", 2)]);
+    let ax = mkdir(&store, a, b"x");
+    check(&store, &[root(3), (ROOT, a, b"a", 3), (a, ax, b"x", 2)]);
+    let b = mkdir(&store, ROOT, b"b");
+    check(&store, &[root(4), (ROOT, b, b"b", 2)]);
+    // Moved to another parent: one less in `a`, one more in `b`.
+    store
+        .rename(a, b"x", b, b"x", RenameMode::Replace, (0, 0))
+        .unwrap();
+    check(
+        &store,
+        &[
+            root(4),
+            (ROOT, a, b"a", 2),
+            (ROOT, b, b"b", 3),
+            (b, ax, b"x", 2),
+        ],
+    );
+    mkdir(&store, ROOT, b"c");
+    check(&store, &[root(5)]);
+    // Moves over an empty directory: the replaced one is gone, the other moves in.
+    store
+        .rename(b, b"x", ROOT, b"c", RenameMode::Replace, (0, 0))
+        .unwrap();
+    check(&store, &[root(5), (ROOT, b, b"b", 2), (ROOT, ax, b"c", 2)]);
+    let z = mkdir(&store, b, b"z");
+    let f = store.create(b, b"f", &file(0o644)).unwrap().ino;
+    check(
+        &store,
+        &[(ROOT, ROOT, b".", 5), (ROOT, b, b"b", 3), (b, z, b"z", 2)],
+    );
+    // A directory exchanged with a file: the root loses it, `b` gains it.
+    store
+        .rename(ROOT, b"c", b, b"f", RenameMode::Exchange, (0, 0))
+        .unwrap();
+    check(
+        &store,
+        &[
+            root(4),
+            (ROOT, b, b"b", 4),
+            (b, ax, b"f", 2),
+            (b, z, b"z", 2),
+        ],
+    );
+    assert_eq!(store.getattr(f).unwrap().nlink, 1);
+    // A whiteout keeps the directory it leaves in place of, and adds no directory.
+    store
+        .rename(ROOT, b"a", ROOT, b"w", RenameMode::Whiteout, (0, 0))
+        .unwrap();
+    check(&store, &[root(4), (ROOT, a, b"w", 2)]);
+    let unnamed = store.create_unnamed(ROOT, &dir).unwrap().ino;
+    assert_eq!(store.getattr(unnamed).unwrap().nlink, 0);
+    check(&store, &[root(4)]);
+    store.rmdir(b, b"z").unwrap();
+    check(&store, &[root(4), (ROOT, b, b"b", 3)]);
+    store.rmdir(ROOT, b"w").unwrap();
+    check(&store, &[root(3), (ROOT, b, b"b", 3)]);
+    store.release([(unnamed, 1)]);
+    close(&image, &store);
+
+    let store = open(&image);
+    check(&store, &[root(3), (ROOT, b, b"b", 3), (b, ax, b"f", 2)]);
+    close(&image, &store);
+}
+
+/// The bytes a file's blocks hold are what `stat` reports as its allocation. A
+/// file's size and allocation move with each write, truncation, hole and deletion,
+/// and every path that answers with them must show it at once, before and after
+/// each commit, and after a restart.
+#[test]
+fn a_file_reports_the_bytes_its_blocks_hold_through_every_change() {
+    let image = image();
+    let store = open(&image);
+    let names = |store: &Store, ino: Ino, name: &[u8]| -> [(u64, u64); 3] {
+        [
+            {
+                let i = store.getattr(ino).unwrap();
+                (i.size, i.alloc)
+            },
+            {
+                let i = store.lookup(ROOT, name).unwrap().unwrap();
+                (i.size, i.alloc)
+            },
+            {
+                let i = store
+                    .list(ROOT, 0, 1000)
+                    .unwrap()
+                    .into_iter()
+                    .find(|e| e.name == name)
+                    .unwrap()
+                    .inode;
+                (i.size, i.alloc)
+            },
+        ]
+    };
+    let chunk = flocon::store::CHUNK;
+    let ino = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
+    assert_eq!(names(&store, ino, b"f"), [(0, 0); 3]);
+    store
+        .write_file(ino, 0, &vec![1; 3 * chunk], false)
+        .unwrap();
+    assert_eq!(
+        names(&store, ino, b"f"),
+        [(3 * chunk as u64, 3 * chunk as u64); 3]
+    );
+    // Read once, so that a later change must find the value again in the store.
+    store.sync().unwrap();
+    assert_eq!(
+        names(&store, ino, b"f"),
+        [(3 * chunk as u64, 3 * chunk as u64); 3]
+    );
+    // A hole: the bytes of its piece are not held any more.
+    store
+        .fallocate(
+            ino,
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+            chunk as u64,
+            chunk as u64,
+        )
+        .unwrap();
+    assert_eq!(
+        names(&store, ino, b"f"),
+        [(3 * chunk as u64, 2 * chunk as u64); 3]
+    );
+    store.sync().unwrap();
+    assert_eq!(
+        names(&store, ino, b"f"),
+        [(3 * chunk as u64, 2 * chunk as u64); 3]
+    );
+    // Over the hole again, and a shorter file: only what is left is held.
+    // The piece starts at its first byte written: 5 zeros, then 10 bytes.
+    store
+        .write_file(ino, chunk as u64 + 5, &[2; 10], false)
+        .unwrap();
+    assert_eq!(
+        names(&store, ino, b"f"),
+        [(3 * chunk as u64, 2 * chunk as u64 + 15); 3]
+    );
+    store
+        .setattr(
+            ino,
+            &Changes {
+                size: Some(chunk as u64 + 7),
+                ..Changes::default()
+            },
+        )
+        .unwrap();
+    let held = chunk as u64 + 7;
+    assert_eq!(names(&store, ino, b"f"), [(held, held); 3]);
+    store.sync().unwrap();
+    close(&image, &store);
+
+    let store = open(&image);
+    assert_eq!(names(&store, ino, b"f"), [(held, held); 3]);
+    store.unlink(ROOT, b"f").unwrap();
+    close(&image, &store);
+}
+
+/// A listing is in the order names were made, and each chunk resumes where the
+/// last one ended, whatever changed in between: entries removed and made again go
+/// to the end, and a restart changes nothing.
+#[test]
+fn a_listing_resumes_in_the_order_names_were_made() {
+    let image = image();
+    let store = open(&image);
+    let names_in = |store: &Store, dir: Ino| -> Vec<Vec<u8>> {
+        let mut seen = Vec::new();
+        let mut position = 0;
+        loop {
+            // Few at a time, to go through the resuming code.
+            let items = store.list(dir, position, 7).unwrap();
+            let Some(last) = items.last() else { break };
+            position = last.position;
+            seen.extend(items.iter().map(|i| i.name.clone()));
+        }
+        seen
+    };
+    let dir = New {
+        mode: libc::S_IFDIR | 0o755,
+        ..New::default()
+    };
+    let d = store.create(ROOT, b"d", &dir).unwrap().ino;
+    let made: Vec<Vec<u8>> = (0..40u32)
+        .map(|i| format!("n{i:03}").into_bytes())
+        .collect();
+    for name in &made {
+        store.create(d, name, &file(0o644)).unwrap();
+    }
+    let expected = |names: &[Vec<u8>]| {
+        let mut all = vec![b".".to_vec(), b"..".to_vec()];
+        all.extend(names.iter().cloned());
+        all
+    };
+    assert_eq!(names_in(&store, d), expected(&made));
+    store.sync().unwrap();
+    assert_eq!(names_in(&store, d), expected(&made));
+    // Removed, then made again: the name goes to the end.
+    store.unlink(d, &made[3]).unwrap();
+    store.create(d, &made[3], &file(0o644)).unwrap();
+    let mut moved = made.clone();
+    moved.remove(3);
+    moved.push(made[3].clone());
+    assert_eq!(names_in(&store, d), expected(&moved));
+    store.sync().unwrap();
+    close(&image, &store);
+
+    let store = open(&image);
+    assert_eq!(names_in(&store, d), expected(&moved));
+    close(&image, &store);
+}
+
+/// A thread that makes a subdirectory sees the count go up by one, whatever the
+/// other threads do with theirs, and the count of a thread's own removal goes back.
+#[test]
+fn a_thread_sees_its_own_subdirectories_in_the_count() {
+    let image = image();
+    let store = open(&image);
+    let stop = AtomicBool::new(false);
+    let dir = New {
+        mode: libc::S_IFDIR | 0o755,
+        ..New::default()
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                store.sync().unwrap();
+            }
+        });
+        let workers: Vec<_> = (0..6u8)
+            .map(|t| {
+                let (store, dir) = (&store, &dir);
+                s.spawn(move || {
+                    let name = [b'a' + t];
+                    for _ in 0..200 {
+                        store.create(ROOT, &name, dir).unwrap();
+                        assert!(store.getattr(ROOT).unwrap().nlink >= 3);
+                        assert_eq!(store.lookup(ROOT, &name).unwrap().unwrap().nlink, 2);
+                        store.rmdir(ROOT, &name).unwrap();
+                        assert!(store.getattr(ROOT).unwrap().nlink >= 2);
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
     close(&image, &store);
 }
 

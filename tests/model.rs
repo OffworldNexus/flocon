@@ -208,6 +208,7 @@ fn read_back(store: &Store) -> Model {
             libc::S_IFDIR => {
                 let mut entries = BTreeMap::new();
                 let mut position = 0;
+                let mut subdirs = 0;
                 loop {
                     // Few at a time, to go through the resuming code.
                     let items = store.list(ino, position, 3).unwrap();
@@ -217,10 +218,15 @@ fn read_back(store: &Store) -> Model {
                         let found = store.lookup(ino, &item.name).unwrap().unwrap();
                         assert_eq!(found, item.inode);
                         assert_eq!(found, store.getattr(found.ino).unwrap());
+                        if found.kind() == libc::S_IFDIR {
+                            subdirs += 1;
+                        }
                         assert!(entries.insert(item.name[0], item.inode.ino).is_none());
                         todo.push(item.inode.ino);
                     }
                 }
+                // A directory is linked by its `.` and by the `..` of each subdirectory.
+                assert_eq!(inode.nlink, 2 + subdirs, "link count of directory {ino}");
                 Node::Dir(entries)
             }
             libc::S_IFLNK => Node::Symlink(store.readlink(ino).unwrap()),

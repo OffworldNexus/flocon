@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::error::{Result, refuse};
-use super::{Ino, ROOT, Store, Tx, acl, data, xattr};
+use super::{Counts, Ino, ROOT, Store, Tx, acl, data, xattr};
 
 /// Times are nanoseconds since 1970.
 pub fn now() -> i64 {
@@ -45,19 +45,18 @@ pub struct Inode {
 
 /// The columns that [`Inode::from_row`] reads, from a table aliased as `i`, with
 /// what the model derives: the links, the parent and the bytes of the blocks.
-/// `ROOT` has no link, and is its own parent.
+/// `ROOT` has no link, and is its own parent. The link count of a directory is 2
+/// when it has a name, and [`Inode::counted`] adds its subdirectories.
 macro_rules! columns {
     () => {
         "i.id, i.mode, i.uid, i.gid, i.rdev, \
          (case when i.mode & 61440 = 16384 \
           then (case when i.id = 1 or exists (select 1 from link where child_id = i.id) \
-                then 2 + (select count(*) from link l join inode c on c.id = l.child_id \
-                          where l.parent_id = i.id and c.mode & 61440 = 16384) \
-                else 0 end) \
+                then 2 else 0 end) \
           else (select count(*) from link where child_id = i.id) end), \
          (case when i.id = 1 then 1 else ifnull((select parent_id from link where child_id = i.id limit 1), 0) end), \
          i.size, \
-         (select ifnull(sum(length(b.data)), 0) from block b where b.inode_id = i.id), \
+          0, \
          i.atime, i.mtime, i.ctime, i.btime"
     };
 }
@@ -91,7 +90,7 @@ impl Inode {
 
     /// Loads an inode with `nlink`, `parent` and `alloc` counted. For the replies
     /// to the kernel: the count of the bytes of a file reads all its blocks.
-    pub fn load(conn: &Connection, ino: Ino) -> Result<Inode> {
+    pub(super) fn load(conn: &Connection, ino: Ino, counts: &Counts<'_>) -> Result<Inode> {
         let found = conn
             .prepare_cached(concat!(
                 "select ",
@@ -101,9 +100,20 @@ impl Inode {
             .query_row([ino as i64], Inode::from_row)
             .optional()?;
         match found {
-            Some(inode) => Ok(inode),
+            Some(inode) => inode.counted(conn, counts),
             None => refuse(libc::ENOENT),
         }
+    }
+
+    /// Fills in what the model derives from the rows: the link count of a directory
+    /// that has a name, which is 2 plus its subdirectories, see `Dirty::subdirs`, and
+    /// the bytes its blocks hold, see `Dirty::allocated`.
+    pub(super) fn counted(mut self, conn: &Connection, counts: &Counts<'_>) -> Result<Inode> {
+        if self.is_dir() && self.nlink != 0 {
+            self.nlink += counts.subdirs(self.ino);
+        }
+        self.alloc = counts.allocated(conn, self.ino)?;
+        Ok(self)
     }
 
     /// Loads an inode as its row. `nlink`, `parent` and `alloc` are zero: nothing
@@ -262,7 +272,11 @@ pub struct Changes {
 
 impl Store {
     pub fn getattr(&self, ino: Ino) -> Result<Inode> {
-        self.view(ino, |conn| Inode::load(conn, ino))
+        self.view_with(
+            ino,
+            |conn, counts| Inode::load(conn, ino, counts),
+            |_, _| {},
+        )
     }
 
     /// Applies the changes of one `chmod`, `chown`, `truncate` or `utimens`.
@@ -297,7 +311,7 @@ impl Store {
             inode.mtime = c.mtime.unwrap_or(inode.mtime);
             inode.ctime = c.ctime.unwrap_or(now);
             inode.save(tx)?;
-            Inode::load(tx.conn, ino)
+            Inode::load(tx.conn, ino, &tx.counts())
         })
     }
 }
