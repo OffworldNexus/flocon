@@ -16,6 +16,7 @@ sys.path.insert(0, "/suite")
 
 from floconbench.inner.ostest import run_os_test  # noqa: E402
 from floconbench.inner.runner import run_bench  # noqa: E402
+from floconbench.inner.stack import run_stack  # noqa: E402
 
 
 def version(*command: str) -> str | None:
@@ -65,7 +66,8 @@ def main() -> int:
     (out / "logs").mkdir(exist_ok=True)
     spec["agent_disk"] = agent_disk()
     os.environ["TMPDIR"] = "/scratch"  # writes of the read-only guest disk go there
-    result = (run_os_test if spec["kind"] == "os-test" else run_bench)(spec, out)
+    runners = {"os-test": run_os_test, "stack": run_stack}
+    result = runners.get(spec["kind"], run_bench)(spec, out)
     result["versions"] = versions()
     target = out / f"{spec['id']}.json"
     target.write_text(json.dumps(result, indent=1) + "\n")

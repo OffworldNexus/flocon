@@ -30,13 +30,15 @@ def warn_without_kvm(backends: Sequence[str]) -> None:
         print(TCG_BANNER, file=sys.stderr, flush=True)
 
 
-def check_space(profile: str) -> None:
+def check_free(gib: float, purpose: str) -> None:
     HOME.mkdir(parents=True, exist_ok=True)
     free = shutil.disk_usage(HOME).free / 2**30
-    if free < FREE_SPACE[profile]:
-        raise SystemExit(
-            f"{free:.0f} GiB free in {HOME}, `{profile}` may need {FREE_SPACE[profile]}"
-        )
+    if free < gib:
+        raise SystemExit(f"{free:.0f} GiB free in {HOME}, {purpose} may need {gib}")
+
+
+def check_space(profile: str) -> None:
+    check_free(FREE_SPACE[profile], f"`{profile}`")
 
 
 def order(
