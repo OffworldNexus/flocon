@@ -62,6 +62,9 @@ def resources(data: dict[str, Any]) -> dict[Key, Series]:
         ]
         if run.get("disk_bytes") is not None:
             found.append(("final size on disk", "MiB", "lower", run["disk_bytes"] / 2**20))
+        if run.get("blocks") is not None:
+            # One block per write the kernel sent, so this moves with the write sizes.
+            found.append(("final blocks", "blocks", "lower", float(run["blocks"])))
         return found
 
     return collect(data, pick)

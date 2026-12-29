@@ -110,6 +110,7 @@ version. To compare 9p closely with the others, use `--kernel generic`.
 | `sqlite`      | One transaction per row, then bulk, in WAL and rollback journal                      | Each row, `integrity_check`                            |
 | `fio`         | 1M sequential, 4k random at QD1 and QD32, 4k + `fdatasync`                           | A separate crc32c job                                  |
 | `big-copy`    | One large file, copied with and without `copy_file_range`                            | SHA-256 of source and copies                           |
+| `appends`     | 4 KiB appended to one file, then 4 KiB with an `fdatasync` after each                | SHA-256 of both files after a cold read                |
 | `metadata`    | Create, stat, list, rename, link, unlink                                             | Modes, names, link counts                              |
 
 **A run that fails a check has no number.** It is listed at the top of the
@@ -131,6 +132,14 @@ emulator is in the figure: compare its growth, not its level.
 
 **CPU** is that of the storage process while the workload runs, without the
 virtual CPU threads of QEMU.
+
+**Blocks** is the number of rows of the block table of a Flocon image when the
+run ends, and **final size on disk** is what the image takes on the host. A block
+is one write as the kernel sent it, up to the cut at 1 MiB, so the count follows
+the write sizes the guest kernel chooses, not the calls of the workload. Small
+writes cost one row each: a count that grows with the number of writes is that
+cost. A rise in the time of a write-heavy workload needs its own explanation: the
+search through the index of the blocks is one candidate, and `appends` measures it.
 
 **Verdicts.** `compare` calls a change real when all of this is true:
 

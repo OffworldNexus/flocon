@@ -48,6 +48,10 @@ class Backend(ABC):
         """Check the storage offline. Raises when it is damaged."""
         return "no offline check for this backend"
 
+    def blocks(self) -> int | None:
+        """Rows of the block table, once the daemon has stopped. None without an image."""
+        return None
+
     def disk_bytes(self) -> int:
         """Space really used on the host, from allocated blocks."""
         seen: set[int] = set()
@@ -150,6 +154,9 @@ class Flocon(VhostUserBackend):
 
     def check(self) -> str:
         return flocon_check(self.image)
+
+    def blocks(self) -> int | None:
+        return flocon_blocks(self.image)
 
 
 class Virtiofsd(VhostUserBackend):
@@ -298,6 +305,9 @@ class HostFlocon(HostBackend):
     def check(self) -> str:
         return flocon_check(self.image)
 
+    def blocks(self) -> int | None:
+        return flocon_blocks(self.image)
+
 
 BACKENDS: dict[str, type[Backend]] = {
     cls.name: cls
@@ -323,6 +333,16 @@ def flocon_check(image: Path) -> str:
     if done.returncode != 0:
         raise RuntimeError(f"flocon check: {done.stdout[:800]}{done.stderr[:800]}")
     return "SQLite integrity_check and flocon check are clean"
+
+
+def flocon_blocks(image: Path) -> int:
+    """How many blocks the image holds: one per write the kernel sent, up to the cut at 1 MiB."""
+    done = subprocess.run(
+        ["sqlite3", image, "select count(*) from block"], capture_output=True, text=True
+    )
+    if done.returncode != 0:
+        raise RuntimeError(f"sqlite3 block count: {done.stderr[:500]}")
+    return int(done.stdout)
 
 
 def fsck(image: Path) -> str:

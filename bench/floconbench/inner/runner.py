@@ -108,6 +108,7 @@ def run_bench(spec: dict[str, Any], out: Path) -> dict[str, Any]:
         result["daemon_exit"] = backend.stop()
         result["disk_bytes"] = backend.disk_bytes()
         result["offline_check"] = backend.check()
+        result["blocks"] = backend.blocks()
     except Exception as error:
         traceback.print_exc()
         result["status"] = "failed"
