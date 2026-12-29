@@ -73,20 +73,20 @@ remembered value only when it reads the committed state:
 | Value | Kept for | Changed or forgotten | Limit | Memory (estimate) |
 | --- | --- | --- | --- | --- |
 | Subdirectories of each directory (`subdirs`) | Every directory with a subdirectory: its link count is 2 plus these | At each commit, with the transaction's own subdirectory changes | None: a reader needs the count of any directory, and a cap would need a second way to count | About 50 bytes per directory that has one |
-| Order of a directory's names (`listings`) | Directories listed since the last commit, so a listing resumes without sorting the directory again | Each directory the commit touched is forgotten | 2^18, each listing charged one plus its names | About 20 MiB when full |
+| Order of a directory's names (`listings`) | Directories that were listed and have not changed since, so a listing resumes without sorting the directory again | Each directory a commit changed is forgotten, and read again when it is listed | 2^18, each listing charged one plus its names | About 20 MiB when full |
 
 A value computed from a snapshot is remembered only if no commit came in during the read, so a commit can never leave a
 stale value behind.
 
-The estimates are not measured. The storage process' peak memory on the metadata and small-file workloads is in the
-benchmark comparison.
+The memory figures are estimates: they are not measured.
 
 ### Bytes held
 
 `inode.allocated` is the number of bytes the blocks of a file hold: the sum of the lengths of its `block` rows. It is a
 column of the image, so `stat` reads it without adding up the blocks. Each change of the blocks changes it in the same
 transaction: a write, a truncation, a hole, a copy, and each batch of an erasure. `flocon check` compares it with the
-sum of the lengths of the blocks, and reports a file where they differ.
+sum of the lengths of the blocks, and reports a file where they differ. A change that would make the column negative
+is damage: the store stops after it, as after an error of the database, and the change is not committed.
 
 ## Deleted files
 

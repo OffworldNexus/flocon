@@ -1430,18 +1430,105 @@ fn the_row_counts_the_bytes_of_the_blocks_on_every_path() {
     let l = store.create(ROOT, b"l", &link).unwrap().ino;
     assert_eq!(alloc(&store, l), 15);
 
-    // A file replaced by a rename is erased in batches, after which its bytes are gone.
-    let r = store.create(ROOT, b"r", &file(0o644)).unwrap().ino;
+    // A file replaced by a rename is erased in batches, after which its bytes are
+    // gone. 300 blocks take three batches of 128, so the erasure cannot end in one.
+    let big = store.create(ROOT, b"big", &file(0o644)).unwrap().ino;
     store
-        .write_file(r, 0, &vec![6; 300 * chunk as usize], false)
+        .write_file(big, 0, &vec![6; 300 * chunk as usize], false)
         .unwrap();
-    assert_eq!(alloc(&store, r), 300 * chunk);
+    assert_eq!(alloc(&store, big), 300 * chunk);
     store
-        .rename(ROOT, b"r", ROOT, b"f", RenameMode::Replace, (0, 0))
+        .rename(ROOT, b"f", ROOT, b"big", RenameMode::Replace, (0, 0))
         .unwrap();
-    assert_eq!(alloc(&store, r), 300 * chunk);
-    eventually("the replaced file is erased", || !store.exists(f).unwrap());
+    assert_eq!(alloc(&store, f), chunk - 3);
+    eventually("the replaced file is erased", || {
+        !store.exists(big).unwrap()
+    });
     let store = restart(store);
-    assert_eq!(alloc(&store, r), 300 * chunk);
+    assert_eq!(alloc(&store, f), chunk - 3);
     close(&image, &store);
+}
+
+/// A row that disagrees with the blocks is damage. A change that would make the row
+/// negative is refused with an error, not a panic, and it stops the store, as an
+/// error after which nothing can be trusted does: the change is never committed, so
+/// the image keeps its last committed state. Only the damage is left to see.
+#[test]
+fn a_damaged_allocation_stops_the_store_with_an_error() {
+    type Change = fn(&Store, Ino, u64) -> store::Result<()>;
+    let cases: [(i64, &str, Change); 4] = [
+        (0, "truncation", |s, ino, _| {
+            s.setattr(
+                ino,
+                &Changes {
+                    size: Some(0),
+                    ..Changes::default()
+                },
+            )
+            .map(|_| ())
+        }),
+        (-5, "truncation", |s, ino, _| {
+            s.setattr(
+                ino,
+                &Changes {
+                    size: Some(0),
+                    ..Changes::default()
+                },
+            )
+            .map(|_| ())
+        }),
+        (0, "a hole", |s, ino, chunk| {
+            s.fallocate(
+                ino,
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                chunk,
+                chunk,
+            )
+        }),
+        (-5, "growth", |s, ino, chunk| {
+            s.write_file(ino, 3 * chunk, &[2; 3], false)
+        }),
+    ];
+    let chunk = store::CHUNK;
+    for (damaged, what, change) in cases {
+        let image = image();
+        let store = open(&image);
+        let ino = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
+        store
+            .write_file(ino, 0, &vec![1; 3 * chunk], false)
+            .unwrap();
+        close(&image, &store);
+
+        let conn = rusqlite::Connection::open(&image.path).unwrap();
+        conn.execute(
+            "update inode set allocated = ? where id = ?",
+            params![damaged, ino as i64],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = open(&image);
+        let message = match change(&store, ino, chunk as u64) {
+            Err(Error::Image(message)) => message,
+            other => panic!("{what} of a damaged row was not refused: {:?}", other.err()),
+        };
+        assert!(message.contains("damaged"), "{what}: {message}");
+        assert_eq!(errno(store.write_file(ino, 0, &[2], false)), libc::EIO);
+        // A stopped store closes with the same refusal: its threads end, and nothing is committed.
+        assert_eq!(errno(store.close()), libc::EIO);
+        drop(store);
+
+        let store = open(&image);
+        assert_eq!(store.getattr(ino).unwrap().size, 3 * chunk as u64);
+        // Closed, not dropped: a store that is only dropped keeps the image in use.
+        store.close().unwrap();
+        assert_eq!(
+            check(&image.path).unwrap(),
+            [format!(
+                "inode {ino} holds {} bytes in its blocks, but its allocation is {damaged}",
+                3 * chunk
+            )],
+            "{what} was committed"
+        );
+    }
 }

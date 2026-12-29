@@ -168,10 +168,10 @@ struct Dirty {
     /// query read. Opening the store counts them from the image.
     subdirs: HashMap<Ino, u32>,
     /// The names of directories in the order of a listing, for those that have been
-    /// listed since, see `dir::entries`. A listing is resumed chunk by chunk, and each
-    /// chunk would otherwise sort the whole directory. A commit forgets the
-    /// directories it changed, which are the inodes it touched, as it does the
-    /// allocations. The budget is `LISTED_MAX`, see `listing_weight`.
+    /// listed and not changed since, see `dir::entries`. A listing is resumed chunk by
+    /// chunk, and each chunk would otherwise sort the whole directory. A commit
+    /// forgets the directories it changed, which are the inodes it touched. The
+    /// budget is `LISTED_MAX`, see `listing_weight`.
     listings: HashMap<Ino, Arc<Vec<Entry>>>,
     /// What `listings` holds of the budget `LISTED_MAX`.
     listed: usize,
@@ -665,9 +665,10 @@ impl Store {
     /// Notes the errors after which nothing can be trusted any more. From then on
     /// every operation is refused with the errno of the first of them, as a disk
     /// that disappeared would do, or a disk that is full. The image keeps its last
-    /// committed state.
+    /// committed state. A damaged image is one of them: a change that was half done
+    /// when its row turned out wrong must never be committed.
     fn watch<T>(&self, r: Result<T>) -> Result<T> {
-        if let Err(e @ (Error::Sqlite(_) | Error::Io(_))) = &r
+        if let Err(e @ (Error::Sqlite(_) | Error::Io(_) | Error::Image(_))) = &r
             && self
                 .failed
                 .compare_exchange(0, e.errno(), Ordering::AcqRel, Ordering::Acquire)
@@ -1414,10 +1415,9 @@ mod tests {
         store.close().unwrap();
     }
 
-    /// The number of an erased file goes to the next file, and a second queue entry
-    /// for the erased one would erase that file. `Usage` queues each inode once. The
-    /// janitor is stopped here, so that each step is the test's own: a janitor run
-    /// in the background would race with the reuse of the number.
+    /// A batch of an erasure takes its bytes out of the allocation that readers see,
+    /// once the batch is committed: the file is not erased in one batch, and each
+    /// read after a batch gives what is left.
     #[test]
     fn an_erasure_batch_changes_the_allocation_that_readers_see() {
         let dir = tempfile::tempdir().unwrap();
@@ -1439,7 +1439,7 @@ mod tests {
         store.sync().unwrap();
         store.unlink(ROOT, b"f").unwrap();
         store.sync().unwrap();
-        // A committed read, which readers then remember.
+        // A committed read of the allocation.
         assert_eq!(store.getattr(ino).unwrap().alloc, size);
         assert!(!store.erase_some(ino).unwrap(), "erased in one batch");
         store.sync().unwrap();
@@ -1447,6 +1447,10 @@ mod tests {
         store.release([(ino, 1)]);
     }
 
+    /// The number of an erased file goes to the next file, and a second queue entry
+    /// for the erased one would erase that file. `Usage` queues each inode once. The
+    /// janitor is stopped here, so that each step is the test's own: a janitor run
+    /// in the background would race with the reuse of the number.
     #[test]
     fn a_queued_erasure_does_not_erase_a_number_given_again() {
         let dir = tempfile::tempdir().unwrap();

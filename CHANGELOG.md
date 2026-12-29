@@ -3,19 +3,13 @@
 ## 0.3.0 (not released yet)
 
 - **The owner's data model:** the image holds the tables `inode`, `link`, `block` and `xattr` of the model the storage
-  engine had before its rewrite, with foreign keys and cascading deletes. The only difference is that the duplicate
-  block index is gone.
+  engine had before its rewrite, with foreign keys and cascading deletes. Two things differ from that model: the
+  duplicate block index is gone, and the table `inode` has the column `allocated` (see image format 4).
 - **No limit on the number of files:** a file's number is the row ID of its inode, 64 bits, instead of 32 bits of chunk
   ids. The reuse of freed numbers is gone: SQLite gives the number after the highest one in use.
-- **Image format 4:** the table `inode` has the column `allocated`, the bytes its blocks hold. It is kept in the
-  transaction of each change of the blocks, and `flocon check` reports a file where it differs from the blocks. Images
-  of the previous formats, such as those of 0.2.0 or of format 3, are refused. There is no migration.
-- **Faster than the owner's model:** directories keep their subdirectory counts and their listing order in memory, and a
-  file's size on disk is read from its column. Against the model before this change, the storage process' CPU on the
-  metadata workload fell from 14.8 s to 6.2 s, and rename, link and unlink ran 1.4 to 1.7 times faster. A cold
-  `git status` on a source tree went from 0.82 s to 0.28 s. Small-file reads and deletes, and the memory of the metadata
-  workload, stay slower than before the owner's model.
-- **Image format 3:** images of the previous format, such as those of 0.2.0, are refused. There is no migration.
+- **Image format 4:** an image of 0.2.0 is refused, and there is no migration: make the image again. The table `inode`
+  has the column `allocated`, the bytes its blocks hold. Each change of the blocks changes it in the same transaction,
+  and `flocon check` reports a file where it differs from the blocks.
 - **Logging:** messages go to standard error in a terminal, to the journal (or to syslog where there is no journal) with
   their priority under systemd and with `--daemonize`, and to the file of the global `--log-file PATH` option in any
   mode. `flocon mount --daemonize` now refuses to start when there is no journal and no syslog, unless `--log-file` is given:

@@ -10,7 +10,7 @@
 use rusqlite::blob::Blob;
 use rusqlite::{Connection, MAIN_DB, OptionalExtension, params};
 
-use super::error::{Result, refuse};
+use super::error::{Error, Result, refuse};
 use super::inode::{Inode, now};
 use super::{CHUNK, Ino, MAX_SIZE, Store};
 
@@ -38,17 +38,30 @@ fn find(conn: &Connection, ino: Ino, index: u64) -> Result<Option<(i64, usize)>>
     Ok(found)
 }
 
+/// Adds `delta` bytes to the allocation in the row of `ino`, and returns the new
+/// allocation. A row that would go negative is damage: the blocks hold fewer bytes
+/// than the row counts. It is an error, not a panic, and the caller's change is then
+/// not committed: an error of this kind stops the store, see `Store::watch`.
+fn add_allocated(conn: &Connection, ino: Ino, delta: i64) -> Result<u64> {
+    let now: i64 = conn
+        .prepare_cached(
+            "update inode set allocated = allocated + ? where id = ? returning allocated",
+        )?
+        .query_row(params![delta, ino as i64], |r| r.get(0))?;
+    u64::try_from(now).map_err(|_| {
+        Error::Image(format!(
+            "inode {ino} has {} bytes allocated, and a change of {delta} bytes makes it negative: the image is damaged",
+            now.wrapping_sub(delta)
+        ))
+    })
+}
+
 /// Changes the bytes that the blocks of `inode` hold by `delta`, in its row and in
 /// `inode`. Every change of the blocks calls it in the same transaction, so that the
 /// row is the sum of the lengths of the blocks: `check` compares the two.
 fn held(conn: &Connection, inode: &mut Inode, delta: i64) -> Result<()> {
     if delta != 0 {
-        conn.prepare_cached("update inode set allocated = allocated + ? where id = ?")?
-            .execute(params![delta, inode.ino as i64])?;
-        inode.alloc = inode
-            .alloc
-            .checked_add_signed(delta)
-            .expect("the blocks of a file hold fewer bytes than the row counts");
+        inode.alloc = add_allocated(conn, inode.ino, delta)?;
     }
     Ok(())
 }
@@ -295,8 +308,7 @@ pub(super) fn erase(conn: &Connection, ino: Ino, limit: i64) -> Result<usize> {
         (erased, bytes)
     };
     if bytes != 0 {
-        conn.prepare_cached("update inode set allocated = allocated - ? where id = ?")?
-            .execute(params![bytes, ino as i64])?;
+        add_allocated(conn, ino, -bytes)?;
     }
     Ok(erased)
 }
