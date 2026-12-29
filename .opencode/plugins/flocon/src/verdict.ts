@@ -1,9 +1,10 @@
 /**
  * Whether a PR may be merged now. Shared by the autopilot (what to wake the conductor for) and bin/merge-pr (what to refuse).
  *
- * Every PR needs passed checks and the independent reviewer's PASS, both for the exact head. A PR that changes the harness
- * or the release, or that carries `needs-approval`, also needs an approver's `/approve <head sha>` comment: agents can
- * change what guards them only with a human looking. An approval names a commit, so a push makes it void.
+ * Every PR needs passed checks and the independent reviewer's PASS, both for the exact head. A PR that changes the harness,
+ * the data model or the release, or that carries `needs-approval`, also needs an approver's `/approve <head sha>` comment:
+ * agents can change what guards them, or what the data is, only with a human looking. An approval names a commit, so a
+ * push makes it void.
  */
 import { BASE_BRANCH, LABEL_HUMAN, LABEL_NEEDS_APPROVAL, MERGEABLE_SETTLE_MS } from "./config.ts"
 import type { Comment, Pull } from "./forge.ts"
@@ -24,7 +25,12 @@ const PROTECTED: readonly RegExp[] = [
   /(^|\/)opencode\.jsonc?$/,
   /(^|\/)\.(claude|agents|opencode)\//,
 ]
-export const isProtectedPath = (path: string): boolean => PROTECTED.some((p) => p.test(path))
+/**
+ * The data model. Its schema changes only with the owner's agreement (AGENTS.md). The forge lists the old name of a rename
+ * as well as the new one, and a deletion under its own path, so moving or deleting the file is caught too.
+ */
+const DATA_MODEL: readonly RegExp[] = [/^src\/store\/schema\.rs$/]
+export const isProtectedPath = (path: string): boolean => [...PROTECTED, ...DATA_MODEL].some((p) => p.test(path))
 
 /** Why a human must approve this PR, or undefined when none has to. An unreadable file list needs one. */
 export function approvalReason(pull: Pull): string | undefined {
