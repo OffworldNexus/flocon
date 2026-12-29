@@ -17,7 +17,8 @@ baseline any design has to beat.
     1,000, 358 ms with 10,000.
 -   Every image has its own Flocon process. With 10,000 images the stack takes about 18 GiB of memory.
 -   Changing one byte of a 1 GiB file copies the whole GiB.
--   Overlayfs has no clone. A clone is a copy of the writable layer, so it costs more the more was changed in it.
+-   Overlayfs has no clone of its own. The one measured here is a copy of the writable layer: for 32.7 MiB of changes,
+    it took 122 ms and as much disk again. A way that copies nothing is described below, and was not measured.
 
 ## What was measured
 
@@ -29,8 +30,12 @@ Each image is mounted by its own Flocon process. The mounts are stacked read-onl
 layers at most, so a bigger stack is cut into overlays of 500, under one more overlay: two levels.
 
 Before each mount, the page cache of the image files is dropped, and every Flocon process is new: neither the data nor
-the names are cached in the stack. Up to 1,000 images the figures are medians of three repeats. 10,000 images were
-measured once. 500, the limit of one overlay, is measured too.
+the names are cached in the stack.
+
+Up to 1,000 images each stack was measured three times, and the times of the image stacks are medians. For plain
+directories, usable, `readdir`, the first `stat` and the first read come from the first repeat only, since later ones
+find more cached. The Flocon processes and the memory before the mounts also come from the first repeat. 10,000 images
+were measured once. 500, the limit of one overlay, is measured too.
 
 The same stacks were also built from plain directories, with no Flocon, to tell what overlayfs costs by itself.
 
@@ -90,10 +95,12 @@ while a stack of images starts with none. Do not read the gap as the cost of Flo
 
 ## Memory
 
-The memory of the container: the processes, and what the kernel allocated for them. The Flocon processes are already in
-it, so do not add the two columns. The page cache is not counted.
+The memory of the container: the processes, and what the kernel allocated for them. The page cache is not counted.
+The memory of the Flocon processes is mostly inside that total, so do not add the two. It is only roughly a part of it:
+it is their proportional set size, which also counts pages of files such as the program itself, and it was read right
+after the mounts.
 
-| Images | Before the mounts | With the stack, after use | of which Flocon processes | Directories instead, after use |
+| Images | Before the mounts | With the stack, after use | Flocon processes | Directories instead, after use |
 | ---: | ---: | ---: | ---: | ---: |
 | 10 | 35 MiB | 53 MiB | 18 MiB | 35 MiB |
 | 100 | 42 MiB | 221 MiB | 134 MiB | 44 MiB |
@@ -152,12 +159,18 @@ still took 2.7 s and copied the whole GiB: the option delays the copy, it does n
 Measured here:
 
 -   **Copy only what changed.** A change to a file of a read-only layer copies the whole file.
--   **Clone.** It has no snapshot or clone of its own. The clone above is a copy of a directory, so its cost grows
-    with the changes. Another way, not measured: unmount, make the writable layer the top read-only one, and give each clone a new
-    empty layer. Nothing is copied, but the stack is mounted again and grows by a layer each time.
--   **Take any number of layers.** One overlay takes 500. With the older `mount` call, whose options must fit in 4 KiB,
-    we got 151 with our paths. Beyond 500, overlays must be stacked, and two levels is the most Linux allows: nothing
-    else can then use the stack as a layer of its own.
+-   **Clone.** It has no snapshot or clone of its own. The clone above is a copy of a directory, and took as much disk
+    again as the changes (measured at one size). Another way, not measured: unmount, make the writable layer the top
+    read-only one, and give each clone a new empty layer. Nothing is copied, but the stack is mounted again and grows by
+    a layer each time.
+-   **Take any number of layers in one overlay.** It takes 500. With the older `mount` call, whose options must fit in
+    4 KiB, we got 151 with our paths.
+
+From the kernel source, not measured:
+
+-   **Stack overlays more than two deep.** Linux allows two levels (`FILESYSTEM_MAX_STACK_DEPTH` in
+    [`include/linux/fs.h`](https://github.com/torvalds/linux/blob/v6.12/include/linux/fs.h)). A stack of more than 500
+    layers uses both, so nothing else can then use it as a layer of its own.
 
 From the
 [kernel documentation](https://docs.kernel.org/filesystems/overlayfs.html), not measured:
@@ -175,7 +188,8 @@ it.
 -   The images are made up. Real packages differ in number and size of files.
 -   The images were mounted one at a time. Mounting several at once was not tried.
 -   "Cold" is not a reboot: the disk's file system still knows where the image files are.
--   Of the 1,000 files looked up before the copy-ups, about 100 were already cached by the earlier steps.
+-   Some of the 1,000 files looked up before the copy-ups were already cached. The earlier steps had looked up 200 of
+    the 2,000 names, so we expect about 100.
 -   The changes, the clone and the deletions come from one of the three repeats.
 -   The large files were read from a warm cache, as their image had just been written, and had a single layer under the
     writable one, not a deep stack.
