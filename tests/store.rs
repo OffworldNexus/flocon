@@ -1011,3 +1011,48 @@ fn a_missing_or_unreadable_image_is_named() {
         "{message}"
     );
 }
+
+/// What `df -i` shows: the files in use, and the numbers a new file can still take.
+/// A number is a 64-bit row ID, and SQLite gives a new file the number after the
+/// highest one in use, so the numbers left are those above it, up to `i64::MAX`.
+/// Freed numbers below the highest are not given again, so they are in neither count.
+#[test]
+fn statfs_counts_the_files_and_the_numbers_left() {
+    let image = image();
+    let store = open(&image);
+    let fuse = Fuse(store.clone());
+    let ctx = Context::default();
+    let top = i64::MAX as u64;
+    let st = fuse.statfs(&ctx, ROOT).unwrap();
+    assert_eq!(
+        st.f_files, top,
+        "a new image: the root, and every number above 1"
+    );
+    assert_eq!(st.f_ffree, top - 1);
+    assert_eq!(st.f_favail, top - 1);
+    let a = store.create(ROOT, b"a", &file(0o644)).unwrap().ino;
+    let b = store.create(ROOT, b"b", &file(0o644)).unwrap().ino;
+    let st = fuse.statfs(&ctx, ROOT).unwrap();
+    assert_eq!(st.f_files, top);
+    assert_eq!(
+        st.f_files - st.f_ffree,
+        3,
+        "the root and two files are in use"
+    );
+    assert_eq!(
+        st.f_ffree,
+        top - b,
+        "the numbers above the highest one in use"
+    );
+    store.unlink(ROOT, b"b").unwrap();
+    eventually("b is still there", || !store.exists(b).unwrap());
+    let st = fuse.statfs(&ctx, ROOT).unwrap();
+    assert_eq!(st.f_files - st.f_ffree, 2);
+    assert_eq!(st.f_ffree, top - a, "the highest in use is a again");
+    store.unlink(ROOT, b"a").unwrap();
+    eventually("a is still there", || !store.exists(a).unwrap());
+    let st = fuse.statfs(&ctx, ROOT).unwrap();
+    assert_eq!(st.f_files - st.f_ffree, 1, "only the root is left");
+    assert_eq!(st.f_ffree, top - 1, "the highest in use is the root again");
+    close(&image, &store);
+}

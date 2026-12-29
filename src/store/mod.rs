@@ -791,6 +791,20 @@ impl Store {
         Ok(((pages - free) * page, available))
     }
 
+    /// Files in use, and the numbers a new file can still take. A number is the row ID
+    /// of its inode, and SQLite gives a new row the number after the highest one in use,
+    /// so the numbers left are those above it, up to the largest 64-bit integer. Freed
+    /// numbers below it are not given again, and count as neither.
+    pub fn inodes(&self) -> Result<(u64, u64)> {
+        let w = self.writer()?;
+        let (used, highest) = w.conn.query_row(
+            "select count(*), coalesce(max(id), 0) from inode",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )?;
+        Ok((used as u64, (i64::MAX - highest) as u64))
+    }
+
     /// Background thread: commits what waited long enough, erases deleted files,
     /// and gives space back to the host.
     fn janitor(&self) {
