@@ -148,7 +148,7 @@ impl Store {
 
     /// Whether the store still holds an inode, for tests.
     pub fn exists(&self, ino: Ino) -> Result<bool> {
-        self.view(ino, |conn| match Inode::load(conn, ino) {
+        self.view(ino, |conn| match Inode::load_row(conn, ino) {
             Ok(_) => Ok(true),
             Err(super::Error::Errno(_)) => Ok(false),
             Err(e) => Err(e),

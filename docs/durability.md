@@ -94,11 +94,21 @@ write.
 
 ## Backups
 
-Stop Flocon and copy the image. While it runs, or after a crash, recent changes are in a second file next to the image,
+For an image that is mounted, unmount with `flocon umount MOUNT_POINT`, then copy the image. The command returns 0 only once
+the image is complete and no process holds it. `umount` and `fusermount3 -u` return before Flocon has finished writing, so
+they cannot tell you that. Any user who mounted can run it, with or without `--daemonize` and systemd.
+
+An image served by `flocon virtiofs` has no mount, so `flocon umount` does not apply. Stop that process with Ctrl+C or
+`SIGTERM`, and wait for it to exit. Its last line says `stopped cleanly`, or `stop failed` with the reason and the name of
+the log. Copy the image only after `stopped cleanly`, and only when no log is beside it: a `stop failed`
+leaves the log with the recent changes, and the image is then not whole.
+
+While a mount runs, or after a crash, recent changes are in a second file next to the image,
 which ends in `-wal`. Through a symbolic link, it is beside the file the link leads to, not beside the link. The two go together: **never copy or move one without the other, and never delete it.** After a
 clean stop there is only the image. A stop that cannot copy the whole log into the image, because a reader still uses the log for about 20 seconds (a read of
 the store, or another program that reads the image), fails with an error. The store then refuses every change, and the
-log, with its commits flushed, stays beside the image: nothing is lost.
+log, with its commits flushed, stays beside the image: nothing is lost. `flocon umount` fails too, and says why: it names that log, and the image must not
+be copied without it. Mount the image again, then run `flocon umount` once more: the stop folds the log into the image.
 
 An image with a second hard link, under another name, is refused: each name would keep its own `-wal`. See
 [the image is refused](troubleshooting.md#the-image-is-refused).

@@ -16,7 +16,7 @@
 Flocon ("snowflake" in French) stores a complete Linux filesystem in a single SQLite database. Mount it on
 your machine, or give it to a virtual machine as its root.
 
-- **One file.** Stop Flocon, copy the image, and you have a backup.
+- **One file.** Unmount it with `flocon umount`, which waits until the image is complete, then copy the image: you have a backup.
 - **Really a filesystem.** Permissions, ACLs, hard links, extended attributes, sparse files, `O_TMPFILE`,
   atomic renames.
 - **Crash-safe.** An operation is applied entirely or not at all, and `fsync` means it.

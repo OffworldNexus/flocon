@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use flocon::fuse::Fuse;
-use flocon::store::{self, Changes, Error, Ino, New, Options, ROOT, Store, check::check};
+use flocon::store::{
+    self, Changes, Error, Ino, New, Options, ROOT, RenameMode, Store, check::check,
+};
 use fuse_backend_rs::api::filesystem::{Context, FileSystem};
 use rusqlite::params;
 
@@ -337,7 +339,7 @@ fn a_file_numbered_above_32_bits_works_like_any_other() {
     // A chunk after a hole, so that the chunks of the file are not all next to each other.
     store.write_file(big, 5 * chunk, b"tail", false).unwrap();
     close(&image, &store);
-    assert_eq!(format_of(&image.path), 3);
+    assert_eq!(format_of(&image.path), 4);
     let store = open(&image);
     let mut buf = Vec::new();
     store.read_file(big, 0, data.len(), &mut buf).unwrap();
@@ -419,7 +421,7 @@ fn a_file_numbered_above_32_bits_works_like_any_other() {
 }
 
 /// The image holds the owner's model, as `migrations/2025-07-05-000001_create_tables/up.sql`
-/// at `9bad63d~1` has it, with `inode.flags` added and one of two identical block
+/// at `9bad63d~1` has it, with `inode.allocated` added and one of two identical block
 /// indexes dropped. SQLite describes the tables: their columns, keys and indexes.
 #[test]
 fn the_image_holds_the_owners_model() {
@@ -502,6 +504,7 @@ fn the_image_holds_the_owners_model() {
             "inode.uid integer notnull=1 pk=0",
             "inode.gid integer notnull=1 pk=0",
             "inode.size integer notnull=1 pk=0",
+            "inode.allocated integer notnull=1 pk=0",
             "inode.rdev integer notnull=1 pk=0",
             "inode.atime datetime notnull=1 pk=0",
             "inode.mtime datetime notnull=1 pk=0",
@@ -534,7 +537,10 @@ fn the_image_holds_the_owners_model() {
         .unwrap()
         .map(Result::unwrap)
         .collect();
-    assert_eq!(defaults, ["inode.rdev=0", "inode.size=0"]);
+    assert_eq!(
+        defaults,
+        ["inode.allocated=0", "inode.rdev=0", "inode.size=0"]
+    );
     let refused = conn
         .execute(
             "insert into block (inode_id, first_byte, last_byte, data) values (1, 5, 4, x'00')",
@@ -590,11 +596,11 @@ fn an_image_of_an_unknown_format_is_refused() {
     let image = image();
     rusqlite::Connection::open(&image.path)
         .unwrap()
-        .pragma_update(None, "user_version", 4)
+        .pragma_update(None, "user_version", 5)
         .unwrap();
     match Store::open(&image.path, Options::default()) {
-        Err(Error::Image(msg)) => assert!(msg.contains("format 4"), "{msg}"),
-        other => panic!("an image of format 4 was opened: {:?}", other.err()),
+        Err(Error::Image(msg)) => assert!(msg.contains("format 5"), "{msg}"),
+        other => panic!("an image of format 5 was opened: {:?}", other.err()),
     }
 }
 
@@ -777,6 +783,319 @@ fn a_reused_number_brings_no_old_attributes() {
         .setxattr(new, b"user.new", b"fresh", store::SetMode::Any, false)
         .unwrap();
     assert_eq!(store.listxattr(new).unwrap(), b"user.new\0");
+    close(&image, &store);
+}
+
+/// What the three paths that answer with a link count say about `ino`, which is
+/// named `name` in `dir`: `getattr`, `lookup` and a listing.
+fn link_counts(store: &Store, dir: Ino, name: &[u8], ino: Ino) -> [u32; 3] {
+    [
+        store.getattr(ino).unwrap().nlink,
+        store.lookup(dir, name).unwrap().unwrap().nlink,
+        store
+            .list(dir, 0, 1000)
+            .unwrap()
+            .iter()
+            .find(|e| e.name == name)
+            .unwrap()
+            .inode
+            .nlink,
+    ]
+}
+
+/// A directory has two links, its `.` and the `..` of each subdirectory. Each
+/// change that adds or removes a subdirectory moves the count, whichever path
+/// answers, before and after a commit, and after a restart.
+#[test]
+fn a_directory_counts_its_subdirectories_through_every_change() {
+    let image = image();
+    let store = open(&image);
+    let dir = New {
+        mode: libc::S_IFDIR | 0o755,
+        ..New::default()
+    };
+    let mkdir =
+        |store: &Store, parent: Ino, name: &[u8]| store.create(parent, name, &dir).unwrap().ino;
+    // Each check runs twice: as the writer sees the change, and after a commit, as
+    // the readers see the committed state.
+    let check = |store: &Store, expected: &[(Ino, Ino, &[u8], u32)]| {
+        for committed in [false, true] {
+            if committed {
+                store.sync().unwrap();
+            }
+            for &(parent, ino, name, links) in expected {
+                assert_eq!(
+                    link_counts(store, parent, name, ino),
+                    [links; 3],
+                    "{} in {parent}, committed: {committed}",
+                    String::from_utf8_lossy(name)
+                );
+            }
+        }
+    };
+    let root = |links: u32| (ROOT, ROOT, &b"."[..], links);
+
+    let a = mkdir(&store, ROOT, b"a");
+    check(&store, &[root(3), (ROOT, a, b"a", 2)]);
+    let ax = mkdir(&store, a, b"x");
+    check(&store, &[root(3), (ROOT, a, b"a", 3), (a, ax, b"x", 2)]);
+    let b = mkdir(&store, ROOT, b"b");
+    check(&store, &[root(4), (ROOT, b, b"b", 2)]);
+    // Moved to another parent: one less in `a`, one more in `b`.
+    store
+        .rename(a, b"x", b, b"x", RenameMode::Replace, (0, 0))
+        .unwrap();
+    check(
+        &store,
+        &[
+            root(4),
+            (ROOT, a, b"a", 2),
+            (ROOT, b, b"b", 3),
+            (b, ax, b"x", 2),
+        ],
+    );
+    mkdir(&store, ROOT, b"c");
+    check(&store, &[root(5)]);
+    // Moves over an empty directory: the replaced one is gone, the other moves in.
+    store
+        .rename(b, b"x", ROOT, b"c", RenameMode::Replace, (0, 0))
+        .unwrap();
+    check(&store, &[root(5), (ROOT, b, b"b", 2), (ROOT, ax, b"c", 2)]);
+    let z = mkdir(&store, b, b"z");
+    let f = store.create(b, b"f", &file(0o644)).unwrap().ino;
+    check(
+        &store,
+        &[(ROOT, ROOT, b".", 5), (ROOT, b, b"b", 3), (b, z, b"z", 2)],
+    );
+    // A directory exchanged with a file: the root loses it, `b` gains it.
+    store
+        .rename(ROOT, b"c", b, b"f", RenameMode::Exchange, (0, 0))
+        .unwrap();
+    check(
+        &store,
+        &[
+            root(4),
+            (ROOT, b, b"b", 4),
+            (b, ax, b"f", 2),
+            (b, z, b"z", 2),
+        ],
+    );
+    assert_eq!(store.getattr(f).unwrap().nlink, 1);
+    // A whiteout keeps the directory it leaves in place of, and adds no directory.
+    store
+        .rename(ROOT, b"a", ROOT, b"w", RenameMode::Whiteout, (0, 0))
+        .unwrap();
+    check(&store, &[root(4), (ROOT, a, b"w", 2)]);
+    let unnamed = store.create_unnamed(ROOT, &dir).unwrap().ino;
+    assert_eq!(store.getattr(unnamed).unwrap().nlink, 0);
+    check(&store, &[root(4)]);
+    store.rmdir(b, b"z").unwrap();
+    check(&store, &[root(4), (ROOT, b, b"b", 3)]);
+    store.rmdir(ROOT, b"w").unwrap();
+    check(&store, &[root(3), (ROOT, b, b"b", 3)]);
+    store.release([(unnamed, 1)]);
+    close(&image, &store);
+
+    let store = open(&image);
+    check(&store, &[root(3), (ROOT, b, b"b", 3), (b, ax, b"f", 2)]);
+    close(&image, &store);
+}
+
+/// The bytes a file's blocks hold are what `stat` reports as its allocation. A
+/// file's size and allocation move with each write, truncation, hole and deletion,
+/// and every path that answers with them must show it at once, before and after
+/// each commit, and after a restart.
+#[test]
+fn a_file_reports_the_bytes_its_blocks_hold_through_every_change() {
+    let image = image();
+    let store = open(&image);
+    let names = |store: &Store, ino: Ino, name: &[u8]| -> [(u64, u64); 3] {
+        [
+            {
+                let i = store.getattr(ino).unwrap();
+                (i.size, i.alloc)
+            },
+            {
+                let i = store.lookup(ROOT, name).unwrap().unwrap();
+                (i.size, i.alloc)
+            },
+            {
+                let i = store
+                    .list(ROOT, 0, 1000)
+                    .unwrap()
+                    .into_iter()
+                    .find(|e| e.name == name)
+                    .unwrap()
+                    .inode;
+                (i.size, i.alloc)
+            },
+        ]
+    };
+    let chunk = flocon::store::CHUNK;
+    let ino = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
+    assert_eq!(names(&store, ino, b"f"), [(0, 0); 3]);
+    store
+        .write_file(ino, 0, &vec![1; 3 * chunk], false)
+        .unwrap();
+    assert_eq!(
+        names(&store, ino, b"f"),
+        [(3 * chunk as u64, 3 * chunk as u64); 3]
+    );
+    // Read once, so that a later change must find the value again in the store.
+    store.sync().unwrap();
+    assert_eq!(
+        names(&store, ino, b"f"),
+        [(3 * chunk as u64, 3 * chunk as u64); 3]
+    );
+    // A hole: the bytes of its piece are not held any more.
+    store
+        .fallocate(
+            ino,
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+            chunk as u64,
+            chunk as u64,
+        )
+        .unwrap();
+    assert_eq!(
+        names(&store, ino, b"f"),
+        [(3 * chunk as u64, 2 * chunk as u64); 3]
+    );
+    store.sync().unwrap();
+    assert_eq!(
+        names(&store, ino, b"f"),
+        [(3 * chunk as u64, 2 * chunk as u64); 3]
+    );
+    // Over the hole again, and a shorter file: only what is left is held.
+    // The piece starts at its first byte written: 5 zeros, then 10 bytes.
+    store
+        .write_file(ino, chunk as u64 + 5, &[2; 10], false)
+        .unwrap();
+    assert_eq!(
+        names(&store, ino, b"f"),
+        [(3 * chunk as u64, 2 * chunk as u64 + 15); 3]
+    );
+    store
+        .setattr(
+            ino,
+            &Changes {
+                size: Some(chunk as u64 + 7),
+                ..Changes::default()
+            },
+        )
+        .unwrap();
+    let held = chunk as u64 + 7;
+    assert_eq!(names(&store, ino, b"f"), [(held, held); 3]);
+    store.sync().unwrap();
+    close(&image, &store);
+
+    let store = open(&image);
+    assert_eq!(names(&store, ino, b"f"), [(held, held); 3]);
+    store.unlink(ROOT, b"f").unwrap();
+    close(&image, &store);
+}
+
+/// A listing is in the order names were made, and each chunk resumes where the
+/// last one ended, whatever changed in between: entries removed and made again go
+/// to the end, and a restart changes nothing.
+#[test]
+fn a_listing_resumes_in_the_order_names_were_made() {
+    let image = image();
+    let store = open(&image);
+    let names_in = |store: &Store, dir: Ino| -> Vec<Vec<u8>> {
+        let mut seen = Vec::new();
+        let mut position = 0;
+        loop {
+            // Few at a time, to go through the resuming code.
+            let items = store.list(dir, position, 7).unwrap();
+            let Some(last) = items.last() else { break };
+            position = last.position;
+            seen.extend(items.iter().map(|i| i.name.clone()));
+        }
+        seen
+    };
+    let dir = New {
+        mode: libc::S_IFDIR | 0o755,
+        ..New::default()
+    };
+    let d = store.create(ROOT, b"d", &dir).unwrap().ino;
+    let made: Vec<Vec<u8>> = (0..40u32)
+        .map(|i| format!("n{i:03}").into_bytes())
+        .collect();
+    for name in &made {
+        store.create(d, name, &file(0o644)).unwrap();
+    }
+    let expected = |names: &[Vec<u8>]| {
+        let mut all = vec![b".".to_vec(), b"..".to_vec()];
+        all.extend(names.iter().cloned());
+        all
+    };
+    assert_eq!(names_in(&store, d), expected(&made));
+    store.sync().unwrap();
+    assert_eq!(names_in(&store, d), expected(&made));
+    // Removed, then made again: the name goes to the end.
+    store.unlink(d, &made[3]).unwrap();
+    store.create(d, &made[3], &file(0o644)).unwrap();
+    let mut moved = made.clone();
+    moved.remove(3);
+    moved.push(made[3].clone());
+    assert_eq!(names_in(&store, d), expected(&moved));
+    store.sync().unwrap();
+    // Right after the commit, in the same process: a listing remembered before the
+    // change must not be used for the new state.
+    assert_eq!(names_in(&store, d), expected(&moved));
+    close(&image, &store);
+
+    let store = open(&image);
+    assert_eq!(names_in(&store, d), expected(&moved));
+    close(&image, &store);
+}
+
+/// Each thread has a parent of its own, and makes and removes subdirectories in it
+/// while the others do the same and a thread commits in a loop. The count of a
+/// parent changes only by its thread, so the thread sees it exactly: 3 links with
+/// one subdirectory, 2 without, through `getattr` and through `lookup`.
+#[test]
+fn a_thread_sees_its_own_subdirectories_in_the_count() {
+    let image = image();
+    let store = open(&image);
+    let stop = AtomicBool::new(false);
+    let dir = New {
+        mode: libc::S_IFDIR | 0o755,
+        ..New::default()
+    };
+    let parents: Vec<Ino> = (0..6u8)
+        .map(|t| store.create(ROOT, &[b'p' + t], &dir).unwrap().ino)
+        .collect();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                store.sync().unwrap();
+            }
+        });
+        let workers: Vec<_> = parents
+            .iter()
+            .enumerate()
+            .map(|(t, &parent)| {
+                let (store, dir) = (&store, &dir);
+                s.spawn(move || {
+                    let name = [b'a' + t as u8];
+                    let parent_name = [b'p' + t as u8];
+                    for _ in 0..200 {
+                        store.create(parent, &name, dir).unwrap();
+                        assert_eq!(store.getattr(parent).unwrap().nlink, 3);
+                        assert_eq!(store.lookup(ROOT, &parent_name).unwrap().unwrap().nlink, 3);
+                        store.rmdir(parent, &name).unwrap();
+                        assert_eq!(store.getattr(parent).unwrap().nlink, 2);
+                        assert_eq!(store.lookup(ROOT, &parent_name).unwrap().unwrap().nlink, 2);
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
     close(&image, &store);
 }
 
@@ -1054,5 +1373,246 @@ fn statfs_counts_the_files_and_the_numbers_left() {
     let st = fuse.statfs(&ctx, ROOT).unwrap();
     assert_eq!(st.f_files - st.f_ffree, 1, "only the root is left");
     assert_eq!(st.f_ffree, top - 1, "the highest in use is the root again");
+    close(&image, &store);
+}
+
+/// The row holds the bytes of a file's blocks, and each change of the blocks changes
+/// it in the same transaction. Every path that changes them is checked, and each
+/// step is followed by a restart, which runs `check`: it compares the row with the
+/// blocks.
+#[test]
+fn the_row_counts_the_bytes_of_the_blocks_on_every_path() {
+    let image = image();
+    let store = open(&image);
+    let restart = |store: Arc<Store>| {
+        close(&image, &store);
+        open(&image)
+    };
+    let alloc = |store: &Store, ino: Ino| store.getattr(ino).unwrap().alloc;
+    let chunk = store::CHUNK as u64;
+    let f = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
+
+    // New blocks, then pieces that grow, and one that is written over in place.
+    store.write_file(f, 0, &[1; 100], false).unwrap();
+    assert_eq!(alloc(&store, f), 100);
+    let store = restart(store);
+    assert_eq!(alloc(&store, f), 100);
+    store.write_file(f, 100, &[2; 100], false).unwrap();
+    store.write_file(f, 10, &[3; 5], false).unwrap();
+    // A piece that grows takes a power of two, from 4 KiB: its block holds 4096 bytes.
+    assert_eq!(alloc(&store, f), 4096);
+    // The first piece fills up, and the second starts.
+    store.write_file(f, chunk - 10, &[4; 30], false).unwrap();
+    assert_eq!(alloc(&store, f), chunk + 20);
+    // A piece after a hole.
+    store.write_file(f, 3 * chunk, &[5; 5], false).unwrap();
+    assert_eq!(alloc(&store, f), chunk + 25);
+    let store = restart(store);
+    assert_eq!(alloc(&store, f), chunk + 25);
+
+    // A hole over a whole piece: its bytes are not held any more.
+    store
+        .fallocate(
+            f,
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+            chunk,
+            chunk,
+        )
+        .unwrap();
+    assert_eq!(alloc(&store, f), chunk + 5);
+    // Zeroing inside a piece keeps its length.
+    store
+        .fallocate(f, libc::FALLOC_FL_ZERO_RANGE, 10, 20)
+        .unwrap();
+    assert_eq!(alloc(&store, f), chunk + 5);
+    // Making a hole at the end of a piece takes its last bytes away.
+    store
+        .fallocate(
+            f,
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+            chunk - 5,
+            5,
+        )
+        .unwrap();
+    assert_eq!(alloc(&store, f), chunk);
+    let store = restart(store);
+
+    // Truncating inside the last piece keeps what is left; growing adds nothing.
+    store
+        .setattr(
+            f,
+            &Changes {
+                size: Some(3 * chunk + 2),
+                ..Changes::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(alloc(&store, f), chunk - 3);
+    store
+        .setattr(
+            f,
+            &Changes {
+                size: Some(4 * chunk),
+                ..Changes::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(alloc(&store, f), chunk - 3);
+
+    // A copy holds what it copied, the zeros of the holes included.
+    let g = store.create(ROOT, b"g", &file(0o644)).unwrap().ino;
+    assert_eq!(store.copy(f, 0, g, 0, 4 * chunk).unwrap(), 4 * chunk);
+    assert_eq!(alloc(&store, g), 4 * chunk);
+    let store = restart(store);
+    assert_eq!(alloc(&store, g), 4 * chunk);
+
+    // A symbolic link holds its target, which is written when it is made.
+    let link = New {
+        mode: libc::S_IFLNK | 0o777,
+        target: b"some/where/else",
+        ..New::default()
+    };
+    let l = store.create(ROOT, b"l", &link).unwrap().ino;
+    assert_eq!(alloc(&store, l), 15);
+
+    // A file replaced by a rename is erased in batches, after which its bytes are
+    // gone. 300 blocks take three batches of 128, so the erasure cannot end in one.
+    let big = store.create(ROOT, b"big", &file(0o644)).unwrap().ino;
+    store
+        .write_file(big, 0, &vec![6; 300 * chunk as usize], false)
+        .unwrap();
+    assert_eq!(alloc(&store, big), 300 * chunk);
+    store
+        .rename(ROOT, b"f", ROOT, b"big", RenameMode::Replace, (0, 0))
+        .unwrap();
+    assert_eq!(alloc(&store, f), chunk - 3);
+    eventually("the replaced file is erased", || {
+        !store.exists(big).unwrap()
+    });
+    let store = restart(store);
+    assert_eq!(alloc(&store, f), chunk - 3);
+    close(&image, &store);
+}
+
+/// A row that disagrees with the blocks is damage. A change that would make the row
+/// negative is refused with an error, not a panic, and it stops the store, as an
+/// error after which nothing can be trusted does: the change is never committed, so
+/// the image keeps its last committed state. Only the damage is left to see.
+#[test]
+fn a_damaged_allocation_stops_the_store_with_an_error() {
+    type Change = fn(&Store, Ino, u64) -> store::Result<()>;
+    let cases: [(i64, &str, Change); 4] = [
+        (0, "truncation", |s, ino, _| {
+            s.setattr(
+                ino,
+                &Changes {
+                    size: Some(0),
+                    ..Changes::default()
+                },
+            )
+            .map(|_| ())
+        }),
+        (-5, "truncation", |s, ino, _| {
+            s.setattr(
+                ino,
+                &Changes {
+                    size: Some(0),
+                    ..Changes::default()
+                },
+            )
+            .map(|_| ())
+        }),
+        (0, "a hole", |s, ino, chunk| {
+            s.fallocate(
+                ino,
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                chunk,
+                chunk,
+            )
+        }),
+        (-5, "growth", |s, ino, chunk| {
+            s.write_file(ino, 3 * chunk, &[2; 3], false)
+        }),
+    ];
+    let chunk = store::CHUNK;
+    for (damaged, what, change) in cases {
+        let image = image();
+        let store = open(&image);
+        let ino = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
+        store
+            .write_file(ino, 0, &vec![1; 3 * chunk], false)
+            .unwrap();
+        close(&image, &store);
+
+        let conn = rusqlite::Connection::open(&image.path).unwrap();
+        conn.execute(
+            "update inode set allocated = ? where id = ?",
+            params![damaged, ino as i64],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = open(&image);
+        let message = match change(&store, ino, chunk as u64) {
+            Err(Error::Image(message)) => message,
+            other => panic!("{what} of a damaged row was not refused: {:?}", other.err()),
+        };
+        assert!(message.contains("damaged"), "{what}: {message}");
+        assert_eq!(errno(store.write_file(ino, 0, &[2], false)), libc::EIO);
+        // A stopped store closes with the same refusal: its threads end, and nothing is committed.
+        assert_eq!(errno(store.close()), libc::EIO);
+        drop(store);
+
+        let store = open(&image);
+        assert_eq!(store.getattr(ino).unwrap().size, 3 * chunk as u64);
+        // Closed, not dropped: a store that is only dropped keeps the image in use.
+        store.close().unwrap();
+        assert_eq!(
+            check(&image.path).unwrap(),
+            [format!(
+                "inode {ino} holds {} bytes in its blocks, but its allocation is {damaged}",
+                3 * chunk
+            )],
+            "{what} was committed"
+        );
+    }
+}
+
+/// Erasing a file whose row is damaged must not fail. The row goes away with the
+/// file: a failed erasure would be queued again at every start, and the store would
+/// stop at every mount. The store keeps working, and the image checks clean once the
+/// file is gone.
+#[test]
+fn a_damaged_allocation_does_not_stop_the_erasure_of_its_file() {
+    let chunk = store::CHUNK;
+    let image = image();
+    let store = open(&image);
+    let ino = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
+    store
+        .write_file(ino, 0, &vec![1; 3 * chunk], false)
+        .unwrap();
+    close(&image, &store);
+
+    let conn = rusqlite::Connection::open(&image.path).unwrap();
+    conn.execute(
+        "update inode set allocated = 0 where id = ?",
+        params![ino as i64],
+    )
+    .unwrap();
+    drop(conn);
+
+    let store = open(&image);
+    store.unlink(ROOT, b"f").unwrap();
+    store.sync().unwrap();
+    eventually("the unlinked damaged file is erased", || {
+        !store.exists(ino).unwrap()
+    });
+    let g = store.create(ROOT, b"g", &file(0o644)).unwrap().ino;
+    store.write_file(g, 0, &[3; 100], false).unwrap();
+    close(&image, &store);
+
+    let store = open(&image);
+    assert_eq!(store.getattr(g).unwrap().size, 100);
+    store.unlink(ROOT, b"g").unwrap();
     close(&image, &store);
 }

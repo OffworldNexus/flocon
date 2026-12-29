@@ -58,8 +58,15 @@ fn killed_while_writing() {
     let conn = rusqlite::Connection::open(&image).unwrap();
     conn.execute_batch("pragma wal_autocheckpoint = 0").unwrap();
     // The root is empty: a block of it lies past its end.
+    // The row counts the bytes of the block, as the product does: the one problem
+    // left is that the block lies past the end.
     conn.execute(
         "insert into block (inode_id, first_byte, last_byte, data) values (?, 0, 65535, zeroblob(5))",
+        [ROOT as i64],
+    )
+    .unwrap();
+    conn.execute(
+        "update inode set allocated = allocated + 5 where id = ?",
         [ROOT as i64],
     )
     .unwrap();
@@ -209,4 +216,36 @@ fn check_changes_neither_the_image_nor_the_wal() {
         "the image changed"
     );
     assert_eq!(std::fs::read(&wal).unwrap(), wal_before, "the -wal changed");
+}
+
+/// A file's row holds the bytes its blocks hold, and `check` compares the two: a
+/// value that is out of step with the blocks is damage, and is said so.
+#[test]
+fn an_allocation_that_differs_from_the_blocks_is_reported() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let path = dir.path().join("image");
+    store::create(&path, 0o755, 0, 0).unwrap();
+    let s = Store::open(&path, Options::default()).unwrap();
+    let file = store::New {
+        mode: libc::S_IFREG | 0o644,
+        ..store::New::default()
+    };
+    let ino = s.create(ROOT, b"f", &file).unwrap().ino;
+    s.write_file(ino, 0, &[1; 1000], false).unwrap();
+    s.close().unwrap();
+    assert_eq!(check(&path).unwrap(), Vec::<String>::new());
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute(
+        "update inode set allocated = allocated + 1 where id = ?",
+        [ino as i64],
+    )
+    .unwrap();
+    drop(conn);
+    let problems = check(&path).unwrap();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains(&format!("inode {ino}")) && problems[0].contains("1001"),
+        "{problems:?}"
+    );
 }

@@ -3,9 +3,9 @@
 //! A name is a row of `link`. The position of an entry in a listing is the row ID
 //! of its link, and a file's `nlink` is the number of its links.
 
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
-use super::error::{Result, refuse};
+use super::error::{Error, Result, refuse};
 use super::inode::{Inode, columns, linked, now, parent_of};
 use super::{Ino, Name, Store, Tx, acl, data, xattr};
 
@@ -18,12 +18,35 @@ const LOOKUP: &str = concat!(
     columns!(),
     " from link l join inode i on i.id = l.child_id where l.parent_id = ? and l.name = ?"
 );
-const LIST: &str = concat!(
-    "select ",
-    columns!(),
-    ", l.name, l.rowid from link l join inode i on i.id = l.child_id \
-     where l.parent_id = ? and l.rowid > ? order by l.rowid limit ?"
-);
+
+/// A name of a directory, as a listing has it: its position, the file it leads to,
+/// and the name. See `Dirty::listings`.
+pub(super) struct Entry {
+    pub(super) rowid: i64,
+    pub(super) child: Ino,
+    pub(super) name: Vec<u8>,
+}
+
+/// Every name of a directory, in the order of a listing. Sorted by the database,
+/// as the model has no index that gives the order: a listing of one chunk then
+/// costs the whole directory, which is why the listings are remembered.
+pub(super) fn entries(conn: &Connection, dir: Ino) -> Result<Vec<Entry>> {
+    let mut query = conn.prepare_cached(
+        "select rowid, child_id, name from link where parent_id = ? order by rowid",
+    )?;
+    let rows = query.query_map([dir as i64], |r| {
+        Ok(Entry {
+            rowid: r.get(0)?,
+            child: r.get::<_, i64>(1)? as Ino,
+            name: r
+                .get_ref(2)?
+                .as_bytes()
+                .map_err(rusqlite::Error::from)?
+                .to_vec(),
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
 
 /// One line of a directory listing.
 #[derive(Clone, Debug)]
@@ -98,17 +121,25 @@ fn load_target(conn: &Connection, parent: Ino, name: &[u8]) -> Result<Inode> {
     }
 }
 
-fn add(tx: &Tx<'_>, parent: Ino, name: &[u8], child: Ino) -> Result<()> {
+/// Adds a name of `child` in `parent`. `dir` says whether `child` is a directory.
+fn add(tx: &Tx<'_>, parent: Ino, name: &[u8], child: Ino, dir: bool) -> Result<()> {
     tx.conn
         .prepare_cached("insert into link (parent_id, child_id, name) values (?, ?, ?)")?
         .execute(params![parent as i64, child as i64, Name(name)])?;
+    if dir {
+        tx.subdir(parent, 1);
+    }
     Ok(())
 }
 
-fn delete(tx: &Tx<'_>, entry: &Dirent) -> Result<()> {
+/// Removes a name in `parent`. `dir` says whether the name leads to a directory.
+fn delete(tx: &Tx<'_>, parent: Ino, entry: &Dirent, dir: bool) -> Result<()> {
     tx.conn
         .prepare_cached("delete from link where rowid = ?")?
         .execute([entry.rowid])?;
+    if dir {
+        tx.subdir(parent, -1);
+    }
     Ok(())
 }
 
@@ -219,10 +250,14 @@ impl Store {
         if name == b"." {
             // A file has no `.`, as it has no entries: the lookup is refused, as `..` is.
             return self
-                .view(parent, |conn| {
-                    Inode::load_dir(conn, parent)?;
-                    Inode::load(conn, parent)
-                })
+                .view_with(
+                    parent,
+                    |conn, counts| {
+                        Inode::load_dir(conn, parent)?;
+                        Inode::load(conn, parent, counts)
+                    },
+                    |_, _| {},
+                )
                 .map(Some);
         }
         if name == b".." {
@@ -234,11 +269,12 @@ impl Store {
         }
         self.view_with(
             parent,
-            |conn| {
+            |conn, counts| {
                 let found = conn
                     .prepare_cached(LOOKUP)?
                     .query_row(params![parent as i64, Name(name)], Inode::from_row)
-                    .optional()?;
+                    .optional()?
+                    .map(|inode| inode.counted(counts));
                 if found.is_none() {
                     // Tells a missing name from a missing or unsuitable parent.
                     Inode::load_dir(conn, parent)?;
@@ -257,10 +293,14 @@ impl Store {
     pub fn list(&self, dir: Ino, position: u64, max: usize) -> Result<Vec<DirItem>> {
         let mut items = Vec::new();
         if position < DOTS {
-            let (inode, up) = self.view(dir, |conn| {
-                Inode::load_dir(conn, dir)?;
-                Ok((Inode::load(conn, dir)?, parent_of(conn, dir)?))
-            })?;
+            let (inode, up) = self.view_with(
+                dir,
+                |conn, counts| {
+                    Inode::load_dir(conn, dir)?;
+                    Ok((Inode::load(conn, dir, counts)?, parent_of(conn, dir)?))
+                },
+                |_, _| {},
+            )?;
             let parent = self.getattr(up)?;
             if position == 0 {
                 items.push(DirItem {
@@ -279,21 +319,24 @@ impl Store {
         let limit = max.saturating_sub(items.len());
         let rest = self.view_with(
             dir,
-            |conn| {
-                let read = |r: &Row<'_>| {
-                    Ok(DirItem {
-                        inode: Inode::from_row(r)?,
-                        name: r
-                            .get_ref(13)?
-                            .as_bytes()
-                            .map_err(rusqlite::Error::from)?
-                            .to_vec(),
-                        position: r.get::<_, i64>(14)? as u64 + DOTS,
-                    })
-                };
-                let mut query = conn.prepare_cached(LIST)?;
-                let items = query.query_map(params![dir as i64, after, limit as i64], read)?;
-                Ok(items.collect::<rusqlite::Result<Vec<_>>>()?)
+            |conn, counts| {
+                let entries = counts.listing(conn, dir)?;
+                let start = entries.partition_point(|e| e.rowid <= after);
+                let mut rest = Vec::new();
+                for e in entries[start..].iter().take(limit) {
+                    match Inode::load(conn, e.child, counts) {
+                        Ok(inode) => rest.push(DirItem {
+                            name: e.name.clone(),
+                            inode,
+                            position: e.rowid as u64 + DOTS,
+                        }),
+                        // A name keeps its file, so this does not happen. A listing
+                        // goes on past what cannot be read.
+                        Err(Error::Errno(libc::ENOENT)) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(rest)
             },
             |items, dirty| items.iter().for_each(|i| dirty(i.inode.ino)),
         )?;
@@ -306,9 +349,9 @@ impl Store {
         self.mutate(4096, |tx| {
             let mut dir = load_target(tx.conn, parent, name)?;
             let inode = create_inode(tx, &dir, new)?;
-            add(tx, parent, name, inode.ino)?;
+            add(tx, parent, name, inode.ino, inode.is_dir())?;
             changed(tx, &mut dir, inode.ctime)?;
-            Inode::load(tx.conn, inode.ino)
+            Inode::load(tx.conn, inode.ino, &tx.counts())
         })
     }
 
@@ -318,7 +361,7 @@ impl Store {
         let inode = self.mutate(4096, |tx| {
             let dir = Inode::load_dir(tx.conn, parent)?;
             let inode = create_inode(tx, &dir, new)?;
-            Inode::load(tx.conn, inode.ino)
+            Inode::load(tx.conn, inode.ino, &tx.counts())
         })?;
         self.hold(inode.ino);
         self.orphaned(inode.ino);
@@ -343,14 +386,14 @@ impl Store {
             if inode.is_dir() {
                 return refuse(libc::EPERM);
             }
-            if Inode::load(tx.conn, ino)?.nlink == u32::MAX {
+            if Inode::load(tx.conn, ino, &tx.counts())?.nlink == u32::MAX {
                 return refuse(libc::EMLINK);
             }
             inode.ctime = now();
             inode.save(tx)?;
-            add(tx, parent, name, ino)?;
+            add(tx, parent, name, ino, false)?;
             changed(tx, &mut dir, inode.ctime)?;
-            Inode::load(tx.conn, ino)
+            Inode::load(tx.conn, ino, &tx.counts())
         })?;
         if inode.nlink == 1 {
             self.adopted(ino);
@@ -387,7 +430,7 @@ impl Store {
                 _ => {}
             }
             let now = now();
-            delete(tx, &entry)?;
+            delete(tx, parent, &entry, inode.is_dir())?;
             changed(tx, &mut dir, now)?;
             Ok(unlinked(tx, inode, now)?.then_some(entry.child))
         })?;
@@ -468,17 +511,25 @@ impl Store {
                             conn.prepare_cached("update link set child_id = ? where rowid = ?")?;
                         swap.execute([replaced.ino as i64, entry.rowid])?;
                         swap.execute([moved.ino as i64, target.rowid])?;
+                        // Each directory gives the subdirectory it had and takes the other's.
+                        let (gives, takes) = (moved.is_dir() as i64, replaced.is_dir() as i64);
+                        tx.subdir(parent, takes - gives);
+                        tx.subdir(to, gives - takes);
                         replaced.ctime = now;
                         replaced.save(tx)?;
                     }
                 } else {
                     if let (Some(target), Some(replaced)) = (&target, replaced) {
-                        delete(tx, target)?;
+                        delete(tx, to, target, replaced.is_dir())?;
                         let ino = replaced.ino;
                         orphan = unlinked(tx, replaced, now)?.then_some(ino);
                     }
                     conn.prepare_cached("update link set parent_id = ?, name = ? where rowid = ?")?
                         .execute(params![to as i64, Name(new_name), entry.rowid])?;
+                    if moved.is_dir() {
+                        tx.subdir(parent, -1);
+                        tx.subdir(to, 1);
+                    }
                     if mode == RenameMode::Whiteout {
                         let new = New {
                             mode: libc::S_IFCHR,
@@ -487,7 +538,7 @@ impl Store {
                             ..New::default()
                         };
                         let whiteout = create_inode(tx, &from_dir, &new)?;
-                        add(tx, parent, name, whiteout.ino)?;
+                        add(tx, parent, name, whiteout.ino, false)?;
                     }
                 }
                 moved.ctime = now;

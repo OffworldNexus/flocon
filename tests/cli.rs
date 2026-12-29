@@ -52,6 +52,61 @@ fn a_missing_mount_point_is_not_blamed_on_fusermount() {
     assert!(!stderr.contains("fusermount3"), "{stderr}");
 }
 
+/// `umount` of a directory that is not mounted is refused, and the directory is named.
+#[test]
+fn umount_of_a_directory_that_is_not_mounted_is_refused() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let mount_point = dir.path().join("mnt");
+    std::fs::create_dir(&mount_point).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_flocon"))
+        .arg("umount")
+        .arg(&mount_point)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let named = mount_point.canonicalize().unwrap();
+    assert!(!out.status.success(), "umount succeeded: {stderr}");
+    assert!(
+        stderr.contains("is not mounted") && stderr.contains(named.to_str().unwrap()),
+        "{stderr}"
+    );
+}
+
+/// `umount` refuses a mount that Flocon does not serve, and leaves it alone: `/proc` is a mount
+/// of another kind.
+#[test]
+fn umount_refuses_a_mount_that_is_not_flocon() {
+    let out = Command::new(env!("CARGO_BIN_EXE_flocon"))
+        .args(["umount", "/proc"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "umount succeeded: {stderr}");
+    assert!(stderr.contains("is not a mount of Flocon"), "{stderr}");
+    assert!(
+        std::path::Path::new("/proc/self").exists(),
+        "/proc went away"
+    );
+}
+
+/// `umount` of a missing mount point names it.
+#[test]
+fn umount_of_a_missing_mount_point_names_it() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let missing = dir.path().join("missing");
+    let out = Command::new(env!("CARGO_BIN_EXE_flocon"))
+        .arg("umount")
+        .arg(&missing)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "umount succeeded: {stderr}");
+    assert!(
+        stderr.contains(missing.to_str().unwrap()) && stderr.contains("No such file"),
+        "{stderr}"
+    );
+}
+
 /// Every command that opens an image names it when the image is missing.
 #[test]
 fn a_missing_image_is_named() {
