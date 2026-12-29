@@ -33,8 +33,8 @@ CI are there, and `develop` is the default branch. GitHub is a mirror that hosts
   write that was acknowledged survives a crash.
 - **The data model is the owner's.** `src/store/schema.rs` changes only with the owner's agreement. Ask first, in a `human`
   issue in the question format of the flocon-workflow skill, with what changes, why and what it costs. A pull request that
-  changes it needs the owner's `/approve` to merge. Small choices, such as a name or where a helper lives, are made and
-  told in the report, not asked.
+  changes it needs the owner's `/approve` to merge. Small choices outside the data model, such as a name in the code or
+  where a helper lives, are made and told in the report, not asked. Anything in the model, names included, is asked.
 - **Run `bin/check` before reporting,** and report its real result. `bin/check --harness` is enough when only the harness
   changed.
 - **Tests prove behaviour through public interfaces.** A bug fix starts with a test that fails for the reported reason.
