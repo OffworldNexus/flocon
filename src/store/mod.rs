@@ -417,6 +417,14 @@ impl Store {
         lock(&self.signals).closing
     }
 
+    /// The `-wal` this store keeps beside the image, named as the store resolved it: beside
+    /// the file a link leads to. A stop that cannot fold it leaves it there, and says so.
+    pub fn log_path(&self) -> PathBuf {
+        let mut log = self.path.as_os_str().to_owned();
+        log.push("-wal");
+        PathBuf::from(log)
+    }
+
     /// Commits, flushes and folds the log into the image, which is then a single
     /// file again. Without this call the image is what a crash would leave. Fails
     /// when a reader keeps the log from being folded: the store then refuses every

@@ -89,6 +89,7 @@ fn spawn(image: &Path, socket: &Path) -> Child {
         .arg("virtiofs")
         .arg(image)
         .arg(socket)
+        .env_remove("NO_COLOR")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -205,6 +206,141 @@ fn stop(serving: &mut Serving) {
     assert!(
         status.success(),
         "flocon virtiofs did not stop cleanly: {status}"
+    );
+}
+
+/// What a stop may take. A stop that cannot fold the log waits out the busy timeout of
+/// the store's connections twice, so it is slow, not stuck.
+const STOP_PATIENCE: Duration = Duration::from_secs(120);
+
+/// Stops the server with SIGTERM, and waits for it, for at most `STOP_PATIENCE`.
+/// Returns its status and what it said.
+fn stop_and_read(serving: &mut Serving) -> (ExitStatus, String) {
+    unsafe { libc::kill(serving.0.id() as libc::pid_t, libc::SIGTERM) };
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = serving.0.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() > STOP_PATIENCE {
+            let _ = serving.0.kill();
+            let _ = serving.0.wait();
+            panic!("flocon virtiofs did not stop within {STOP_PATIENCE:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut said = String::new();
+    if let Some(mut pipe) = serving.0.stderr.take() {
+        use std::io::Read;
+        pipe.read_to_string(&mut said).unwrap();
+    }
+    (status, said)
+}
+
+/// The line that says how a stop ended. Exactly one line says it, it is the last
+/// line of what the process said, and the output has no colour codes.
+fn outcome_of_stop(said: &str) -> &str {
+    assert!(!said.contains('\u{1b}'), "colour codes in a stop: {said:?}");
+    let outcomes: Vec<&str> = said
+        .lines()
+        .filter(|l| l.contains("stopped cleanly") || l.contains("stop failed"))
+        .collect();
+    assert_eq!(
+        outcomes.len(),
+        1,
+        "a stop must say how it ended in one line: {said}"
+    );
+    let last = said.lines().last().unwrap_or_default();
+    assert_eq!(
+        last, outcomes[0],
+        "the line that says how the stop ended is not the last: {said}"
+    );
+    last
+}
+
+/// A clean stop ends with one line that says so.
+#[test]
+fn a_clean_stop_ends_with_one_line_that_says_so() {
+    let scratch = scratch();
+    let image = image_in(scratch.path());
+    let socket = scratch.path().join("flocon.sock");
+    let mut serving = Serving(spawn(&image, &socket));
+    wait_until_serving(&mut serving, &socket);
+    let (status, said) = stop_and_read(&mut serving);
+    assert!(status.success(), "the stop was not clean: {said}");
+    let outcome = outcome_of_stop(&said);
+    assert!(outcome.contains("stopped cleanly"), "{said}");
+}
+
+/// Leaves frames in the log of an image, and keeps a read open on them. While that read
+/// is open, a stop cannot fold the log into the image, as `Store::close` reports. The
+/// probe table is created and dropped again, so the schema is as it was.
+fn open_read_on_log(image: &Path) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open(image).unwrap();
+    conn.execute_batch("begin; create table probe (x); drop table probe; commit;")
+        .unwrap();
+    conn.execute_batch("begin; select count(*) from sqlite_master;")
+        .unwrap();
+    conn
+}
+
+/// A stop that cannot fold the log fails, and its one line says why. It names the `-wal`
+/// that is kept, and the socket, which stays in place as the reference says of a failed stop.
+#[test]
+fn a_failed_stop_ends_with_one_line_that_gives_the_reason() {
+    let scratch = scratch();
+    let image = image_in(scratch.path());
+    let socket = scratch.path().join("flocon.sock");
+    let mut serving = Serving(spawn(&image, &socket));
+    wait_until_serving(&mut serving, &socket);
+    let reader = open_read_on_log(&image);
+    let (status, said) = stop_and_read(&mut serving);
+    drop(reader);
+    assert!(!status.success(), "a failed stop exited cleanly: {said}");
+    let outcome = outcome_of_stop(&said);
+    assert!(
+        outcome.contains("stop failed") && outcome.contains("a reader still uses it"),
+        "{said}"
+    );
+    let log = format!("{}-wal", image.canonicalize().unwrap().display());
+    assert!(
+        outcome.contains(&format!("the log is kept at {log}")),
+        "the outcome does not name the kept log {log}: {said}"
+    );
+    assert!(
+        outcome.contains("left in place"),
+        "the outcome does not say what became of the socket: {said}"
+    );
+    assert!(
+        fs::symlink_metadata(&socket).is_ok_and(|m| m.file_type().is_socket()),
+        "the socket of a failed stop was removed"
+    );
+}
+
+/// The image is served through a link. SQLite keeps the `-wal` beside the file the link
+/// leads to, so a failed stop names that log, not one beside the link.
+#[test]
+fn a_failed_stop_names_the_log_beside_the_file_a_link_leads_to() {
+    let scratch = scratch();
+    let image = image_in(scratch.path());
+    let link = scratch.path().join("link");
+    symlink(&image, &link).unwrap();
+    let socket = scratch.path().join("flocon.sock");
+    let mut serving = Serving(spawn(&link, &socket));
+    wait_until_serving(&mut serving, &socket);
+    let reader = open_read_on_log(&image);
+    let (status, said) = stop_and_read(&mut serving);
+    drop(reader);
+    assert!(!status.success(), "a failed stop exited cleanly: {said}");
+    let outcome = outcome_of_stop(&said);
+    let log = format!("{}-wal", image.canonicalize().unwrap().display());
+    assert!(
+        outcome.contains(&format!("the log is kept at {log}")),
+        "the outcome does not name the log beside the image: {said}"
+    );
+    assert!(
+        !outcome.contains(&format!("{}-wal", link.display())),
+        "the outcome names a log beside the link: {said}"
     );
 }
 
@@ -690,5 +826,51 @@ fn a_machine_that_leaves_after_the_close_is_not_an_error() {
     assert_eq!(
         flocon::store::check::check(&image).unwrap(),
         Vec::<String>::new()
+    );
+}
+
+/// Log rotation is truncation: `SIGHUP` means stop, so the log is cut back in place. The
+/// messages that come after it are written at its new end, with no gap.
+#[test]
+fn a_log_file_truncated_while_serving_gets_the_next_messages_at_its_end() {
+    let scratch = scratch();
+    let image = image_in(scratch.path());
+    let socket = scratch.path().join("flocon.sock");
+    let log = scratch.path().join("flocon.log");
+    let child = {
+        let _forking = forking();
+        Command::new(FLOCON)
+            .arg("--log-file")
+            .arg(&log)
+            .arg("virtiofs")
+            .arg(&image)
+            .arg(&socket)
+            .env_remove("NO_COLOR")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut serving = Serving(child);
+    wait_until_serving(&mut serving, &socket);
+    let start = Instant::now();
+    while !fs::read_to_string(&log).is_ok_and(|t| t.contains("waiting for a virtual machine")) {
+        assert!(
+            start.elapsed() < PATIENCE,
+            "the log file has no start message"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    fs::File::create(&log).unwrap();
+    let (status, said) = stop_and_read(&mut serving);
+    assert!(status.success(), "the stop was not clean: {said}");
+    let kept = fs::read(&log).unwrap();
+    assert!(!kept.contains(&0), "a gap of zeros before the new messages");
+    let kept = String::from_utf8(kept).unwrap();
+    assert!(kept.contains("stopped cleanly"), "{kept}");
+    assert!(
+        !kept.contains("waiting for"),
+        "the truncated message came back: {kept}"
     );
 }

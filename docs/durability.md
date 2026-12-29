@@ -80,8 +80,8 @@ Flocon again. Starting does not copy the log. The log stays needed until a clean
 copies it into the image, but does not remove it. `copy_for_space_at_a_clean_stop_keeps_the_log` and
 `copy_for_space_in_the_background_keeps_the_log` test this.
 
-Flocon writes its messages to standard error. With `--daemonize` that is `/dev/null`, so the "the filesystem stops" message
-is lost: start `flocon mount` without `--daemonize` to see it.
+Flocon writes its messages to standard error in a terminal, and to the system log with `--daemonize`, where "the filesystem
+stops" is an error (see [where messages go](reference.md#where-messages-go)).
 
 These behaviours are tested in `tests/full_disk.rs`, on a 96 MiB tmpfs in a private namespace. Those tests need a user
 namespace, a mount and `/dev/fuse`, which the CI job does not get, so `cargo test` lists them as ignored, with the
