@@ -26,6 +26,7 @@ use std::os::unix::net::UnixDatagram;
 use std::panic::PanicHookInfo;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant};
 
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
@@ -374,16 +375,30 @@ pub fn report_panic(info: &PanicHookInfo<'_>) {
     );
 }
 
-/// Writes a message from the panic hook. The hook may run on a thread that holds the lock
-/// (a panic under it): then the lock is not taken, which would deadlock, and the message waits
-/// in `PENDING` for the next one. That case needs a panic in this module's own writing code,
-/// which has none; a message still waiting when the process aborts is lost with it.
+/// How long the panic hook waits for a thread that logs at that moment to let go of the lock.
+/// It is as long as `lock_socket` waits for a lock: a holder that keeps the lock longer is not
+/// writing a message.
+const HOOK_WAIT: Duration = Duration::from_secs(2);
+
+/// Writes a message from the panic hook. Another thread that logs holds the lock for a moment,
+/// so the hook waits for it, and writes the message itself: a release build aborts right after
+/// the hook, and a message left for a later one would be lost. The wait is bounded, because the
+/// hook may run on the thread that holds the lock (a panic under it), where waiting would
+/// deadlock. Then the message waits in `PENDING` for the next message, and is lost if the
+/// process aborts first.
 fn write_from_hook(level: Level, text: &str) {
-    match TARGETS.try_lock() {
-        Ok(mut targets) => targets.deliver(level, text),
-        Err(TryLockError::Poisoned(e)) => e.into_inner().deliver(level, text),
-        Err(TryLockError::WouldBlock) => lock(&PENDING).push((level, text.to_owned())),
+    let deadline = Instant::now() + HOOK_WAIT;
+    loop {
+        match TARGETS.try_lock() {
+            Ok(mut targets) => return targets.deliver(level, text),
+            Err(TryLockError::Poisoned(e)) => return e.into_inner().deliver(level, text),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(TryLockError::WouldBlock) => break,
+        }
     }
+    lock(&PENDING).push((level, text.to_owned()));
 }
 
 /// Installs the subscriber for this process, at `level` and more severe, and the panic hook.
@@ -742,5 +757,31 @@ mod tests {
         assert!(status.success(), "{status}");
         let written = std::fs::read_to_string(&file).unwrap();
         assert!(written.contains("panic after install"), "{written}");
+    }
+
+    /// A panic while another thread logs waits for that thread to let go of the lock, and is
+    /// written then, without a later message: a release build aborts right after the hook.
+    #[test]
+    fn a_panic_while_another_thread_logs_is_written_without_a_later_message() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("flocon.log");
+        use_destinations(false, Some(&file), None);
+        let (held, taken) = mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _held = targets();
+            held.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        taken.recv().unwrap();
+        assert!(panic_in_thread(|| panic!(
+            "panic while another thread logs"
+        )));
+        holder.join().unwrap();
+        let written = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            written.contains("panic while another thread logs"),
+            "the panic waited for a later message: {written}"
+        );
     }
 }

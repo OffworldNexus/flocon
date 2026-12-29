@@ -37,8 +37,10 @@ internals. Nothing is written per request at `info`.
   once more, so the stop line of a daemon reaches a restarted journal or syslog.
 - A message longer than one datagram is cut into pieces: 64 KiB for the journal, 8 KiB for syslog, which cuts long lines.
 - A panic is written to the same destinations, at `error`, with its thread and its place in the source. Without a
-  terminal, a panic that was only printed to standard error would be lost. A message that waits for the lock, because a
-  panic happened while it was held, goes out with the next message; if the process aborts first, it is lost with it.
+  terminal, a panic that was only printed to standard error would be lost. When another thread is logging, the panic
+  waits up to two seconds for it to let go of the lock, and is written before the process aborts. Only a panic under the
+  lock, on the thread that holds it, cannot wait: its message goes out with the next message, and is lost if the process
+  aborts first.
 - Libraries that log through the `log` crate are written too. Their `log.*` fields, which name the paths of the machine
   that built them, are left out.
 - Keep a terminal, a system log or a log file where you can read the messages: a message has no destination once all
