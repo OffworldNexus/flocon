@@ -1,5 +1,6 @@
 //! The command line, as a person meets it: what is printed when an image cannot
-//! be opened, or when a mount cannot be made.
+//! be opened, or when a mount cannot be made, and whether the output has colour.
+//! How a mount stops is in `tests/full_disk.rs`: it needs `/dev/fuse`.
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -73,4 +74,27 @@ fn a_missing_image_is_named() {
             "{args:?}: {stderr}"
         );
     }
+}
+
+/// Output that is not a terminal is plain text: a file or a pipe gets no colour codes.
+#[test]
+fn output_that_is_not_a_terminal_has_no_colour_codes() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let missing = dir.path().join("missing.flocon");
+    let mount_point = dir.path().join("mnt");
+    std::fs::create_dir(&mount_point).unwrap();
+    // NO_COLOR is removed: it would turn colour off whatever the program does.
+    let out = Command::new(env!("CARGO_BIN_EXE_flocon"))
+        .arg("mount")
+        .arg(&missing)
+        .arg(&mount_point)
+        .env_remove("NO_COLOR")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("No such file"), "{stderr}");
+    assert!(
+        !stderr.contains('\u{1b}'),
+        "colour codes in output that is not a terminal: {stderr:?}"
+    );
 }

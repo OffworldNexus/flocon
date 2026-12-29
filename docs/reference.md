@@ -7,7 +7,7 @@ options.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--log-level` | `info` | How much to say: `trace`, `debug`, `info`, `warn` or `error`. Messages go to standard error. Works before or after the command name. |
+| `--log-level` | `info` | How much to say: `trace`, `debug`, `info`, `warn` or `error`. Messages go to standard error, in colour only when that is a terminal. Works before or after the command name. |
 | `-h`, `--help` | | Print help. `flocon --help` lists the commands. `flocon <command> --help`, or `flocon help <command>`, gives a command's options. |
 | `-V`, `--version` | | Print the version. Only before the command name: `flocon --version`. After it, the command line is wrong. |
 
@@ -45,6 +45,8 @@ To stop it:
   the files. A second signal stops at once: the image is closed, and programs that still use the files get errors.
 - If the unmount fails, the filesystem stays mounted and the command goes on.
 
+In the foreground, the last message on standard error says how it ended: `stopped cleanly`, or `stop failed` with the reason. A stop that fails keeps the image's changes in `IMAGE-wal`, beside the file the image's name leads to, and the message names that file.
+
 | Argument or option | Default | Meaning |
 | --- | --- | --- |
 | `<IMAGE>` | | The image to mount. It must exist, and no other Flocon process may use it. |
@@ -73,7 +75,8 @@ image itself. It is left as it is, and the command stops with an error. Put the 
 write to, such as `/run/user/$UID`.
 
 A signal (`SIGINT`, `SIGTERM` or `SIGHUP`) stops Flocon, and it removes the socket when it stops. It removes only the socket
-it made: when another process has bound `SOCKET` since, that socket is left as it is.
+it made: when another process has bound `SOCKET` since, that socket is left as it is. The last message says how the stop
+ended: `stopped cleanly`, or `stop failed` with the reason, the `IMAGE-wal` file that keeps the changes (beside the file the image's name leads to), and the socket left in place.
 
 Flocon takes a lock on the path with a file beside the socket, `SOCKET.lock`. It creates that file with mode `0600`, never
 removes it, and does not follow a link at its name. Two Flocon processes on one `SOCKET` take turns on this lock. If another

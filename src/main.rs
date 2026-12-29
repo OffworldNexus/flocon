@@ -1,9 +1,10 @@
-use std::io::{self, Read, Write};
+use std::fmt;
+use std::io::{self, IsTerminal, Read, Write};
 use std::os::fd::FromRawFd;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use flocon::mount::Mount;
@@ -106,6 +107,69 @@ fn parse_octal(s: &str) -> Result<u32, String> {
 
 type AnyResult<T> = Result<T, Box<dyn std::error::Error>>;
 
+/// A stop that failed. Its outcome line is logged already, so `main` adds nothing.
+#[derive(Debug)]
+struct StopFailed;
+
+impl fmt::Display for StopFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the stop failed")
+    }
+}
+
+impl std::error::Error for StopFailed {}
+
+/// How a stop ends, once. Its two ends can race: the main thread, when the filesystem is
+/// unmounted or the server ends, and a signal that asks for a stop without waiting, which
+/// closes the image at once. The first to finish closes the image and logs the one
+/// outcome line; the other waits for that answer and logs nothing.
+#[derive(Default)]
+struct Ending(OnceLock<bool>);
+
+impl Ending {
+    /// Returns whether the stop was clean. `close` runs once. A failure is logged as
+    /// `stop failed` with its reason, then `leaves`, which says what the failure keeps.
+    /// A clean stop is `info`; a failed one is `error`: someone must look at it.
+    fn finish<E: fmt::Display>(
+        &self,
+        close: impl FnOnce() -> Result<(), E>,
+        leaves: impl FnOnce() -> String,
+    ) -> bool {
+        *self.0.get_or_init(|| match close() {
+            Ok(()) => {
+                info!("stopped cleanly");
+                true
+            }
+            Err(e) => {
+                error!("stop failed: {e}; {}", leaves());
+                false
+            }
+        })
+    }
+}
+
+/// The result of a stop that finished, for `main`. A failed stop has logged its outcome.
+fn stopped(clean: bool) -> AnyResult<()> {
+    if clean {
+        Ok(())
+    } else {
+        Err(Box::new(StopFailed))
+    }
+}
+
+/// What a failed stop leaves behind: the `-wal` of the image, which holds the changes
+/// that were not folded into it. The socket, if any, is named too.
+fn kept(store: &Store, socket: Option<&Path>) -> String {
+    let log = store.log_path().display().to_string();
+    match socket {
+        Some(socket) => format!(
+            "the log is kept at {log}; {} is left in place",
+            socket.display()
+        ),
+        None => format!("the log is kept at {log}"),
+    }
+}
+
 /// Tells the process that waits in the foreground how the start went.
 struct Foreground(Option<std::fs::File>);
 
@@ -186,24 +250,37 @@ fn mount(image: &Path, mount_point: &Path, background: bool, tuning: &Tuning) ->
     }
     let stopping = AtomicBool::new(false);
     let (detacher, stop, image_store) = (mount.clone(), stopping, store.clone());
+    let shown = mount_point.to_owned();
+    let ending = Arc::new(Ending::default());
+    let ended = ending.clone();
     std::thread::spawn(move || {
         for _ in signals.forever() {
             if stop.swap(true, Ordering::Relaxed) {
-                // Asked twice: programs still use the files, and lose them.
-                warn!("stopping without waiting for the programs that use the files");
-                std::process::exit(if image_store.close().is_ok() { 0 } else { 1 });
+                // Asked twice: programs still use the files, and lose them. When the main
+                // thread is closing the image already, this waits for its outcome.
+                let clean = ended.finish(
+                    || {
+                        warn!("stopping without waiting for the programs that use the files");
+                        image_store.close()
+                    },
+                    || kept(&image_store, None),
+                );
+                std::process::exit(if clean { 0 } else { 1 });
             }
             info!("unmounting");
             if let Err(e) = detacher.detach() {
-                error!("could not unmount: {e}");
+                // Not an outcome: the process goes on, and a later stop logs its own.
+                error!(
+                    "could not unmount {}: {e}; it stays mounted, and the next signal tries again",
+                    shown.display()
+                );
                 stop.store(false, Ordering::Relaxed);
             }
         }
     });
     mount.wait();
-    store.close()?;
-    info!("unmounted");
-    Ok(())
+    let clean = ending.finish(|| store.close(), || kept(&store, None));
+    stopped(clean)
 }
 
 /// Serves virtual machines until a signal.
@@ -221,17 +298,31 @@ fn virtiofs(image: &Path, socket: &Path, tuning: &Tuning) -> AnyResult<()> {
     };
     let served = store.clone();
     let threads = tuning.threads.into();
+    let ending = Arc::new(Ending::default());
+    let ended = ending.clone();
+    let (watch, shown) = (store.clone(), socket.to_owned());
     std::thread::spawn(move || {
         if let Err(e) = flocon::virtiofs::serve_on(served, listener, threads) {
-            error!("{e}");
-            std::process::exit(1);
+            // The server ends on its own, and nothing removes the socket.
+            let clean = ended.finish(|| Err(e), || kept(&watch, Some(&shown)));
+            std::process::exit(if clean { 0 } else { 1 });
         }
     });
     signals.forever().next();
     info!("stopping");
-    store.close()?;
-    bound.remove();
-    Ok(())
+    // A socket is removed only by a stop that closed the image: after a failed close it
+    // stays, as docs/reference.md says.
+    let clean = ending.finish(
+        || {
+            let closed = store.close();
+            if closed.is_ok() {
+                bound.remove();
+            }
+            closed
+        },
+        || kept(&store, Some(socket)),
+    );
+    stopped(clean)
 }
 
 fn check(image: &Path) -> AnyResult<()> {
@@ -257,6 +348,11 @@ fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_max_level(level)
         .with_target(false)
+        // Colour codes are for a terminal, and none when NO_COLOR asks for it, as the
+        // subscriber's own default says. A file or a pipe gets plain text.
+        .with_ansi(
+            io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty()),
+        )
         .with_writer(io::stderr)
         .init();
     let result = match &cli.command {
@@ -282,8 +378,63 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            error!("{e}");
+            // A failed stop has logged its one line already.
+            if !e.is::<StopFailed>() {
+                error!("{e}");
+            }
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+    use std::time::Duration;
+
+    use super::Ending;
+
+    /// Two ends of one stop call `finish` together. The close runs once, and both get its
+    /// answer: the second end never closes the store itself.
+    fn two_callers(close: fn() -> Result<(), io::Error>) -> (usize, Vec<bool>) {
+        let ending = Arc::new(Ending::default());
+        let closes = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(2));
+        let callers: Vec<_> = (0..2)
+            .map(|_| {
+                let (ending, closes, barrier) = (ending.clone(), closes.clone(), barrier.clone());
+                thread::spawn(move || {
+                    barrier.wait();
+                    ending.finish(
+                        || {
+                            closes.fetch_add(1, Ordering::SeqCst);
+                            // Long enough for the other caller to arrive while this close runs.
+                            thread::sleep(Duration::from_millis(50));
+                            close()
+                        },
+                        || "the log is kept at /x-wal".into(),
+                    )
+                })
+            })
+            .collect();
+        let answers = callers.into_iter().map(|c| c.join().unwrap()).collect();
+        (closes.load(Ordering::SeqCst), answers)
+    }
+
+    #[test]
+    fn two_ends_of_a_stop_close_once_and_agree_that_it_was_clean() {
+        let (closes, answers) = two_callers(|| Ok(()));
+        assert_eq!(closes, 1, "the store was closed {closes} times");
+        assert_eq!(answers, [true, true]);
+    }
+
+    #[test]
+    fn two_ends_of_a_stop_close_once_and_agree_that_it_failed() {
+        let (closes, answers) = two_callers(|| Err(io::Error::other("a reader still uses it")));
+        assert_eq!(closes, 1, "the store was closed {closes} times");
+        assert_eq!(answers, [false, false]);
     }
 }

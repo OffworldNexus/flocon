@@ -5,6 +5,10 @@
 //! The disk is a tmpfs of 96 MiB, mounted in a private user and mount namespace
 //! (`unshare`), so that the shared disk of the machine never fills up.
 //!
+//! It also holds how a foreground mount of Flocon stops: a clean stop, a stop that
+//! cannot fold the log and names the `-wal` it keeps, and a second signal during the
+//! close, which gives one outcome line. Those mount, so they are here too.
+//!
 //! These tests are `#[ignore]`d, because they need a user namespace, a mount and
 //! `/dev/fuse`, which CI's unprivileged job does not get (and must not: the
 //! repository is public). `cargo test` lists them as ignored, with the reason.
@@ -15,9 +19,9 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::IntoRawFd;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1042,5 +1046,204 @@ fn copy_for_space_in_the_background_keeps_the_log() {
             report(&out);
             assert!(out.status.success(), "the image is not consistent");
         },
+    );
+}
+
+/// What a stop may take. A stop that cannot fold the log waits out the busy timeout of
+/// the store's connections twice, so it is slow, not stuck.
+const STOP_PATIENCE: Duration = Duration::from_secs(120);
+
+/// A foreground `flocon mount`, killed when dropped if it still runs.
+struct ForegroundMount(Child);
+
+impl Drop for ForegroundMount {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Whether `mnt` is a mount: it is on another device than its parent directory.
+fn is_mount_point(mnt: &Path, parent: &Path) -> bool {
+    mnt.metadata().unwrap().dev() != parent.metadata().unwrap().dev()
+}
+
+/// Mounts a new image in the foreground, and waits until the mount point is a mount.
+/// Returns the process, the mount point and the image.
+fn mount_in_foreground(dir: &Path) -> (ForegroundMount, PathBuf, PathBuf) {
+    let image = dir.join("image");
+    store::create(&image, 0o755, 0, 0).unwrap();
+    let mnt = dir.join("mnt");
+    fs::create_dir(&mnt).unwrap();
+    let child = Command::new(flocon_bin())
+        .arg("mount")
+        .arg(&image)
+        .arg(&mnt)
+        .env_remove("NO_COLOR")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut mounting = ForegroundMount(child);
+    let start = Instant::now();
+    while !is_mount_point(&mnt, dir) {
+        if let Some(status) = mounting.0.try_wait().unwrap() {
+            panic!("flocon mount stopped before it mounted: {status}");
+        }
+        assert!(
+            start.elapsed() < STOP_PATIENCE,
+            "{} did not mount",
+            mnt.display()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    (mounting, mnt, image)
+}
+
+/// Waits until the mount point is no longer a mount, while the process runs.
+fn wait_until_unmounted(mounting: &mut ForegroundMount, mnt: &Path, dir: &Path) {
+    let start = Instant::now();
+    while is_mount_point(mnt, dir) {
+        if let Some(status) = mounting.0.try_wait().unwrap() {
+            panic!("flocon mount stopped before it unmounted: {status}");
+        }
+        assert!(
+            start.elapsed() < STOP_PATIENCE,
+            "{} stayed mounted",
+            mnt.display()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Sends SIGTERM, the signal that asks a mount to stop.
+fn terminate(mounting: &ForegroundMount) {
+    unsafe { libc::kill(mounting.0.id() as libc::pid_t, libc::SIGTERM) };
+}
+
+/// Waits for the process to end, for at most `STOP_PATIENCE`. Returns its status and
+/// what it said on standard error.
+fn wait_for_stop(mounting: &mut ForegroundMount) -> (ExitStatus, String) {
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = mounting.0.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() > STOP_PATIENCE {
+            let _ = mounting.0.kill();
+            let _ = mounting.0.wait();
+            panic!("flocon mount did not stop within {STOP_PATIENCE:?}");
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let mut said = String::new();
+    if let Some(mut pipe) = mounting.0.stderr.take() {
+        use std::io::Read;
+        pipe.read_to_string(&mut said).unwrap();
+    }
+    (status, said)
+}
+
+/// The line that says how a stop ended. Exactly one line says it, it is the last line
+/// of what the process said, and the output has no colour codes.
+fn outcome_of_stop(said: &str) -> &str {
+    assert!(!said.contains('\u{1b}'), "colour codes in a stop: {said:?}");
+    let outcomes: Vec<&str> = said
+        .lines()
+        .filter(|l| l.contains("stopped cleanly") || l.contains("stop failed"))
+        .collect();
+    assert_eq!(
+        outcomes.len(),
+        1,
+        "a stop must say how it ended in one line: {said}"
+    );
+    let last = said.lines().last().unwrap_or_default();
+    assert_eq!(
+        last, outcomes[0],
+        "the line that says how the stop ended is not the last: {said}"
+    );
+    last
+}
+
+/// Leaves frames in the log of an image, and keeps a read open on them. While that read
+/// is open, a stop cannot fold the log into the image, as `Store::close` reports. The
+/// probe table is created and dropped again, so the schema is as it was.
+fn open_read_on_log(image: &Path) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open(image).unwrap();
+    conn.execute_batch("begin; create table probe (x); drop table probe; commit;")
+        .unwrap();
+    conn.execute_batch("begin; select count(*) from sqlite_master;")
+        .unwrap();
+    conn
+}
+
+/// A foreground mount stopped by SIGTERM ends with one line that says so.
+#[test]
+#[ignore = "needs /dev/fuse and the right to mount: run by tests/conformance/run"]
+fn a_clean_mount_stop_ends_with_one_line_that_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut mounting, _mnt, _image) = mount_in_foreground(dir.path());
+    terminate(&mounting);
+    let (status, said) = wait_for_stop(&mut mounting);
+    assert!(status.success(), "the stop was not clean: {said}");
+    let outcome = outcome_of_stop(&said);
+    assert!(outcome.contains("stopped cleanly"), "{said}");
+}
+
+/// A mount whose image cannot be closed fails its stop. The one line says why, and names
+/// the `-wal` that is kept beside the image, as the store resolves the image's name.
+#[test]
+#[ignore = "needs /dev/fuse and the right to mount: run by tests/conformance/run"]
+fn a_failed_mount_stop_ends_with_one_line_that_names_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut mounting, _mnt, image) = mount_in_foreground(dir.path());
+    let reader = open_read_on_log(&image);
+    terminate(&mounting);
+    let (status, said) = wait_for_stop(&mut mounting);
+    drop(reader);
+    assert!(!status.success(), "a failed stop exited cleanly: {said}");
+    let outcome = outcome_of_stop(&said);
+    let log = format!("{}-wal", image.canonicalize().unwrap().display());
+    assert!(
+        outcome.contains("stop failed") && outcome.contains("a reader still uses it"),
+        "{said}"
+    );
+    assert!(
+        outcome.contains(&format!("the log is kept at {log}")),
+        "the outcome does not name the kept log {log}: {said}"
+    );
+}
+
+/// A second signal while the first stop is closing the image gives one outcome line, not
+/// one for each signal: the second waits for the first stop's answer.
+#[test]
+#[ignore = "needs /dev/fuse and the right to mount: run by tests/conformance/run"]
+fn a_second_signal_during_the_close_gives_one_outcome_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut mounting, mnt, image) = mount_in_foreground(dir.path());
+    let reader = open_read_on_log(&image);
+    terminate(&mounting);
+    wait_until_unmounted(&mut mounting, &mnt, dir.path());
+    // The close waits for the reader, and the second signal arrives during that wait.
+    thread::sleep(Duration::from_millis(500));
+    terminate(&mounting);
+    let (status, said) = wait_for_stop(&mut mounting);
+    drop(reader);
+    assert!(!status.success(), "a failed stop exited cleanly: {said}");
+    // The second signal must not close the image itself: it waits for the first stop.
+    assert!(
+        !said.contains("stopping without waiting"),
+        "the second signal closed the image: {said}"
+    );
+    let outcome = outcome_of_stop(&said);
+    let log = format!("{}-wal", image.canonicalize().unwrap().display());
+    assert!(
+        outcome.contains("stop failed") && outcome.contains("a reader still uses it"),
+        "{said}"
+    );
+    assert!(
+        outcome.contains(&format!("the log is kept at {log}")),
+        "the outcome does not name the kept log {log}: {said}"
     );
 }
