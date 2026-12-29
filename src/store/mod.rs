@@ -27,7 +27,7 @@ mod usage;
 mod vfs;
 mod xattr;
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::ops::Deref;
@@ -54,12 +54,25 @@ pub use xattr::SetMode;
 pub type Ino = u64;
 
 pub const ROOT: Ino = 1;
-/// Files are cut in chunks of this size, each a row of the database.
+/// Files are cut in pieces of this size, each a `block` of the database.
 pub const CHUNK: usize = 64 * 1024;
-/// Chunk ids hold the inode in 32 bits and the index of the chunk in 31.
-const CHUNK_BITS: u32 = 31;
-const MAX_INO: Ino = u32::MAX as Ino;
-pub const MAX_SIZE: u64 = (CHUNK as u64) << CHUNK_BITS;
+/// The largest size of a file: 2^31 pieces, 128 TiB. It is a limit of its own,
+/// which the number of a file does not share.
+pub const MAX_SIZE: u64 = (CHUNK as u64) << 31;
+
+/// A name, bound as the `text` the model declares. The bytes go to SQLite as they
+/// are: SQLite does not check text that is bound this way, so a name need not be
+/// UTF-8. Bound as a slice, it would be a `blob`, which the model does not have.
+#[derive(Clone, Copy)]
+struct Name<'a>(&'a [u8]);
+
+impl rusqlite::ToSql for Name<'_> {
+    fn to_sql(&self, a: rusqlite::types::Assign) -> rusqlite::Result<()> {
+        // SAFETY: the destructor is SQLITE_TRANSIENT, so SQLite copies the bytes
+        // before the call returns, and `self.0` is alive for the whole call.
+        unsafe { a.assign_text_slice(self.0, rusqlite::ffi::SQLITE_TRANSIENT()) }
+    }
+}
 
 /// How long a change may wait before it is committed.
 const COMMIT_INTERVAL: Duration = Duration::from_secs(1);
@@ -98,8 +111,6 @@ impl Default for Options {
 struct Tx<'a> {
     conn: &'a Connection,
     touched: RefCell<Vec<Ino>>,
-    /// Every number below this one is in use. See `Writer::first_gap`.
-    first_gap: &'a Cell<Ino>,
 }
 
 impl Tx<'_> {
@@ -116,10 +127,6 @@ struct Writer {
     since: Option<Instant>,
     /// Data written by the open transaction.
     bytes: u64,
-    /// Every number below this one is in use, so the search for a free number
-    /// starts here. It starts at 2, the first number after the root, which is
-    /// vacuously true; an erased file brings it down to its number.
-    first_gap: Cell<Ino>,
 }
 
 /// What readers cannot see yet.
@@ -304,9 +311,16 @@ impl Store {
             counter.store(pages, Ordering::Relaxed);
             Ok(())
         }))?;
+        // A file without a name is erased: the root has none, and is never one. A
+        // directory that still holds names is not: they would go with it, and the
+        // names of its files with them. Such an image is damaged, and `check` says so.
         let orphans: Vec<Ino> = conn
-            .prepare("select id from inode where nlink = 0")?
-            .query_map([], |r| r.get::<_, i64>(0))?
+            .prepare(
+                "select i.id from inode i where i.id != ? \
+                 and not exists (select 1 from link l where l.child_id = i.id) \
+                 and not exists (select 1 from link l where l.parent_id = i.id)",
+            )?
+            .query_map([ROOT as i64], |r| r.get::<_, i64>(0))?
             .map(|r| r.map(|i| i as Ino))
             .collect::<rusqlite::Result<_>>()?;
         if !orphans.is_empty() {
@@ -344,7 +358,6 @@ impl Store {
                 conn,
                 since: None,
                 bytes: 0,
-                first_gap: Cell::new(2),
             }),
             readers: Mutex::new(pool),
             reader_back: Condvar::new(),
@@ -620,7 +633,6 @@ impl Store {
         let tx = Tx {
             conn: &w.conn,
             touched: RefCell::default(),
-            first_gap: &w.first_gap,
         };
         let r = f(&tx);
         let touched = tx.touched.into_inner();
@@ -1201,6 +1213,45 @@ mod tests {
         );
         let store = Store::open(&path, Options::default())
             .expect("a failed open leaves no lock on the image");
+        store.close().unwrap();
+    }
+
+    /// The number of an erased file goes to the next file, and a second queue entry
+    /// for the erased one would erase that file. `Usage` queues each inode once. The
+    /// janitor is stopped here, so that each step is the test's own: a janitor run
+    /// in the background would race with the reuse of the number.
+    #[test]
+    fn a_queued_erasure_does_not_erase_a_number_given_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image");
+        create(&path, 0o755, 0, 0).unwrap();
+        let store = Store::open(&path, Options::default()).unwrap();
+        store.join_threads();
+        let file = New {
+            mode: libc::S_IFREG | 0o644,
+            ..New::default()
+        };
+        store.create(ROOT, b"keep", &file).unwrap();
+        // The newest file: SQLite gives its number to the next file once it is erased.
+        let first = store.create(ROOT, b"first", &file).unwrap().ino;
+        store.hold(first);
+        store.unlink(ROOT, b"first").unwrap();
+        // The kernel restarts twice before anything is erased.
+        store.release_all();
+        store.release_all();
+        let queued = std::mem::take(&mut lock(&store.signals).reap);
+        assert_eq!(queued, [first], "an erased file was queued twice");
+        let mut given = None;
+        for ino in queued {
+            while !store.erase_some(ino).unwrap() {}
+            given.get_or_insert_with(|| store.create_unnamed(ROOT, &file).unwrap().ino);
+        }
+        assert_eq!(given, Some(first), "the number was not given again");
+        // The second queue entry would have erased the file that has the number now.
+        assert!(
+            store.exists(first).unwrap(),
+            "a queued erasure erased a number given again"
+        );
         store.close().unwrap();
     }
 }

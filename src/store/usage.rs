@@ -4,12 +4,11 @@
 use std::collections::HashSet;
 use std::collections::hash_map::{Entry, HashMap};
 
-use rusqlite::params;
-
 use super::error::Result;
-use super::{CHUNK_BITS, Ino, Inode, Store, lock};
+use super::inode::{has_entries, linked};
+use super::{Ino, Inode, Store, data, lock};
 
-/// Chunks erased at once: other operations wait in the meantime.
+/// Blocks erased at once: other operations wait in the meantime.
 const ERASE_CHUNKS: i64 = 128;
 
 /// Which inodes the kernel still uses. A file without a name lives until then.
@@ -112,45 +111,36 @@ impl Store {
     /// Erases part of a file without a name. Returns true when nothing is left.
     pub(super) fn erase_some(&self, ino: Ino) -> Result<bool> {
         self.mutate(0, |tx| {
-            // It may have a name again. Then it is not erased, and not queued either.
-            let orphan = {
-                let mut query = tx.conn.prepare_cached("select nlink from inode where id = ?")?;
-                let mut rows = query.query([ino as i64])?;
-                match rows.next()? {
-                    Some(r) => r.get::<_, u32>(0)? == 0,
-                    None => false,
-                }
-            };
+            // It may have a name again, or hold names if it is a directory: then it
+            // is not erased, and not queued either. Erasing a directory would take
+            // its names, and those of the files in it, with it.
+            let orphan = tx
+                .conn
+                .prepare_cached("select 1 from inode where id = ?")?
+                .exists([ino as i64])?
+                && !linked(tx.conn, ino)?
+                && !has_entries(tx.conn, ino)?;
             if !orphan {
                 let mut usage = lock(&self.usage);
                 usage.queued.remove(&ino);
                 usage.orphans.remove(&ino);
                 return Ok(true);
             }
-            let first = (ino << CHUNK_BITS) as i64;
-            let last = first | ((1 << CHUNK_BITS) - 1);
-            let erased = tx
-                .conn
-                .prepare_cached(
-                    "delete from chunk where id in (select id from chunk where id between ? and ? limit ?)",
-                )?
-                .execute(params![first, last, ERASE_CHUNKS])?;
+            let erased = data::erase(tx.conn, ino, ERASE_CHUNKS)?;
             if erased as i64 == ERASE_CHUNKS {
                 return Ok(false);
             }
-            tx.conn.prepare_cached("delete from xattr where inode = ?")?.execute([ino as i64])?;
-            tx.conn.prepare_cached("delete from inode where id = ?")?.execute([ino as i64])?;
+            // The cascading deletes of the model take the attributes with the row.
+            tx.conn
+                .prepare_cached("delete from inode where id = ?")?
+                .execute([ino as i64])?;
             tx.touch(ino);
             // Still under the writer lock: the number is free from now on, and no
-            // entry may refer to it any more. Nothing below it is free, so the search
-            // for a free number may start here.
+            // entry may refer to it any more.
             {
                 let mut usage = lock(&self.usage);
                 usage.queued.remove(&ino);
                 usage.orphans.remove(&ino);
-            }
-            if ino < tx.first_gap.get() {
-                tx.first_gap.set(ino);
             }
             Ok(true)
         })

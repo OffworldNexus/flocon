@@ -120,7 +120,7 @@ copies while no Flocon process uses the image (see [backups](durability.md#backu
 The file is something else: check the path. An empty file or another SQLite database gets this message too, and so can a
 damaged image. A full or failing disk may also end here: rule that out before you give up on the file.
 
-### `IMAGE has format 3, this version of Flocon reads format 2`
+### `IMAGE has format 2, this version of Flocon reads format 3`
 
 The image was made by a version of Flocon with another format. The numbers tell which. Use the version that made the
 image.

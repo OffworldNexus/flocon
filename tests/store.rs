@@ -286,74 +286,446 @@ fn limits() {
     close(&image, &store);
 }
 
-/// Gives an inode another number, as an image used for a long time has them. The
-/// inode must have no content: its chunks would have to move with it.
+/// Gives an inode another number, as an image used for a long time has them: the
+/// rows that name it, and the rows of its content, move with it.
 fn renumber(image: &Image, from: Ino, to: Ino) {
     let conn = rusqlite::Connection::open(&image.path).unwrap();
-    conn.execute(
-        "update dirent set child = ?1 where child = ?2",
-        params![to as i64, from as i64],
-    )
-    .unwrap();
-    conn.execute(
+    // The rows move one table after the other: a key may not be checked in between.
+    conn.execute_batch("pragma foreign_keys = off").unwrap();
+    for sql in [
+        "update link set child_id = ?1 where child_id = ?2",
+        "update block set inode_id = ?1 where inode_id = ?2",
+        "update xattr set inode_id = ?1 where inode_id = ?2",
         "update inode set id = ?1 where id = ?2",
-        params![to as i64, from as i64],
-    )
-    .unwrap();
+    ] {
+        conn.execute(sql, params![to as i64, from as i64]).unwrap();
+    }
 }
 
-/// The highest number is 2^32 - 1. Once it is in use, the next file must still be
-/// created, with the lowest number that no file has.
+/// Makes an image whose next file gets a number above 32 bits. The newest file is
+/// given the highest 32-bit number first: it has no content, so nothing moves with it.
+fn store_before_wide_number(image: &Image) -> Arc<Store> {
+    let store = open(image);
+    let dummy = store.create(ROOT, b"dummy", &file(0o644)).unwrap().ino;
+    close(image, &store);
+    renumber(image, dummy, u32::MAX as Ino);
+    open(image)
+}
+
+/// The format number of an image, as SQLite holds it.
+fn format_of(path: &Path) -> i64 {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap()
+}
+
+/// A file numbered above 32 bits is created, written, read, renamed, removed and
+/// checked like any other, and it may be as large as any other. Nothing in the
+/// model depends on the number of a file.
 #[test]
-fn new_files_take_free_numbers_past_the_last_chunk_id() {
+fn a_file_numbered_above_32_bits_works_like_any_other() {
+    let image = image();
+    let store = store_before_wide_number(&image);
+    let big = store.create(ROOT, b"big", &file(0o644)).unwrap().ino;
+    assert_eq!(big, 1 << 32);
+    let chunk = store::CHUNK as u64;
+    let data: Vec<u8> = (0..3 * store::CHUNK + 100)
+        .map(|i| (i % 251) as u8)
+        .collect();
+    store.write_file(big, 0, &data, false).unwrap();
+    // A chunk after a hole, so that the chunks of the file are not all next to each other.
+    store.write_file(big, 5 * chunk, b"tail", false).unwrap();
+    close(&image, &store);
+    assert_eq!(format_of(&image.path), 3);
+    let store = open(&image);
+    let mut buf = Vec::new();
+    store.read_file(big, 0, data.len(), &mut buf).unwrap();
+    assert_eq!(buf, data);
+    store.read_file(big, 5 * chunk, 4, &mut buf).unwrap();
+    assert_eq!(buf, b"tail");
+    store
+        .rename(
+            ROOT,
+            b"big",
+            ROOT,
+            b"renamed",
+            store::RenameMode::NoReplace,
+            (0, 0),
+        )
+        .unwrap();
+    assert_eq!(store.lookup(ROOT, b"renamed").unwrap().unwrap().ino, big);
+    assert!(store.lookup(ROOT, b"big").unwrap().is_none());
+    assert_eq!(store.seek(big, 0, store::Seek::Data).unwrap(), 0);
+    // The data runs to 3 * chunk + 100, then a hole up to the tail at 5 * chunk.
+    assert_eq!(
+        store.seek(big, 3 * chunk, store::Seek::Data).unwrap(),
+        3 * chunk
+    );
+    assert_eq!(
+        store.seek(big, 4 * chunk, store::Seek::Data).unwrap(),
+        5 * chunk
+    );
+    assert_eq!(
+        store.seek(big, 3 * chunk, store::Seek::Hole).unwrap(),
+        4 * chunk
+    );
+    store
+        .setattr(
+            big,
+            &Changes {
+                size: Some(chunk + 10),
+                ..Changes::default()
+            },
+        )
+        .unwrap();
+    store.read_file(big, 0, 1 << 20, &mut buf).unwrap();
+    assert_eq!(buf, data[..chunk as usize + 10]);
+    // The largest file is the same as for any other number, and it is refused past that.
+    store
+        .setattr(
+            big,
+            &Changes {
+                size: Some(store::MAX_SIZE),
+                ..Changes::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        errno(store.setattr(
+            big,
+            &Changes {
+                size: Some(store::MAX_SIZE + 1),
+                ..Changes::default()
+            },
+        )),
+        libc::EFBIG
+    );
+    store
+        .write_file(big, store::MAX_SIZE - 1, b"z", false)
+        .unwrap();
+    assert_eq!(
+        errno(store.write_file(big, store::MAX_SIZE, b"z", false)),
+        libc::EFBIG
+    );
+    store
+        .read_file(big, store::MAX_SIZE - 1, 1, &mut buf)
+        .unwrap();
+    assert_eq!(buf, b"z");
+    // Erased with its chunks: the check finds nothing of it left in the image.
+    store.unlink(ROOT, b"renamed").unwrap();
+    eventually("big is still there", || !store.exists(big).unwrap());
+    close(&image, &store);
+}
+
+/// The image holds the owner's model, as `migrations/2025-07-05-000001_create_tables/up.sql`
+/// at `9bad63d~1` has it, with `inode.flags` added and one of two identical block
+/// indexes dropped. SQLite describes the tables: their columns, keys and indexes.
+#[test]
+fn the_image_holds_the_owners_model() {
+    let image = image();
+    let conn = rusqlite::Connection::open(&image.path).unwrap();
+    let tables: Vec<String> = conn
+        .prepare("select name from sqlite_schema where type = 'table' and name not like 'sqlite_%' order by name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(tables, ["block", "inode", "link", "xattr"]);
+    let mut lines = Vec::new();
+    let mut keys_all = Vec::new();
+    for table in &tables {
+        let mut columns = conn
+            .prepare(&format!(
+                "select name, lower(type), \"notnull\", pk from pragma_table_info('{table}')"
+            ))
+            .unwrap();
+        let columns: Vec<String> = columns
+            .query_map([], |r| {
+                Ok(format!(
+                    "{table}.{} {} notnull={} pk={}",
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?
+                ))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        lines.extend(columns);
+        let mut keys = conn
+            .prepare(&format!(
+                "select \"from\", \"table\", \"to\", on_delete from pragma_foreign_key_list('{table}')"
+            ))
+            .unwrap();
+        let keys: Vec<String> = keys
+            .query_map([], |r| {
+                Ok(format!(
+                    "{table}.{} -> {}.{} on delete {}",
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?
+                ))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        keys_all.extend(keys);
+    }
+    keys_all.sort();
+    lines.extend(keys_all);
+    let indexes: Vec<String> = conn
+        .prepare(
+            "select i.name || ' on ' || i.tbl_name || ' (' || \
+             (select group_concat(name, ', ') from pragma_index_info(i.name)) || ')' \
+             from sqlite_schema i where i.type = 'index' and i.name not like 'sqlite_%' order by i.name",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    lines.extend(indexes);
+    assert_eq!(
+        lines,
+        [
+            "block.id integer notnull=1 pk=1",
+            "block.inode_id integer notnull=1 pk=0",
+            "block.first_byte integer notnull=1 pk=0",
+            "block.last_byte integer notnull=1 pk=0",
+            "block.data blob notnull=0 pk=0",
+            "inode.id integer notnull=1 pk=1",
+            "inode.mode integer notnull=1 pk=0",
+            "inode.uid integer notnull=1 pk=0",
+            "inode.gid integer notnull=1 pk=0",
+            "inode.size integer notnull=1 pk=0",
+            "inode.rdev integer notnull=1 pk=0",
+            "inode.atime datetime notnull=1 pk=0",
+            "inode.mtime datetime notnull=1 pk=0",
+            "inode.ctime datetime notnull=1 pk=0",
+            "inode.btime datetime notnull=1 pk=0",
+            "link.parent_id integer notnull=1 pk=1",
+            "link.child_id integer notnull=1 pk=0",
+            "link.name text notnull=1 pk=2",
+            "xattr.inode_id integer notnull=1 pk=1",
+            "xattr.name text notnull=1 pk=2",
+            "xattr.value blob notnull=1 pk=0",
+            "block.inode_id -> inode.id on delete CASCADE",
+            "link.child_id -> inode.id on delete CASCADE",
+            "link.parent_id -> inode.id on delete CASCADE",
+            "xattr.inode_id -> inode.id on delete CASCADE",
+            "idx_block_range on block (inode_id, first_byte, last_byte)",
+            "idx_inode_mode on inode (mode)",
+            "idx_link_child on link (child_id)",
+        ]
+    );
+    let defaults: Vec<String> = conn
+        .prepare(
+            "select m.name || '.' || p.name || '=' || p.dflt_value \
+             from sqlite_schema m, pragma_table_info(m.name) p \
+             where m.type = 'table' and m.name not like 'sqlite_%' and p.dflt_value is not null \
+             order by 1",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(defaults, ["inode.rdev=0", "inode.size=0"]);
+    let refused = conn
+        .execute(
+            "insert into block (inode_id, first_byte, last_byte, data) values (1, 5, 4, x'00')",
+            [],
+        )
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("CHECK constraint failed"),
+        "a block that ends before it starts was accepted: {refused}"
+    );
+}
+
+/// An image of the previous format is refused, without migration: its numbers and
+/// its chunks are not those of this version.
+#[test]
+fn an_image_of_the_previous_format_is_refused() {
+    let image = image();
+    rusqlite::Connection::open(&image.path)
+        .unwrap()
+        .pragma_update(None, "user_version", 2)
+        .unwrap();
+    match Store::open(&image.path, Options::default()) {
+        Err(Error::Image(msg)) => assert!(msg.contains("format 2"), "{msg}"),
+        other => panic!("an image of format 2 was opened: {:?}", other.err()),
+    }
+}
+
+/// Opening and reading an image changes nothing in it.
+#[test]
+fn opening_an_image_changes_nothing_in_it() {
     let image = image();
     let store = open(&image);
     let a = store.create(ROOT, b"a", &file(0o644)).unwrap().ino;
-    store.create(ROOT, b"b", &file(0o644)).unwrap();
-    let c = store.create(ROOT, b"c", &file(0o644)).unwrap().ino;
+    store.write_file(a, 0, &[3; 200_000], false).unwrap();
     close(&image, &store);
-    let last = u32::MAX as Ino;
-    renumber(&image, c, last);
+    let before = std::fs::read(&image.path).unwrap();
     let store = open(&image);
-    assert_eq!(store.lookup(ROOT, b"c").unwrap().unwrap().ino, last);
-    // The number that c gave up is the lowest free one, and the highest is left alone.
-    assert_eq!(store.create(ROOT, b"d", &file(0o644)).unwrap().ino, c);
-    assert_eq!(store.create(ROOT, b"e", &file(0o644)).unwrap().ino, c + 1);
-    store.write_file(last, 0, b"last", false).unwrap();
     let mut buf = Vec::new();
-    store.read_file(last, 0, 4, &mut buf).unwrap();
-    assert_eq!(buf, b"last");
-    // A number given back by an erased file is taken again.
-    store.unlink(ROOT, b"a").unwrap();
-    eventually("a is still there", || !store.exists(a).unwrap());
-    assert_eq!(store.create(ROOT, b"f", &file(0o644)).unwrap().ino, a);
+    store.read_file(a, 0, 200_000, &mut buf).unwrap();
+    assert_eq!(buf, vec![3; 200_000]);
+    close(&image, &store);
+    assert_eq!(
+        std::fs::read(&image.path).unwrap(),
+        before,
+        "opening the image changed it"
+    );
+}
+
+/// A format number that this version does not read is refused, and the message says
+/// which number the image has.
+#[test]
+fn an_image_of_an_unknown_format_is_refused() {
+    let image = image();
+    rusqlite::Connection::open(&image.path)
+        .unwrap()
+        .pragma_update(None, "user_version", 4)
+        .unwrap();
+    match Store::open(&image.path, Options::default()) {
+        Err(Error::Image(msg)) => assert!(msg.contains("format 4"), "{msg}"),
+        other => panic!("an image of format 4 was opened: {:?}", other.err()),
+    }
+}
+
+/// The check reports a block that its file does not have: a block of a file that
+/// was erased is a leftover that must not go unnoticed.
+#[test]
+fn check_reports_a_block_of_a_file_that_does_not_exist() {
+    let image = image();
+    let store = open(&image);
+    close(&image, &store);
+    let conn = rusqlite::Connection::open(&image.path).unwrap();
+    conn.execute_batch("pragma foreign_keys = off").unwrap();
+    conn.execute(
+        "insert into block (inode_id, first_byte, last_byte, data) values (999, 0, 65535, x'01')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let problems = check(&image.path).unwrap();
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("inode 999") || p.contains("missing row")),
+        "a leftover block was not reported: {problems:?}"
+    );
+}
+
+/// A directory that lost its name holds files that are still named. The check
+/// reports the damage, and no mount erases the directory or its files: the
+/// cascading deletes of the model would take the names of the files with it.
+#[test]
+fn a_directory_without_a_name_keeps_its_files() {
+    let image = image();
+    let store = open(&image);
+    let dir = store
+        .create(
+            ROOT,
+            b"d",
+            &New {
+                mode: libc::S_IFDIR | 0o755,
+                ..New::default()
+            },
+        )
+        .unwrap()
+        .ino;
+    let f = store.create(dir, b"f", &file(0o644)).unwrap().ino;
+    store.write_file(f, 0, b"precious", false).unwrap();
+    store.close().unwrap();
+    rusqlite::Connection::open(&image.path)
+        .unwrap()
+        .execute("delete from link where child_id = ?", [dir as i64])
+        .unwrap();
+    let problems = check(&image.path).unwrap();
+    assert!(
+        problems.iter().any(|p| p.contains("has no name")),
+        "the check did not report the directory without a name: {problems:?}"
+    );
+    for mount in 1..=2 {
+        let store = open(&image);
+        // Mounts erase orphans at once: a short wait lets a wrong erasure happen.
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(
+            store.exists(f).unwrap(),
+            "mount {mount} erased a file in a directory with entries"
+        );
+        let mut buf = Vec::new();
+        store.read_file(f, 0, 8, &mut buf).unwrap();
+        assert_eq!(buf, b"precious", "mount {mount} lost the data");
+        store.close().unwrap();
+    }
+}
+
+/// `.` of a file is not a directory: its lookup is refused, as `..` is.
+#[test]
+fn a_dot_lookup_in_a_file_is_refused() {
+    let image = image();
+    let store = open(&image);
+    let f = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
+    assert_eq!(errno(store.lookup(f, b".")), libc::ENOTDIR);
+    assert_eq!(errno(store.lookup(f, b"..")), libc::ENOTDIR);
     close(&image, &store);
 }
 
-/// A number that was used by a file with content gives no content to the next file,
-/// not even a chunk that an erased file left behind.
+/// Names and attribute names are `text` in the model. Their bytes are kept as
+/// they are, even when they are not UTF-8, and they are found again by them.
+#[test]
+fn names_are_text_in_the_image_and_keep_their_bytes() {
+    let image = image();
+    let store = open(&image);
+    let name: &[u8] = b"\xff\xfe-name";
+    let attribute: &[u8] = b"user.\xff";
+    let f = store.create(ROOT, name, &file(0o644)).unwrap().ino;
+    store
+        .setxattr(f, attribute, b"v", store::SetMode::Any, false)
+        .unwrap();
+    assert_eq!(store.lookup(ROOT, name).unwrap().map(|i| i.ino), Some(f));
+    assert_eq!(store.getxattr(f, attribute).unwrap(), b"v");
+    close(&image, &store);
+    let conn = rusqlite::Connection::open(&image.path).unwrap();
+    let stored: Vec<u8> = conn
+        .query_row(
+            "select cast(name as blob) from link where child_id = ?",
+            [f as i64],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, name);
+    let types: Vec<String> = conn
+        .prepare("select typeof(name) from link union all select typeof(name) from xattr")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(
+        !types.is_empty() && types.iter().all(|t| t == "text"),
+        "names are not stored as text: {types:?}"
+    );
+}
+
+/// SQLite gives a new row the number after the highest one in use, so the newest file
+/// that is erased gives its number to the next one. That file holds no old content.
 #[test]
 fn a_reused_number_brings_no_old_content() {
     let image = image();
     let store = open(&image);
+    store.create(ROOT, b"a", &file(0o644)).unwrap();
     let old = store.create(ROOT, b"old", &file(0o644)).unwrap().ino;
     store.write_file(old, 0, &[9; 100_000], false).unwrap();
-    let c = store.create(ROOT, b"c", &file(0o644)).unwrap().ino;
-    close(&image, &store);
-    renumber(&image, c, u32::MAX as Ino);
-    let store = open(&image);
     store.unlink(ROOT, b"old").unwrap();
     eventually("old is still there", || !store.exists(old).unwrap());
-    close(&image, &store);
-    // Erasing removes the chunks with the inode. This is what a leftover would look like.
-    let conn = rusqlite::Connection::open(&image.path).unwrap();
-    conn.execute(
-        "insert into chunk values (?1, ?2)",
-        params![(old << 31) as i64, vec![9u8; 4096]],
-    )
-    .unwrap();
-    drop(conn);
-    let store = open(&image);
     let new = store.create(ROOT, b"new", &file(0o644)).unwrap().ino;
     assert_eq!(new, old);
     assert_eq!(store.getattr(new).unwrap().size, 0);
@@ -370,11 +742,8 @@ fn a_reused_number_brings_no_old_content() {
 fn a_reused_number_has_another_generation() {
     let image = image();
     let store = open(&image);
+    store.create(ROOT, b"a", &file(0o644)).unwrap();
     let old = store.create(ROOT, b"old", &file(0o644)).unwrap().ino;
-    let c = store.create(ROOT, b"c", &file(0o644)).unwrap().ino;
-    close(&image, &store);
-    renumber(&image, c, u32::MAX as Ino);
-    let store = open(&image);
     let fuse = Fuse(store.clone());
     let ctx = Context::default();
     let first = fuse.lookup(&ctx, ROOT, c"old").unwrap();
@@ -390,29 +759,18 @@ fn a_reused_number_has_another_generation() {
     close(&image, &store);
 }
 
-/// An attribute an erased file left under its number does not show up on the new file.
+/// An attribute of an erased file does not show up on the next file, which takes its number.
 #[test]
 fn a_reused_number_brings_no_old_attributes() {
     let image = image();
     let store = open(&image);
+    store.create(ROOT, b"a", &file(0o644)).unwrap();
     let old = store.create(ROOT, b"old", &file(0o644)).unwrap().ino;
-    let c = store.create(ROOT, b"c", &file(0o644)).unwrap().ino;
     store
         .setxattr(old, b"user.old", b"stale", store::SetMode::Any, false)
         .unwrap();
     store.unlink(ROOT, b"old").unwrap();
     eventually("old is still there", || !store.exists(old).unwrap());
-    close(&image, &store);
-    renumber(&image, c, u32::MAX as Ino);
-    // This is what a leftover would look like.
-    let conn = rusqlite::Connection::open(&image.path).unwrap();
-    conn.execute(
-        "insert into xattr values (?1, ?2, ?3)",
-        params![old as i64, b"user.old".to_vec(), b"stale".to_vec()],
-    )
-    .unwrap();
-    drop(conn);
-    let store = open(&image);
     let new = store.create(ROOT, b"new", &file(0o644)).unwrap().ino;
     assert_eq!(new, old);
     store
@@ -420,70 +778,6 @@ fn a_reused_number_brings_no_old_attributes() {
         .unwrap();
     assert_eq!(store.listxattr(new).unwrap(), b"user.new\0");
     close(&image, &store);
-}
-
-/// Orphans are queued when the store opens, and again when the kernel restarts. A
-/// number whose file is erased is given to a new file at once, and the second entry
-/// must not erase that file.
-///
-/// The new file has to be created between two erasures, and the janitor, which takes
-/// the writer back at once, sometimes keeps the test out until it has nothing left to
-/// do. Such a round proves nothing, so there are several.
-#[test]
-fn a_queued_erasure_does_not_erase_a_number_given_again() {
-    for _ in 0..8 {
-        let image = image();
-        let store = open(&image);
-        store.create(ROOT, b"keep", &file(0o644)).unwrap();
-        let first = store.create(ROOT, b"first", &file(0o644)).unwrap().ino;
-        let small = store.create(ROOT, b"small", &file(0o644)).unwrap().ino;
-        let large = store.create(ROOT, b"large", &file(0o644)).unwrap().ino;
-        let top = store.create(ROOT, b"top", &file(0o644)).unwrap().ino;
-        // The janitor takes them in the order of their numbers: once the small one is
-        // gone, so is the first, and the large one is next, before any second entry.
-        // It goes a few chunks at a time, so many tiny chunks keep it busy for long.
-        for i in 0..20_000 {
-            store
-                .write_file(large, i * store::CHUNK as u64, b"x", false)
-                .unwrap();
-        }
-        // Held by the kernel until the crash, so that they are only orphans at the
-        // reopening.
-        for (name, ino) in [
-            (&b"first"[..], first),
-            (&b"small"[..], small),
-            (&b"large"[..], large),
-        ] {
-            store.hold(ino);
-            store.unlink(ROOT, name).unwrap();
-        }
-        close(&image, &store);
-        renumber(&image, top, u32::MAX as Ino);
-        let store = open(&image);
-        // The store queued the orphans when it opened. The kernel restarting queues
-        // them again.
-        store.release_all();
-        let start = Instant::now();
-        while store.exists(small).unwrap() {
-            assert!(
-                start.elapsed() < Duration::from_secs(20),
-                "small is still there"
-            );
-        }
-        // The lowest free number is that of the first file: this is the file that a stale
-        // entry would erase.
-        let new = store.create_unnamed(ROOT, &file(0o600)).unwrap().ino;
-        assert_eq!(new, first);
-        eventually("large is still there", || !store.exists(large).unwrap());
-        // Time for the second entries to come up.
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(store.exists(new).unwrap(), "the new file was erased");
-        store.write_file(new, 0, b"alive", false).unwrap();
-        let mut buf = Vec::new();
-        store.read_file(new, 0, 5, &mut buf).unwrap();
-        assert_eq!(buf, b"alive");
-        close(&image, &store);
-    }
 }
 
 /// `ACCESS` list `u::rwx,u:7:rwx,g::r-x,m::rwx,o::---`, in the format of the kernel.

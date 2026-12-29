@@ -30,7 +30,7 @@ fn set_mode(file: &Path, mode: u32) {
 }
 
 /// An image, and a `-wal` with changes in it that a killed process left behind.
-/// The image itself is sound; only the `-wal` says that the root stores 5 bytes.
+/// The image itself is sound; only the `-wal` gives the root a block of 5 bytes.
 fn image_with_changes_in_the_wal() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let path = dir.path().join("image");
@@ -57,8 +57,12 @@ fn killed_while_writing() {
     };
     let conn = rusqlite::Connection::open(&image).unwrap();
     conn.execute_batch("pragma wal_autocheckpoint = 0").unwrap();
-    conn.execute(&format!("update inode set alloc = 5 where id = {ROOT}"), [])
-        .unwrap();
+    // The root is empty: a block of it lies past its end.
+    conn.execute(
+        "insert into block (inode_id, first_byte, last_byte, data) values (?, 0, 65535, zeroblob(5))",
+        [ROOT as i64],
+    )
+    .unwrap();
     // No close, no checkpoint: this is what a crash leaves.
     // SAFETY: sends a signal to this process only.
     unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
@@ -70,7 +74,7 @@ fn check_sees_what_is_in_the_wal() {
     let (_dir, path) = image_with_changes_in_the_wal();
     assert_eq!(
         check(&path).unwrap(),
-        vec![format!("inode {ROOT} says it stores 5 bytes instead of 0")]
+        vec![format!("a block of inode {ROOT} at byte 0 is past the end")]
     );
 }
 

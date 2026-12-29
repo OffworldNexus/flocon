@@ -59,7 +59,7 @@ A Flocon image is one file too. It grows and shrinks with its content, is always
 look inside:
 
 ```console
-$ sqlite3 disk.flocon "select cast(name as text), size from dirent join inode on inode.id = child limit 3"
+$ sqlite3 disk.flocon "select cast(name as text), size from link join inode on inode.id = child_id limit 3"
 etc|0
 hostname|7
 usr|0
@@ -72,8 +72,8 @@ Look, but don't write: Flocon relies on rules that SQLite does not know about.
 - Linux only.
 - One Flocon process per image, so one host or one virtual machine at a time.
 - An image can hold 16 TiB of data. A sparse file can appear larger, up to 128 TiB.
-- An image holds about 4 billion files at a time. Deleting a file gives its number back, and the next file takes the
-  lowest free one once the highest number is in use, so creating files does not run out before then.
+- Flocon sets no limit on the number of files: a file's number is the row ID of its inode, 64 bits.
+- Images of the previous format, such as those of Flocon 0.2.0, are refused. There is no migration.
 - Access times are those of the last explicit change, as with `noatime`.
 - `fallocate` extends a file but does not reserve space.
 - The format may change before 1.0. A version refuses the images it cannot read.
