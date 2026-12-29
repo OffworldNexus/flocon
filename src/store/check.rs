@@ -30,7 +30,33 @@ pub fn check(path: &Path) -> Result<Vec<String>> {
     check_foreign_keys(&conn, &mut problems)?;
     check_tree(&conn, &mut problems)?;
     check_data(&conn, &mut problems)?;
+    check_allocation(&conn, &mut problems)?;
     Ok(problems)
+}
+
+/// The bytes that each inode says its blocks hold are the bytes they hold. The row
+/// is changed in the transaction of each change of the blocks, so a difference is
+/// a change that missed it.
+fn check_allocation(conn: &Connection, problems: &mut Vec<String>) -> Result<()> {
+    let mut query = conn.prepare(
+        "select i.id, i.allocated, ifnull(s.bytes, 0) \
+         from inode i left join (select inode_id, sum(length(data)) as bytes from block group by inode_id) s \
+         on s.inode_id = i.id \
+         where i.allocated != ifnull(s.bytes, 0)",
+    )?;
+    for row in query.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    })? {
+        let (ino, allocated, bytes) = row?;
+        problems.push(format!(
+            "inode {ino} holds {bytes} bytes in its blocks, but its allocation is {allocated}"
+        ));
+    }
+    Ok(())
 }
 
 /// Every row refers to rows that exist.

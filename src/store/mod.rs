@@ -27,8 +27,8 @@ mod usage;
 mod vfs;
 mod xattr;
 
-use std::cell::RefCell;
-use std::collections::HashSet;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::ops::Deref;
 use std::os::fd::AsRawFd;
@@ -49,6 +49,8 @@ pub use error::{Error, Result, refuse};
 pub use inode::{Changes, Inode, now};
 pub use schema::create;
 pub use xattr::SetMode;
+
+use dir::Entry;
 
 /// Inode number.
 pub type Ino = u64;
@@ -111,12 +113,33 @@ impl Default for Options {
 struct Tx<'a> {
     conn: &'a Connection,
     touched: RefCell<Vec<Ino>>,
+    store: &'a Store,
+    /// The subdirectory changes of the open transaction, see `Dirty::subdirs`.
+    subdirs: &'a RefCell<HashMap<Ino, i64>>,
 }
 
 impl Tx<'_> {
     /// Marks an inode as changed: until the commit, it is read through the writer.
     fn touch(&self, ino: Ino) {
         self.touched.borrow_mut().push(ino);
+    }
+
+    /// A directory got (`delta` > 0) or lost (`delta` < 0) a subdirectory. It is
+    /// counted at the commit, with the others of this transaction.
+    fn subdir(&self, dir: Ino, delta: i64) {
+        if delta != 0 {
+            *self.subdirs.borrow_mut().entry(dir).or_default() += delta;
+        }
+    }
+
+    /// The subdirectory counts as this transaction sees them.
+    fn counts(&self) -> Counts<'_> {
+        Counts {
+            store: self.store,
+            pending: Some(self.subdirs),
+            read: Cell::new(false),
+            learned: RefCell::default(),
+        }
     }
 }
 
@@ -127,6 +150,8 @@ struct Writer {
     since: Option<Instant>,
     /// Data written by the open transaction.
     bytes: u64,
+    /// Changes to the subdirectory counts made by the open transaction.
+    subdirs: RefCell<HashMap<Ino, i64>>,
 }
 
 /// What readers cannot see yet.
@@ -135,6 +160,102 @@ struct Dirty {
     inodes: HashSet<Ino>,
     /// Number of transactions committed since the store was opened.
     commits: u64,
+    /// The subdirectories of each directory that has any, as committed. The
+    /// model keeps no count: a directory's link count is 2 plus these, and counting
+    /// them from the links costs one probe per entry on every lookup of the
+    /// directory. Only the writer changes them, and it does so at the commit, under
+    /// this lock, so that a reader checking `commits` sees a count of the state its
+    /// query read. Opening the store counts them from the image.
+    subdirs: HashMap<Ino, u32>,
+    /// The names of directories in the order of a listing, for those that have been
+    /// listed and not changed since, see `dir::entries`. A listing is resumed chunk by
+    /// chunk, and each chunk would otherwise sort the whole directory. A commit
+    /// forgets the directories it changed, which are the inodes it touched. The
+    /// budget is `LISTED_MAX`, see `listing_weight`.
+    listings: HashMap<Ino, Arc<Vec<Entry>>>,
+    /// What `listings` holds of the budget `LISTED_MAX`.
+    listed: usize,
+}
+
+/// The budget of the names of directories that are remembered, see
+/// `Dirty::listings`. Estimated at about 20 MiB when full: an entry of a listing
+/// is about 40 bytes, and its name is a heap allocation of its own. `listing_weight`
+/// charges empty listings too.
+const LISTED_MAX: usize = 1 << 18;
+
+impl Dirty {
+    /// Remembers a value that a read computed from the committed state, within the
+    /// limits. The caller has checked that no commit came in since the read.
+    fn remember(&mut self, learned: Learned) {
+        match learned {
+            Learned::Listing(dir, list) => {
+                let weight = listing_weight(&list);
+                if !self.listings.contains_key(&dir) && self.listed + weight <= LISTED_MAX {
+                    self.listed += weight;
+                    self.listings.insert(dir, list);
+                }
+            }
+        }
+    }
+}
+
+/// What a remembered listing costs of `LISTED_MAX`: its names, and one for the
+/// listing itself. Without the one, a directory with no names would cost nothing,
+/// and the map of listings would grow with every directory that is read.
+fn listing_weight(list: &[Entry]) -> usize {
+    1 + list.len()
+}
+
+/// A value that a read computed from its snapshot, to remember if no commit came in
+/// between: see `view_with`.
+enum Learned {
+    Listing(Ino, Arc<Vec<Entry>>),
+}
+
+/// The derived values of a read: the subdirectory counts of directories, and the
+/// listings of directories. A reader takes them from the committed state; the writer
+/// sees its open transaction too.
+struct Counts<'a> {
+    store: &'a Store,
+    /// The open transaction, when the read goes through the writer.
+    pending: Option<&'a RefCell<HashMap<Ino, i64>>>,
+    /// Whether a value was taken from the committed state. Such a read is only good
+    /// if no commit came in between.
+    read: Cell<bool>,
+    /// What the read computed, to remember once it is known to be good.
+    learned: RefCell<Vec<Learned>>,
+}
+
+impl Counts<'_> {
+    fn subdirs(&self, dir: Ino) -> u32 {
+        self.read.set(true);
+        let committed = lock(&self.store.dirty)
+            .subdirs
+            .get(&dir)
+            .copied()
+            .unwrap_or(0);
+        let open = self
+            .pending
+            .map_or(0, |p| p.borrow().get(&dir).copied().unwrap_or(0));
+        // Never negative: a count only changes by the links it has.
+        (i64::from(committed) + open) as u32
+    }
+
+    /// The names of `dir` in the order of a listing, as `conn` sees them.
+    fn listing(&self, conn: &Connection, dir: Ino) -> Result<Arc<Vec<Entry>>> {
+        if self.pending.is_some() {
+            return Ok(Arc::new(dir::entries(conn, dir)?));
+        }
+        if let Some(list) = lock(&self.store.dirty).listings.get(&dir) {
+            self.read.set(true);
+            return Ok(list.clone());
+        }
+        let list = Arc::new(dir::entries(conn, dir)?);
+        self.learned
+            .borrow_mut()
+            .push(Learned::Listing(dir, list.clone()));
+        Ok(list)
+    }
 }
 
 #[derive(Default)]
@@ -329,6 +450,15 @@ impl Store {
                 orphans.len()
             );
         }
+        let subdirs: HashMap<Ino, u32> = conn
+            .prepare(
+                "select l.parent_id, count(*) from link l join inode c on c.id = l.child_id \
+                 where c.mode & 61440 = 16384 group by l.parent_id",
+            )?
+            .query_map([], |r| {
+                Ok((r.get::<_, i64>(0)? as Ino, r.get::<_, i64>(1)? as u32))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
         let pool = (0..readers)
             .map(|_| schema::open(path, cache / 2 / readers))
             .collect::<Result<Vec<_>>>()?;
@@ -358,10 +488,14 @@ impl Store {
                 conn,
                 since: None,
                 bytes: 0,
+                subdirs: RefCell::default(),
             }),
             readers: Mutex::new(pool),
             reader_back: Condvar::new(),
-            dirty: Mutex::default(),
+            dirty: Mutex::new(Dirty {
+                subdirs,
+                ..Dirty::default()
+            }),
             usage: Mutex::new(usage::Usage::new(&orphans)),
             wal,
             // Whatever the last run left in the log was not necessarily flushed.
@@ -531,9 +665,10 @@ impl Store {
     /// Notes the errors after which nothing can be trusted any more. From then on
     /// every operation is refused with the errno of the first of them, as a disk
     /// that disappeared would do, or a disk that is full. The image keeps its last
-    /// committed state.
+    /// committed state. A damaged image is one of them: a change that was half done
+    /// when its row turned out wrong must never be committed.
     fn watch<T>(&self, r: Result<T>) -> Result<T> {
-        if let Err(e @ (Error::Sqlite(_) | Error::Io(_))) = &r
+        if let Err(e @ (Error::Sqlite(_) | Error::Io(_) | Error::Image(_))) = &r
             && self
                 .failed
                 .compare_exchange(0, e.errno(), Ordering::AcqRel, Ordering::Acquire)
@@ -549,14 +684,15 @@ impl Store {
 
     /// Runs a query that involves `ino` and nothing else that can change.
     fn view<T>(&self, ino: Ino, f: impl Fn(&Connection) -> Result<T>) -> Result<T> {
-        self.view_with(ino, f, |_, _| {})
+        self.view_with(ino, |conn, _| f(conn), |_, _| {})
     }
 
-    /// Same, when the query also discovers other inodes. `found` lists them.
+    /// Same, when the query also discovers other inodes. `found` lists them. The
+    /// query gets the subdirectory counts, see `Dirty::subdirs`.
     fn view_with<T>(
         &self,
         ino: Ino,
-        f: impl Fn(&Connection) -> Result<T>,
+        f: impl Fn(&Connection, &Counts<'_>) -> Result<T>,
         found: impl Fn(&T, &mut dyn FnMut(Ino)),
     ) -> Result<T> {
         self.running()?;
@@ -565,25 +701,45 @@ impl Store {
             (!dirty.inodes.contains(&ino)).then_some(dirty.commits)
         };
         if let Some(commits) = commits {
-            let r = self.read(&f);
+            let counts = Counts {
+                store: self,
+                pending: None,
+                read: Cell::new(false),
+                learned: RefCell::default(),
+            };
+            let r = self.read(|conn| f(conn, &counts));
             let Ok(value) = &r else {
                 return self.watch(r);
             };
-            // An inode met on the way may have been dirty when the query began.
-            // The list is only conclusive if there was no commit in between.
+            // An inode met on the way may have been dirty when the query began. A
+            // value taken from the committed state is only good if no commit came in
+            // between. Other queries are good without that, as before.
             let mut clean = true;
-            let dirty = lock(&self.dirty);
+            let mut dirty = lock(&self.dirty);
             let mut any = false;
             found(value, &mut |i| {
                 any = true;
                 clean &= !dirty.inodes.contains(&i);
             });
-            if !any || (clean && dirty.commits == commits) {
+            if clean && (dirty.commits == commits || (!any && !counts.read.get())) {
+                // What the query read from the snapshot is the state of `commits`
+                // only if no commit came in: then it is remembered.
+                if dirty.commits == commits {
+                    for learned in counts.learned.take() {
+                        dirty.remember(learned);
+                    }
+                }
                 return r;
             }
         }
         let w = self.writer()?;
-        let r = f(&w.conn);
+        let counts = Counts {
+            store: self,
+            pending: Some(&w.subdirs),
+            read: Cell::new(false),
+            learned: RefCell::default(),
+        };
+        let r = f(&w.conn, &counts);
         self.watch(r)
     }
 
@@ -641,6 +797,8 @@ impl Store {
         let tx = Tx {
             conn: &w.conn,
             touched: RefCell::default(),
+            store: self,
+            subdirs: &w.subdirs,
         };
         let r = f(&tx);
         let touched = tx.touched.into_inner();
@@ -663,18 +821,39 @@ impl Store {
             return Ok(());
         }
         w.bytes = 0;
+        // The lock is held through the commit, and the counts change under it: a
+        // reader that reads `commits` before and after its query must never see
+        // rows of this commit with the counts of the one before. Nothing waits for
+        // a reader while it is held.
+        let mut dirty = lock(&self.dirty);
         let r = w
             .conn
             .prepare_cached("commit")
             .and_then(|mut s| s.execute([]));
         self.watch(r.map_err(Error::from))?;
-        {
-            let mut dirty = lock(&self.dirty);
-            dirty.commits += 1;
-            // Keeps some capacity, not the peak of a large transaction.
-            dirty.inodes.clear();
-            dirty.inodes.shrink_to(1024);
+        for (dir, delta) in w.subdirs.borrow_mut().drain() {
+            let count = i64::from(dirty.subdirs.get(&dir).copied().unwrap_or(0)) + delta;
+            let count =
+                u32::try_from(count).expect("a directory has a negative count of subdirectories");
+            if count == 0 {
+                dirty.subdirs.remove(&dir);
+            } else {
+                dirty.subdirs.insert(dir, count);
+            }
         }
+        let d = &mut *dirty;
+        // The inodes this transaction touched may have other names now: a listing
+        // of a directory it changed is forgotten, and read again when it is needed.
+        for ino in &d.inodes {
+            if let Some(list) = d.listings.remove(ino) {
+                d.listed -= listing_weight(&list);
+            }
+        }
+        d.commits += 1;
+        // Keeps some capacity, not the peak of a large transaction.
+        d.inodes.clear();
+        dirty.inodes.shrink_to(1024);
+        drop(dirty);
         self.space.store(0, Ordering::Relaxed);
         if self.wal_pages.load(Ordering::Relaxed) >= WAL_HARD {
             // The background copy lost the race against writers: finish it while
@@ -893,6 +1072,18 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Empty directories are remembered too, so the budget must bound them: each
+    /// listing costs at least one, and no more than the budget is kept.
+    #[test]
+    fn remembered_listings_stay_within_the_budget_even_when_empty() {
+        let mut dirty = Dirty::default();
+        for dir in 1..=(2 * LISTED_MAX as Ino) {
+            dirty.remember(Learned::Listing(dir, Arc::new(Vec::new())));
+        }
+        assert_eq!(dirty.listings.len(), LISTED_MAX);
+        assert_eq!(dirty.listed, LISTED_MAX);
+    }
 
     /// A process being spawned holds a duplicate of the descriptor until it runs
     /// its program. Closing the image must free it all the same.
@@ -1222,6 +1413,38 @@ mod tests {
         let store = Store::open(&path, Options::default())
             .expect("a failed open leaves no lock on the image");
         store.close().unwrap();
+    }
+
+    /// A batch of an erasure takes its bytes out of the allocation that readers see,
+    /// once the batch is committed: the file is not erased in one batch, and each
+    /// read after a batch gives what is left.
+    #[test]
+    fn an_erasure_batch_changes_the_allocation_that_readers_see() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image");
+        create(&path, 0o755, 0, 0).unwrap();
+        let store = Store::open(&path, Options::default()).unwrap();
+        store.join_threads();
+        let file = New {
+            mode: libc::S_IFREG | 0o644,
+            ..New::default()
+        };
+        let ino = store.create(ROOT, b"f", &file).unwrap().ino;
+        store.hold(ino);
+        // 1024 full blocks, and one batch of the erasure takes 128 of them.
+        let size = 1024 * CHUNK as u64;
+        store
+            .write_file(ino, 0, &vec![7; size as usize], false)
+            .unwrap();
+        store.sync().unwrap();
+        store.unlink(ROOT, b"f").unwrap();
+        store.sync().unwrap();
+        // A committed read of the allocation.
+        assert_eq!(store.getattr(ino).unwrap().alloc, size);
+        assert!(!store.erase_some(ino).unwrap(), "erased in one batch");
+        store.sync().unwrap();
+        assert_eq!(store.getattr(ino).unwrap().alloc, size - 128 * CHUNK as u64);
+        store.release([(ino, 1)]);
     }
 
     /// The number of an erased file goes to the next file, and a second queue entry
