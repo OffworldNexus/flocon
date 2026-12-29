@@ -17,7 +17,8 @@ mkdir -p mnt
 flocon mount disk.flocon mnt
 ```
 
-Flocon stays in the foreground. Unmount with Ctrl+C, or with `fusermount3 -u mnt` from elsewhere. With `--daemonize`, the
+Flocon stays in the foreground. Unmount with Ctrl+C, or with `flocon umount mnt` from elsewhere: it waits until the image is
+complete, and says how the stop ended. With `--daemonize`, the
 command returns as soon as the files are there, and Flocon goes on in the background.
 
 If programs still use the files, Ctrl+C hides the mount and waits for them. A second Ctrl+C stops at once: they get

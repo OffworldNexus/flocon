@@ -73,9 +73,14 @@ flocon mount [OPTIONS] <IMAGE> <MOUNT_POINT>
 Mounts the image on `MOUNT_POINT`, which must be an existing directory. The command stays in the foreground, and serves
 the files until the filesystem is unmounted.
 
+`mount` and `df` show the image's path as the source of the mount. Every byte that is not an ASCII letter, a digit, `.`, `_`,
+`-` or `/` is written as `%XX`, with two uppercase hex digits: a space is `%20`, and `é` is `%C3%A9`. `flocon umount` reads
+the same encoding back, so the name in the mount table always finds the image.
+
 To stop it:
 
-- Unmount from another terminal with `fusermount3 -u MOUNT_POINT`.
+- Unmount from another terminal with `flocon umount MOUNT_POINT`, which waits for the stop and says how it ended: see
+  [umount](#umount).
 - Or send it `SIGINT` (Ctrl+C), `SIGTERM` or `SIGHUP`. The first signal unmounts, and waits for programs that still use
   the files. A second signal stops at once: the image is closed, and programs that still use the files get errors.
 - If the unmount fails, the filesystem stays mounted and the command goes on.
@@ -93,6 +98,42 @@ The last message says how it ended, in every mode: `stopped cleanly`, or `stop f
 Mounted by root, the files are visible to every user, according to their permissions. Mounted by anyone else, only that
 user sees them, and setuid programs and device files on the mount do not work. Reading a file does not update its access
 time.
+
+## umount
+
+```bash
+flocon umount <MOUNT_POINT>
+```
+
+Unmounts a mount of Flocon, and waits until its image is complete and alone. Use it before copying the image as a backup:
+`umount` and `fusermount3 -u` return before Flocon has written its last changes, so they cannot tell whether a copy is
+whole.
+
+The command waits until the process that served the image has finished its stop, then checks that no log is left beside
+the image. It exits with `0` only then: the image is complete, and no process holds it. A large log takes a while to fold.
+
+Otherwise it exits with `1`, and prints why:
+
+- A program still uses the mount. The mount stays, and Flocon keeps serving it. Close the program, and run the command
+  again.
+- The stop failed. Flocon left the image without folding its log into it. The message names the log, `IMAGE-wal`, which
+  keeps the recent changes, and says not to copy the image without it. Mount the image again, and run `flocon umount`
+  once more.
+- The log is empty, and still there. A clean stop removes the log, so this is not one. Either another program still has the
+  image open, or the stop failed before it logged anything, and the command cannot tell which. The message names the log.
+  Close the other programs, and read the messages of the mount. Then mount the image again, and run `flocon umount` once
+  more. Do not copy the image while its log is there.
+- No Flocon process serves the image: its process was killed, and left the mount behind. The command does not remove
+  such a mount. Remove it with `fusermount3 -u MOUNT_POINT`, then mount the image again, and run `flocon umount`.
+
+- The same filesystem is also bound at another place. Its daemon would keep serving it there, so the command refuses it,
+  and names that place: unmount it there first.
+
+It works on mounts only. An image served by [`flocon virtiofs`](#virtiofs) is stopped by its own process: see
+[backups](durability.md#backups).
+
+A user who mounted an image can unmount it with this command, as with `fusermount3`. Root unmounts directly. It works the
+same with or without `--daemonize` and systemd.
 
 ## virtiofs
 

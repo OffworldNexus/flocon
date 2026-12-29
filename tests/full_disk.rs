@@ -18,8 +18,9 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::fd::IntoRawFd;
+use std::os::fd::{AsRawFd, IntoRawFd};
 use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread;
@@ -128,7 +129,11 @@ impl Mount {
             image: dir.join("image"),
             mnt,
         };
-        let out = flocon(&["mkfs", path(&mount.image)]);
+        // Owned by whoever runs the tests: a test that is not run as root creates its files in
+        // the root directory. As root, that is the owner `mkfs` gives by default.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let (uid, gid) = (uid.to_string(), gid.to_string());
+        let out = flocon(&["mkfs", "--uid", &uid, "--gid", &gid, path(&mount.image)]);
         assert!(
             out.status.success(),
             "{}",
@@ -159,19 +164,7 @@ impl Mount {
 
     /// The daemons that serve this image.
     fn daemons(&self) -> Vec<i32> {
-        let image = self.image.as_os_str().as_encoded_bytes();
-        fs::read_dir("/proc")
-            .unwrap()
-            .flatten()
-            .filter_map(|entry| {
-                let pid: i32 = entry.file_name().to_str()?.parse().ok()?;
-                let cmd = fs::read(entry.path().join("cmdline")).ok()?;
-                let args: Vec<&[u8]> = cmd.split(|&b| b == 0).collect();
-                let serves =
-                    args.contains(&&b"mount"[..]) && args.iter().any(|a| a.ends_with(image));
-                serves.then_some(pid)
-            })
-            .collect()
+        daemons_serving(&self.image)
     }
 
     /// What a crash leaves: the daemon is killed, and the mount is dropped.
@@ -214,15 +207,110 @@ impl Mount {
 
 impl Drop for Mount {
     fn drop(&mut self) {
-        // After a failed assertion: do not leave a daemon behind. No waiting here:
-        // a panic in a destructor aborts the test binary.
-        let _ = Command::new("umount").arg(&self.mnt).output();
+        leave_nothing_behind(&self.mnt, &self.image);
+    }
+}
+
+/// The processes that serve this image: a `mount` of it, daemonized or not.
+fn daemons_serving(image: &Path) -> Vec<i32> {
+    let image = image.as_os_str().as_encoded_bytes();
+    fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| {
+            let pid: i32 = entry.file_name().to_str()?.parse().ok()?;
+            let cmd = fs::read(entry.path().join("cmdline")).ok()?;
+            let args: Vec<&[u8]> = cmd.split(|&b| b == 0).collect();
+            let serves = args.contains(&&b"mount"[..]) && args.iter().any(|a| a.ends_with(image));
+            serves.then_some(pid)
+        })
+        .collect()
+}
+
+/// Leaves no mount and no daemon behind: kills the processes that serve the image, and unmounts
+/// the mount point. A mount that programs still use is detached lazily, since nothing else would
+/// remove it. Anyone may run it: root unmounts directly, the others go through `fusermount3`.
+/// It runs when a test ends or fails, so it never panics: a panic in a destructor during a panic
+/// aborts the test binary. It waits a little, and gives up after ten seconds.
+fn leave_nothing_behind(mnt: &Path, image: &Path) {
+    let pids = daemons_serving(image);
+    for pid in &pids {
+        unsafe { libc::kill(*pid, libc::SIGKILL) };
+    }
+    if mounted_at(mnt) && !unmount_quietly(mnt, false) {
+        unmount_quietly(mnt, true);
+    }
+    let start = Instant::now();
+    for pid in &pids {
+        while !exited(*pid) && start.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// Unmounts `mnt`, and returns whether it worked. `lazy` detaches it while files are open in it.
+fn unmount_quietly(mnt: &Path, lazy: bool) -> bool {
+    if unsafe { libc::geteuid() } == 0 {
+        let Ok(c) = std::ffi::CString::new(mnt.as_os_str().as_encoded_bytes()) else {
+            return false;
+        };
+        let flags = if lazy { libc::MNT_DETACH } else { 0 };
+        return unsafe { libc::umount2(c.as_ptr(), flags) } == 0;
+    }
+    let mut command = Command::new("fusermount3");
+    command.arg("-u");
+    if lazy {
+        command.arg("-z");
+    }
+    command
+        .arg(mnt)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Leaves nothing behind when it is dropped, at the end of a test or during its panic. A test
+/// that starts a mount by hand holds one, from before it starts.
+struct Leftovers {
+    mnt: PathBuf,
+    image: PathBuf,
+}
+
+impl Drop for Leftovers {
+    fn drop(&mut self) {
+        leave_nothing_behind(&self.mnt, &self.image);
     }
 }
 
 /// Whether the process has exited. A zombie has, as far as the image is concerned:
 /// it has let go of its files, and so of the lock. It is not reaped when this test
 /// is PID 1 of a container, so its entry may stay.
+/// The processes that hold a lock on `file`, from `/proc/locks`, for a failure message.
+fn holders_of(file: &Path) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = fs::metadata(file) else {
+        return "no such file".to_owned();
+    };
+    let locks = fs::read_to_string("/proc/locks").unwrap_or_default();
+    let holders: Vec<String> = locks
+        .lines()
+        .filter(|line| line.contains(&format!(":{} ", meta.ino())))
+        .filter_map(|line| {
+            let pid: i32 = line.split_whitespace().nth(4)?.parse().ok()?;
+            let cmd = fs::read(format!("/proc/{pid}/cmdline"))
+                .map(|c| String::from_utf8_lossy(&c).replace('\0', " "))
+                .unwrap_or_default();
+            Some(format!("pid {pid} ({cmd})"))
+        })
+        .collect();
+    if holders.is_empty() {
+        "no holder in /proc/locks".to_owned()
+    } else {
+        holders.join(", ")
+    }
+}
+
 fn exited(pid: i32) -> bool {
     match fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(stat) => stat
@@ -1063,7 +1151,9 @@ fn copy_for_space_in_the_background_keeps_the_log() {
 const STOP_PATIENCE: Duration = Duration::from_secs(120);
 
 /// A foreground `flocon mount`, killed when dropped if it still runs.
-struct ForegroundMount(Child);
+/// A foreground mount, and what it leaves behind if the test fails before it is stopped. The
+/// second field is only held, for its destructor.
+struct ForegroundMount(Child, #[allow(dead_code)] Leftovers);
 
 impl Drop for ForegroundMount {
     fn drop(&mut self) {
@@ -1094,7 +1184,11 @@ fn mount_in_foreground(dir: &Path) -> (ForegroundMount, PathBuf, PathBuf) {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut mounting = ForegroundMount(child);
+    let leftovers = Leftovers {
+        mnt: mnt.clone(),
+        image: image.clone(),
+    };
+    let mut mounting = ForegroundMount(child, leftovers);
     let start = Instant::now();
     while !is_mount_point(&mnt, dir) {
         if let Some(status) = mounting.0.try_wait().unwrap() {
@@ -1315,6 +1409,10 @@ fn a_failed_stop_of_a_daemonized_mount_is_in_the_log_file() {
     store::create(&image, 0o755, 0, 0).unwrap();
     let mnt = dir.path().join("mnt");
     fs::create_dir(&mnt).unwrap();
+    let _leftovers = Leftovers {
+        mnt: mnt.clone(),
+        image: image.clone(),
+    };
     let log = dir.path().join("flocon.log");
     let started = Command::new(flocon_bin())
         .env("FLOCON_JOURNAL_SOCKET", "/nonexistent/journal")
@@ -1350,6 +1448,10 @@ fn a_failed_stop_of_a_daemonized_mount_is_an_error_in_the_journal() {
     store::create(&image, 0o755, 0, 0).unwrap();
     let mnt = dir.path().join("mnt");
     fs::create_dir(&mnt).unwrap();
+    let _leftovers = Leftovers {
+        mnt: mnt.clone(),
+        image: image.clone(),
+    };
     let journal_path = dir.path().join("journal");
     let journal = std::os::unix::net::UnixDatagram::bind(&journal_path).unwrap();
     journal.set_read_timeout(Some(STOP_PATIENCE)).unwrap();
@@ -1423,6 +1525,10 @@ fn a_restarted_system_log_still_gets_the_stop_line() {
     store::create(&image, 0o755, 0, 0).unwrap();
     let mnt = dir.path().join("mnt");
     fs::create_dir(&mnt).unwrap();
+    let _leftovers = Leftovers {
+        mnt: mnt.clone(),
+        image: image.clone(),
+    };
     let syslog_path = dir.path().join("syslog");
     let first = std::os::unix::net::UnixDatagram::bind(&syslog_path).unwrap();
     let started = Command::new(flocon_bin())
@@ -1441,4 +1547,594 @@ fn a_restarted_system_log_still_gets_the_stop_line() {
     unmount(&mnt);
     let text = datagram_with(&second, "stopped cleanly");
     assert!(text.starts_with("<30>flocon["), "{text}");
+}
+
+/// Whether `mnt` is in the mount table of this process. A mount whose daemon is dead cannot be
+/// canonicalized, so its name is taken as it is given then.
+fn mounted_at(mnt: &Path) -> bool {
+    let shown = mnt.canonicalize().unwrap_or_else(|_| mnt.to_owned());
+    fs::read_to_string("/proc/self/mountinfo").is_ok_and(|table| {
+        table
+            .lines()
+            .any(|line| line.split(' ').nth(4) == shown.to_str())
+    })
+}
+
+fn is_mounted(mnt: &Path) -> bool {
+    mounted_at(mnt)
+}
+
+/// Whether no process holds the lock of the image: a store holds it from its start to the
+/// end of its stop. The lock is taken here and given back when the file is closed.
+fn image_is_free(image: &Path) -> bool {
+    let file = File::open(image).unwrap();
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+}
+
+/// The user of the tests that mount as a user who is not root: `nobody` when the tests run as
+/// root, as they do in the container. Otherwise they run as the user they have.
+fn mounting_user() -> Option<u32> {
+    (unsafe { libc::geteuid() } == 0).then_some(65534)
+}
+
+/// `flocon` run as `user`, when there is one.
+fn flocon_as(user: Option<u32>, args: &[&str]) -> Output {
+    let mut command = Command::new(flocon_bin());
+    command.args(["--log-level", "warn"]).args(args);
+    if let Some(uid) = user {
+        command.uid(uid).gid(uid);
+    }
+    command.output().unwrap()
+}
+
+/// `flocon umount` returns 0 only once the mount is gone, the log is folded into the image and
+/// no process holds the image: the image is complete, and alone.
+#[test]
+#[ignore = "needs /dev/fuse and the right to mount: run by tests/conformance/run"]
+fn umount_returns_zero_once_the_image_is_complete_and_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let mount = Mount::new(dir.path());
+    let file = create(&mount.file());
+    assert!(write_blocks(&file, 0, 16).is_empty());
+    file.sync_all().expect("fsync before the stop");
+    drop(file);
+    let pids = mount.daemons();
+    let out = flocon(&["umount", path(&mount.mnt)]);
+    report(&out);
+    assert!(
+        out.status.success(),
+        "umount failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Right after the command returns: the daemon may still be exiting, the image must be whole.
+    assert!(!is_mounted(&mount.mnt), "the mount is still there");
+    assert!(
+        !log_of(&mount.image).exists(),
+        "the log is not folded into the image"
+    );
+    assert!(
+        image_is_free(&mount.image),
+        "a process still holds the image"
+    );
+    wait_gone(&pids);
+    let check = flocon(&["check", path(&mount.image)]);
+    report(&check);
+    assert!(check.status.success(), "the image is not consistent");
+}
+
+/// A stop that cannot fold its log fails, and `flocon umount` says so: it fails, names the log
+/// and says not to copy the image without it. The log is kept, and the next mount and umount
+/// fold it.
+#[test]
+#[ignore = "needs /dev/fuse and the right to mount: run by tests/conformance/run"]
+fn umount_of_a_failed_stop_fails_and_names_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let mount = Mount::new(dir.path());
+    let file = create(&mount.file());
+    assert!(write_blocks(&file, 0, 16).is_empty());
+    file.sync_all().expect("fsync before the stop");
+    drop(file);
+    let image = fs::canonicalize(&mount.image).unwrap();
+    let log = log_of(&image);
+    let pids = mount.daemons();
+    let reader = open_read_on_log(&image);
+    let out = flocon(&["umount", path(&mount.mnt)]);
+    report(&out);
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        !out.status.success(),
+        "umount of a failed stop succeeded: {said}"
+    );
+    assert!(said.contains("stop failed"), "{said}");
+    assert!(
+        said.contains(&format!("the log {} keeps", log.display())),
+        "the message does not name the log {}: {said}",
+        log.display()
+    );
+    assert!(
+        said.contains(&format!("do not copy {} without its log", image.display())),
+        "the message does not say not to copy the image alone: {said}"
+    );
+    // Checked while the reader is open: closing the last connection folds the log, and deletes it.
+    assert!(log.exists(), "the log is gone: its changes are lost");
+    drop(reader);
+    wait_gone(&pids);
+    assert!(!is_mounted(&mount.mnt), "the failed stop left a mount");
+    mount.start();
+    let out = flocon(&["umount", path(&mount.mnt)]);
+    report(&out);
+    assert!(
+        out.status.success(),
+        "the next umount failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!log.exists(), "the next mount did not fold the log");
+}
+
+/// A program that still has a file open keeps its mount: `flocon umount` fails, leaves the mount
+/// in place with its daemon serving it. Once the program lets go, `flocon umount` succeeds.
+#[test]
+#[ignore = "needs /dev/fuse and the right to mount: run by tests/conformance/run"]
+fn umount_leaves_a_mount_that_programs_use_and_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let mount = Mount::new(dir.path());
+    let file = create(&mount.file());
+    assert!(write_blocks(&file, 0, 4).is_empty());
+    let pids = mount.daemons();
+    let out = flocon(&["umount", path(&mount.mnt)]);
+    report(&out);
+    assert!(!out.status.success(), "umount of a busy mount succeeded");
+    assert!(is_mounted(&mount.mnt), "a busy mount was detached");
+    assert!(
+        !mount.daemons().is_empty(),
+        "the daemon stopped while the mount is busy"
+    );
+    assert!(
+        fs::metadata(mount.file()).is_ok(),
+        "the busy mount does not serve"
+    );
+    drop(file);
+    let out = flocon(&["umount", path(&mount.mnt)]);
+    report(&out);
+    assert!(
+        out.status.success(),
+        "umount after the program let go failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    wait_gone(&pids);
+    assert!(!is_mounted(&mount.mnt));
+}
+
+/// A user who is not root mounts and unmounts with Flocon. When the tests run as root, that user
+/// is `nobody`, so the unmount goes through `fusermount3`, as it does for any user.
+#[test]
+#[ignore = "needs /dev/fuse, fusermount3 and the right to mount: run by tests/conformance/run"]
+fn a_user_who_mounted_without_root_can_umount_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let user = mounting_user();
+    let give = |p: &Path| {
+        if let Some(uid) = user {
+            std::os::unix::fs::chown(p, Some(uid), Some(uid)).unwrap();
+        }
+    };
+    give(dir.path());
+    let image = dir.path().join("image");
+    let mnt = dir.path().join("mnt");
+    fs::create_dir(&mnt).unwrap();
+    give(&mnt);
+    let _leftovers = Leftovers {
+        mnt: mnt.clone(),
+        image: image.clone(),
+    };
+    let out = flocon_as(user, &["mkfs", path(&image)]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let log = dir.path().join("flocon.log");
+    let out = flocon_as(
+        user,
+        &[
+            "--log-file",
+            path(&log),
+            "mount",
+            "--daemonize",
+            path(&image),
+            path(&mnt),
+        ],
+    );
+    report(&out);
+    assert!(out.status.success(), "the user could not mount");
+    let mount = Mount {
+        dir: dir.path().to_owned(),
+        image: image.clone(),
+        mnt: mnt.clone(),
+    };
+    assert!(is_mounted(&mnt), "the mount is not there");
+    let pids = mount.daemons();
+    assert!(!pids.is_empty(), "no daemon serves the mount");
+    let out = flocon_as(user, &["umount", path(&mnt)]);
+    report(&out);
+    assert!(
+        out.status.success(),
+        "the user could not umount: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Right after the command returns: the daemon may still be exiting, the image must be whole.
+    assert!(!is_mounted(&mnt));
+    assert!(image_is_free(&image));
+    assert!(!log_of(&image).exists(), "the log is not folded");
+    wait_gone(&pids);
+}
+
+/// Runs only as the child of `a_test_that_panics_leaves_no_mount_behind`: in a run of its own it
+/// passes at once.
+#[test]
+#[ignore = "run by a_test_that_panics_leaves_no_mount_behind"]
+fn panics_after_a_mount_on_purpose() {
+    let Some(dir) = std::env::var_os("FLOCON_PANIC_IN") else {
+        return;
+    };
+    let mount = Mount::new(Path::new(&dir));
+    assert!(mounted_at(&mount.mnt), "the child did not mount");
+    panic!("on purpose: the mount must not outlive this test");
+}
+
+/// A test that fails after it mounts leaves neither the mount nor its daemon behind. The child
+/// runs the panicking test above, as this user, and the panic is expected.
+#[test]
+#[ignore = "needs /dev/fuse and the right to mount: run by tests/conformance/run"]
+fn a_test_that_panics_leaves_no_mount_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let mnt = dir.path().join("mnt");
+    let image = dir.path().join("image");
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "panics_after_a_mount_on_purpose",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .env("FLOCON_PANIC_IN", dir.path())
+        .env("FLOCON_BIN", flocon_bin())
+        .output()
+        .unwrap();
+    report(&child);
+    assert!(
+        !child.status.success(),
+        "the child did not panic, so it proved nothing"
+    );
+    // A child that failed for another reason, before it mounted, would prove nothing either.
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert!(
+        said.contains("panicked") && said.contains("on purpose"),
+        "the child did not panic on purpose: {said}"
+    );
+    assert!(
+        !mounted_at(&mnt),
+        "the panicking test left its mount behind"
+    );
+    assert!(
+        daemons_serving(&image).is_empty(),
+        "the panicking test left its daemon behind"
+    );
+}
+
+/// Runs `flocon umount` on `mnt` with the messages of every level, and fails the test when it
+/// has not returned within `limit`: a command that waits for an image it should not wait for
+/// would wait for ever.
+fn umount_within(mnt: &Path, limit: Duration) -> Output {
+    let mut child = Command::new(flocon_bin())
+        .arg("umount")
+        .arg(mnt)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("flocon umount did not return within {limit:?}");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    child.wait_with_output().unwrap()
+}
+
+/// The text of a command's output, on both streams.
+fn text_of(out: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+/// The image of a mount whose name has a comma is that image: the mount table keeps the name, so
+/// an umount that followed the name with the comma written as `_` would follow `a_b` instead.
+/// Another process holds `a_b` here, so that umount would wait for it for ever.
+#[test]
+#[ignore = "needs /dev/fuse and the right to mount: run by tests/conformance/run"]
+fn umount_follows_the_image_whose_name_has_a_comma() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("a,b");
+    let other = dir.path().join("a_b");
+    store::create(&image, 0o755, 0, 0).unwrap();
+    store::create(&other, 0o755, 0, 0).unwrap();
+    let held = File::open(&other).unwrap();
+    assert_eq!(
+        unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0,
+        "the other image is held by this test"
+    );
+    let mnt = dir.path().join("mnt");
+    fs::create_dir(&mnt).unwrap();
+    let _leftovers = Leftovers {
+        mnt: mnt.clone(),
+        image: image.clone(),
+    };
+    let log = dir.path().join("flocon.log");
+    let out = flocon(&[
+        "--log-file",
+        path(&log),
+        "mount",
+        "--daemonize",
+        path(&image),
+        path(&mnt),
+    ]);
+    report(&out);
+    assert!(out.status.success(), "mount failed");
+    let pids = daemons_serving(&image);
+    assert!(!pids.is_empty(), "no daemon serves the image");
+    let out = umount_within(&mnt, Duration::from_secs(30));
+    report(&out);
+    let said = text_of(&out);
+    assert!(out.status.success(), "umount failed: {said}");
+    assert!(
+        said.contains("waiting for"),
+        "umount waited without saying so: {said}"
+    );
+    assert!(!is_mounted(&mnt), "the mount is still there");
+    assert!(
+        !log_of(&image).exists(),
+        "the log of the image is not folded"
+    );
+    assert!(image_is_free(&image), "a process still holds the image");
+    drop(held);
+    wait_gone(&pids);
+}
+
+/// Runs `body` in a private user and mount namespace, where the test is root, with the directory
+/// that `body` gets. The test binary runs again there, with `test` alone.
+fn in_a_namespace(test: &str, body: fn(&Path)) {
+    if let Some(dir) = std::env::var_os("FLOCON_IN_NAMESPACE") {
+        body(Path::new(&dir));
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new("unshare")
+        .args([
+            "-Urm",
+            "sh",
+            "-c",
+            r#"exec "$1" --exact "$2" --ignored --nocapture"#,
+            "sh",
+        ])
+        .arg(std::env::current_exe().unwrap())
+        .arg(test)
+        .env("FLOCON_IN_NAMESPACE", dir.path())
+        .output()
+        .expect("unshare is needed: user namespaces must be allowed");
+    report(&out);
+    assert!(out.status.success(), "{test} failed in its namespace");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("test result: ok. 1 passed; 0 failed"),
+        "{test} did not run its body in its namespace"
+    );
+}
+
+fn bound_elsewhere(dir: &Path) {
+    let mount = Mount::new(dir);
+    let elsewhere = dir.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let bind = Command::new("mount")
+        .arg("--bind")
+        .arg(&mount.mnt)
+        .arg(&elsewhere)
+        .status()
+        .unwrap();
+    assert!(bind.success(), "the mount cannot be bound elsewhere");
+    // Bounded: a umount that waits would leave its daemon, and the heavy lock with it.
+    let out = umount_within(&mount.mnt, Duration::from_secs(60));
+    report(&out);
+    let said = text_of(&out);
+    let elsewhere = elsewhere.canonicalize().unwrap();
+    assert!(
+        !out.status.success(),
+        "umount of a bound mount succeeded: {said}"
+    );
+    assert!(
+        said.contains("also mounted at") && said.contains(path(&elsewhere)),
+        "the refusal does not name the other mount point: {said}"
+    );
+    assert!(
+        is_mounted(&mount.mnt),
+        "the refused umount detached the mount"
+    );
+    assert!(
+        !mount.daemons().is_empty(),
+        "the refused umount stopped the daemon"
+    );
+    let _ = Command::new("umount").arg(&elsewhere).status();
+}
+
+/// A mount that is also bound elsewhere stays served by its daemon when it is unmounted here, so
+/// the wait would never end: `umount` refuses it, and says where else it is mounted.
+#[test]
+#[ignore = "needs a user namespace, a mount and /dev/fuse: run by tests/conformance/run"]
+fn umount_refuses_a_mount_that_is_also_bound_elsewhere() {
+    in_a_namespace(
+        "umount_refuses_a_mount_that_is_also_bound_elsewhere",
+        bound_elsewhere,
+    );
+}
+
+/// A mount whose daemon was killed does not answer for its name. `umount` still names the log
+/// beside the image, both for the mount point and for a symbolic link to it.
+#[test]
+#[ignore = "needs /dev/fuse and the right to mount: run by tests/conformance/run"]
+fn umount_of_a_dead_mount_names_its_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let mount = Mount::new(dir.path());
+    let file = create(&mount.file());
+    assert!(write_blocks(&file, 0, 4).is_empty());
+    file.sync_all().expect("fsync before the kill");
+    drop(file);
+    let pids = mount.daemons();
+    for pid in &pids {
+        unsafe { libc::kill(*pid, libc::SIGKILL) };
+    }
+    wait_gone(&pids);
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&mount.mnt, &link).unwrap();
+    let log = log_of(&fs::canonicalize(&mount.image).unwrap());
+    for target in [mount.mnt.as_path(), link.as_path()] {
+        let out = flocon(&["umount", path(target)]);
+        report(&out);
+        let said = text_of(&out);
+        assert!(
+            !out.status.success(),
+            "umount of a dead mount succeeded: {said}"
+        );
+        assert!(
+            said.contains(path(&log)),
+            "umount of {} does not name the log {}: {said}",
+            target.display(),
+            log.display()
+        );
+    }
+}
+
+/// An idle reader holds no read open, so the stop folds the log, but the reader keeps the empty
+/// `-wal` beside the image. That cannot be told from a stop that failed before it logged anything,
+/// so `umount` refuses it, and names the empty log. Once the reader lets go, the next mount and
+/// umount remove the log.
+#[test]
+#[ignore = "needs /dev/fuse and the right to mount: run by tests/conformance/run"]
+fn an_idle_reader_makes_umount_refuse_the_empty_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let mount = Mount::new(dir.path());
+    let file = create(&mount.file());
+    assert!(write_blocks(&file, 0, 16).is_empty());
+    file.sync_all().expect("fsync before the stop");
+    drop(file);
+    let image = fs::canonicalize(&mount.image).unwrap();
+    let log = log_of(&image);
+    let reader = rusqlite::Connection::open(&image).unwrap();
+    reader
+        .query_row("select count(*) from inode", [], |_| Ok(()))
+        .unwrap();
+    let pids = mount.daemons();
+    let out = umount_within(&mount.mnt, Duration::from_secs(60));
+    report(&out);
+    let said = text_of(&out);
+    assert!(
+        !out.status.success(),
+        "umount with an idle reader succeeded: {said}"
+    );
+    assert!(
+        said.contains("is empty") && said.contains(&log.display().to_string()),
+        "the refusal does not name the empty log {}: {said}",
+        log.display()
+    );
+    // Checked while the reader is open: closing the last connection folds the log and deletes it.
+    assert_eq!(
+        fs::metadata(&log).map(|m| m.len()).ok(),
+        Some(0),
+        "the empty log is not there"
+    );
+    drop(reader);
+    wait_gone(&pids);
+    mount.start();
+    let out = flocon(&["umount", path(&mount.mnt)]);
+    report(&out);
+    assert!(
+        out.status.success(),
+        "umount after the reader let go failed: {}",
+        text_of(&out)
+    );
+    assert!(!log.exists(), "the next stop left its log");
+}
+
+/// A daemon that crashed leaves an empty log when nothing had been written, and whoever holds the
+/// image then decides when the wait ends. `umount` must not call the image complete: here another
+/// program takes the image while `umount` waits, and the log beside the image is empty.
+#[test]
+#[ignore = "needs /dev/fuse and the right to mount: run by tests/conformance/run"]
+fn a_dead_daemon_and_an_empty_log_are_not_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let mount = Mount::new(dir.path());
+    let image = fs::canonicalize(&mount.image).unwrap();
+    let log = log_of(&image);
+    let pids = mount.daemons();
+    for pid in &pids {
+        unsafe { libc::kill(*pid, libc::SIGKILL) };
+    }
+    wait_gone(&pids);
+    // Another program takes the image, as a reader that is open would: umount waits for it.
+    let other = File::open(&image).unwrap();
+    // The server's lock goes a moment after it is reaped in /proc, so the image is taken once it
+    // is free. A holder that stays is named.
+    let start = Instant::now();
+    while unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "the image stays held, against {}",
+            holders_of(&image)
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let errors = dir.path().join("umount.err");
+    let mut child = Command::new(flocon_bin())
+        .arg("umount")
+        .arg(&mount.mnt)
+        .stdout(Stdio::null())
+        .stderr(File::create(&errors).unwrap())
+        .spawn()
+        .unwrap();
+    // The wait starts once umount has detached the dead mount: it says so before it waits.
+    let start = Instant::now();
+    while !fs::read_to_string(&errors).is_ok_and(|said| said.contains("waiting for")) {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "umount did not start to wait"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    drop(other);
+    let status = child.wait().unwrap();
+    let said = fs::read_to_string(&errors).unwrap();
+    println!("empty log: umount {status}: {said}");
+    assert!(
+        !status.success(),
+        "umount of an empty log succeeded: {said}"
+    );
+    assert!(
+        said.contains("is empty") && said.contains(&log.display().to_string()),
+        "the refusal does not name the empty log {}: {said}",
+        log.display()
+    );
+    assert_eq!(
+        fs::metadata(&log).map(|m| m.len()).ok(),
+        Some(0),
+        "the log is not empty, or not there"
+    );
 }

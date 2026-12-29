@@ -9,4 +9,5 @@
 pub mod fuse;
 pub mod mount;
 pub mod store;
+pub mod unmount;
 pub mod virtiofs;
