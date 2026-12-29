@@ -7,7 +7,14 @@
   block index is gone.
 - **No limit on the number of files:** a file's number is the row ID of its inode, 64 bits, instead of 32 bits of chunk
   ids. The reuse of freed numbers is gone: SQLite gives the number after the highest one in use.
-- **Image format 3:** images of the previous format, such as those of 0.2.0, are refused. There is no migration.
+- **Image format 4:** the table `inode` has the column `allocated`, the bytes its blocks hold. It is kept in the
+  transaction of each change of the blocks, and `flocon check` reports a file where it differs from the blocks. Images
+  of the previous formats, such as those of 0.2.0 or of format 3, are refused. There is no migration.
+- **Faster than the owner's model:** directories keep their subdirectory counts and their listing order in memory, and a
+  file's size on disk is read from its column. Against the model before this change, the storage process' CPU on the
+  metadata workload fell from 14.8 s to 6.2 s, and rename, link and unlink ran 1.4 to 1.7 times faster. A cold
+  `git status` on a source tree went from 0.82 s to 0.28 s. Small-file reads and deletes, and the memory of the metadata
+  workload, stay slower than before the owner's model.
 
 ## 0.2.0 (2026-12-28)
 

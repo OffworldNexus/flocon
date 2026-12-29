@@ -167,36 +167,53 @@ struct Dirty {
     /// this lock, so that a reader checking `commits` sees a count of the state its
     /// query read. Opening the store counts them from the image.
     subdirs: HashMap<Ino, u32>,
-    /// The bytes held by the blocks of files, as committed, for those that have been
-    /// read since. The model keeps no count of them: `stat` would add up every block
-    /// of the file, on each lookup, and a large file has thousands. A commit forgets
-    /// the files it changed, which are the inodes it touched. At most
-    /// `ALLOCATED_MAX` are kept.
-    allocated: HashMap<Ino, u64>,
     /// The names of directories in the order of a listing, for those that have been
     /// listed since, see `dir::entries`. A listing is resumed chunk by chunk, and each
     /// chunk would otherwise sort the whole directory. A commit forgets the
     /// directories it changed, which are the inodes it touched, as it does the
-    /// allocations. At most `LISTED_MAX` names are kept, in all.
+    /// allocations. The budget is `LISTED_MAX`, see `listing_weight`.
     listings: HashMap<Ino, Arc<Vec<Entry>>>,
-    /// How many names `listings` holds.
+    /// What `listings` holds of the budget `LISTED_MAX`.
     listed: usize,
 }
 
-/// How many files' allocations are remembered, see `Dirty::allocated`.
-const ALLOCATED_MAX: usize = 1 << 18;
-/// How many names of directories are remembered, see `Dirty::listings`.
+/// The budget of the names of directories that are remembered, see
+/// `Dirty::listings`. Estimated at about 20 MiB when full: an entry of a listing
+/// is about 40 bytes, and its name is a heap allocation of its own. `listing_weight`
+/// charges empty listings too.
 const LISTED_MAX: usize = 1 << 18;
+
+impl Dirty {
+    /// Remembers a value that a read computed from the committed state, within the
+    /// limits. The caller has checked that no commit came in since the read.
+    fn remember(&mut self, learned: Learned) {
+        match learned {
+            Learned::Listing(dir, list) => {
+                let weight = listing_weight(&list);
+                if !self.listings.contains_key(&dir) && self.listed + weight <= LISTED_MAX {
+                    self.listed += weight;
+                    self.listings.insert(dir, list);
+                }
+            }
+        }
+    }
+}
+
+/// What a remembered listing costs of `LISTED_MAX`: its names, and one for the
+/// listing itself. Without the one, a directory with no names would cost nothing,
+/// and the map of listings would grow with every directory that is read.
+fn listing_weight(list: &[Entry]) -> usize {
+    1 + list.len()
+}
 
 /// A value that a read computed from its snapshot, to remember if no commit came in
 /// between: see `view_with`.
 enum Learned {
-    Allocated(Ino, u64),
     Listing(Ino, Arc<Vec<Entry>>),
 }
 
-/// The derived values of a read: the subdirectory counts of directories and the
-/// bytes held by files. A reader takes them from the committed state; the writer
+/// The derived values of a read: the subdirectory counts of directories, and the
+/// listings of directories. A reader takes them from the committed state; the writer
 /// sees its open transaction too.
 struct Counts<'a> {
     store: &'a Store,
@@ -222,22 +239,6 @@ impl Counts<'_> {
             .map_or(0, |p| p.borrow().get(&dir).copied().unwrap_or(0));
         // Never negative: a count only changes by the links it has.
         (i64::from(committed) + open) as u32
-    }
-
-    /// The bytes held by the blocks of `ino`, as `conn` sees them.
-    fn allocated(&self, conn: &Connection, ino: Ino) -> Result<u64> {
-        if self.pending.is_some() {
-            return data::allocated(conn, ino);
-        }
-        if let Some(&bytes) = lock(&self.store.dirty).allocated.get(&ino) {
-            self.read.set(true);
-            return Ok(bytes);
-        }
-        let bytes = data::allocated(conn, ino)?;
-        self.learned
-            .borrow_mut()
-            .push(Learned::Allocated(ino, bytes));
-        Ok(bytes)
     }
 
     /// The names of `dir` in the order of a listing, as `conn` sees them.
@@ -716,23 +717,7 @@ impl Store {
                 // only if no commit came in: then it is remembered.
                 if dirty.commits == commits {
                     for learned in counts.learned.take() {
-                        match learned {
-                            // A file of one block is counted with one probe: only the
-                            // larger ones are worth the memory.
-                            Learned::Allocated(ino, bytes) => {
-                                if bytes > CHUNK as u64 && dirty.allocated.len() < ALLOCATED_MAX {
-                                    dirty.allocated.insert(ino, bytes);
-                                }
-                            }
-                            Learned::Listing(dir, list) => {
-                                if !dirty.listings.contains_key(&dir)
-                                    && dirty.listed + list.len() <= LISTED_MAX
-                                {
-                                    dirty.listed += list.len();
-                                    dirty.listings.insert(dir, list);
-                                }
-                            }
-                        }
+                        dirty.remember(learned);
                     }
                 }
                 return r;
@@ -848,12 +833,11 @@ impl Store {
             }
         }
         let d = &mut *dirty;
-        // The inodes this transaction touched may have other blocks now: their
-        // allocations are forgotten, and read again when they are needed.
+        // The inodes this transaction touched may have other names now: a listing
+        // of a directory it changed is forgotten, and read again when it is needed.
         for ino in &d.inodes {
-            d.allocated.remove(ino);
             if let Some(list) = d.listings.remove(ino) {
-                d.listed -= list.len();
+                d.listed -= listing_weight(&list);
             }
         }
         d.commits += 1;
@@ -1079,6 +1063,18 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Empty directories are remembered too, so the budget must bound them: each
+    /// listing costs at least one, and no more than the budget is kept.
+    #[test]
+    fn remembered_listings_stay_within_the_budget_even_when_empty() {
+        let mut dirty = Dirty::default();
+        for dir in 1..=(2 * LISTED_MAX as Ino) {
+            dirty.remember(Learned::Listing(dir, Arc::new(Vec::new())));
+        }
+        assert_eq!(dirty.listings.len(), LISTED_MAX);
+        assert_eq!(dirty.listed, LISTED_MAX);
+    }
 
     /// A process being spawned holds a duplicate of the descriptor until it runs
     /// its program. Closing the image must free it all the same.
@@ -1414,6 +1410,35 @@ mod tests {
     /// for the erased one would erase that file. `Usage` queues each inode once. The
     /// janitor is stopped here, so that each step is the test's own: a janitor run
     /// in the background would race with the reuse of the number.
+    #[test]
+    fn an_erasure_batch_changes_the_allocation_that_readers_see() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image");
+        create(&path, 0o755, 0, 0).unwrap();
+        let store = Store::open(&path, Options::default()).unwrap();
+        store.join_threads();
+        let file = New {
+            mode: libc::S_IFREG | 0o644,
+            ..New::default()
+        };
+        let ino = store.create(ROOT, b"f", &file).unwrap().ino;
+        store.hold(ino);
+        // 1024 full blocks, and one batch of the erasure takes 128 of them.
+        let size = 1024 * CHUNK as u64;
+        store
+            .write_file(ino, 0, &vec![7; size as usize], false)
+            .unwrap();
+        store.sync().unwrap();
+        store.unlink(ROOT, b"f").unwrap();
+        store.sync().unwrap();
+        // A committed read, which readers then remember.
+        assert_eq!(store.getattr(ino).unwrap().alloc, size);
+        assert!(!store.erase_some(ino).unwrap(), "erased in one batch");
+        store.sync().unwrap();
+        assert_eq!(store.getattr(ino).unwrap().alloc, size - 128 * CHUNK as u64);
+        store.release([(ino, 1)]);
+    }
+
     #[test]
     fn a_queued_erasure_does_not_erase_a_number_given_again() {
         let dir = tempfile::tempdir().unwrap();

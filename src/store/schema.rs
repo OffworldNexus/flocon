@@ -1,10 +1,12 @@
 //! The on-disk format, and how connections to it are configured.
 //!
 //! The tables are the owner's model, as it was before the rewrite of the storage
-//! engine: `migrations/2025-07-05-000001_create_tables/up.sql` at `9bad63d~1`. One
-//! difference only: of the two identical block indexes, `idx_block_range` is the
-//! one kept. The engine is built on the model, not the other way round. Images of
-//! the previous format are refused.
+//! engine: `migrations/2025-07-05-000001_create_tables/up.sql` at `9bad63d~1`. Two
+//! differences only: the column `inode.allocated`, which holds the bytes the blocks
+//! of a file hold, kept in the transaction of each change of the blocks; and of the
+//! two identical block indexes, `idx_block_range` is the one kept. The engine is
+//! built on the model, not the other way round. Images of the previous format are
+//! refused.
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
@@ -21,7 +23,7 @@ use super::{ROOT, vfs};
 const APPLICATION_ID: i64 = 0x464c_434e;
 /// Bumped whenever an older Flocon could misread the image. Images of another
 /// format are refused: there is no migration.
-const FORMAT: i64 = 3;
+const FORMAT: i64 = 4;
 pub const PAGE_SIZE: i64 = 4096;
 
 /// The model. Times are nanoseconds since 1970, in `datetime` columns as the model
@@ -42,6 +44,7 @@ create table inode (
     uid integer not null,            -- User ID
     gid integer not null,            -- Group ID
     size integer not null default 0, -- File size in bytes
+    allocated integer not null default 0, -- Bytes its blocks hold: sum(length(block.data))
     rdev integer not null default 0, -- Raw device ID
     atime datetime not null,         -- Access time
     mtime datetime not null,         -- Modification time

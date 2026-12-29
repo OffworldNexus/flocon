@@ -143,15 +143,6 @@ fn delete(tx: &Tx<'_>, parent: Ino, entry: &Dirent, dir: bool) -> Result<()> {
     Ok(())
 }
 
-/// How many names lead to `ino`: the link count of a file. Only a count, so that
-/// `link` does not add up the file's blocks for it.
-fn names_of(conn: &Connection, ino: Ino) -> Result<u32> {
-    let names: i64 = conn
-        .prepare_cached("select count(*) from link where child_id = ?")?
-        .query_row([ino as i64], |r| r.get(0))?;
-    Ok(names as u32)
-}
-
 fn is_empty(conn: &Connection, dir: Ino) -> Result<bool> {
     Ok(!conn
         .prepare_cached("select 1 from link where parent_id = ? limit 1")?
@@ -283,8 +274,7 @@ impl Store {
                     .prepare_cached(LOOKUP)?
                     .query_row(params![parent as i64, Name(name)], Inode::from_row)
                     .optional()?
-                    .map(|inode| inode.counted(conn, counts))
-                    .transpose()?;
+                    .map(|inode| inode.counted(counts));
                 if found.is_none() {
                     // Tells a missing name from a missing or unsuitable parent.
                     Inode::load_dir(conn, parent)?;
@@ -396,7 +386,7 @@ impl Store {
             if inode.is_dir() {
                 return refuse(libc::EPERM);
             }
-            if names_of(tx.conn, ino)? == u32::MAX {
+            if Inode::load(tx.conn, ino, &tx.counts())?.nlink == u32::MAX {
                 return refuse(libc::EMLINK);
             }
             inode.ctime = now();

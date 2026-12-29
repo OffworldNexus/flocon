@@ -339,7 +339,7 @@ fn a_file_numbered_above_32_bits_works_like_any_other() {
     // A chunk after a hole, so that the chunks of the file are not all next to each other.
     store.write_file(big, 5 * chunk, b"tail", false).unwrap();
     close(&image, &store);
-    assert_eq!(format_of(&image.path), 3);
+    assert_eq!(format_of(&image.path), 4);
     let store = open(&image);
     let mut buf = Vec::new();
     store.read_file(big, 0, data.len(), &mut buf).unwrap();
@@ -421,7 +421,7 @@ fn a_file_numbered_above_32_bits_works_like_any_other() {
 }
 
 /// The image holds the owner's model, as `migrations/2025-07-05-000001_create_tables/up.sql`
-/// at `9bad63d~1` has it, with `inode.flags` added and one of two identical block
+/// at `9bad63d~1` has it, with `inode.allocated` added and one of two identical block
 /// indexes dropped. SQLite describes the tables: their columns, keys and indexes.
 #[test]
 fn the_image_holds_the_owners_model() {
@@ -504,6 +504,7 @@ fn the_image_holds_the_owners_model() {
             "inode.uid integer notnull=1 pk=0",
             "inode.gid integer notnull=1 pk=0",
             "inode.size integer notnull=1 pk=0",
+            "inode.allocated integer notnull=1 pk=0",
             "inode.rdev integer notnull=1 pk=0",
             "inode.atime datetime notnull=1 pk=0",
             "inode.mtime datetime notnull=1 pk=0",
@@ -536,7 +537,10 @@ fn the_image_holds_the_owners_model() {
         .unwrap()
         .map(Result::unwrap)
         .collect();
-    assert_eq!(defaults, ["inode.rdev=0", "inode.size=0"]);
+    assert_eq!(
+        defaults,
+        ["inode.allocated=0", "inode.rdev=0", "inode.size=0"]
+    );
     let refused = conn
         .execute(
             "insert into block (inode_id, first_byte, last_byte, data) values (1, 5, 4, x'00')",
@@ -592,11 +596,11 @@ fn an_image_of_an_unknown_format_is_refused() {
     let image = image();
     rusqlite::Connection::open(&image.path)
         .unwrap()
-        .pragma_update(None, "user_version", 4)
+        .pragma_update(None, "user_version", 5)
         .unwrap();
     match Store::open(&image.path, Options::default()) {
-        Err(Error::Image(msg)) => assert!(msg.contains("format 4"), "{msg}"),
-        other => panic!("an image of format 4 was opened: {:?}", other.err()),
+        Err(Error::Image(msg)) => assert!(msg.contains("format 5"), "{msg}"),
+        other => panic!("an image of format 5 was opened: {:?}", other.err()),
     }
 }
 
@@ -812,14 +816,21 @@ fn a_directory_counts_its_subdirectories_through_every_change() {
     };
     let mkdir =
         |store: &Store, parent: Ino, name: &[u8]| store.create(parent, name, &dir).unwrap().ino;
+    // Each check runs twice: as the writer sees the change, and after a commit, as
+    // the readers see the committed state.
     let check = |store: &Store, expected: &[(Ino, Ino, &[u8], u32)]| {
-        for &(parent, ino, name, links) in expected {
-            assert_eq!(
-                link_counts(store, parent, name, ino),
-                [links; 3],
-                "{} in {parent}",
-                String::from_utf8_lossy(name)
-            );
+        for committed in [false, true] {
+            if committed {
+                store.sync().unwrap();
+            }
+            for &(parent, ino, name, links) in expected {
+                assert_eq!(
+                    link_counts(store, parent, name, ino),
+                    [links; 3],
+                    "{} in {parent}, committed: {committed}",
+                    String::from_utf8_lossy(name)
+                );
+            }
         }
     };
     let root = |links: u32| (ROOT, ROOT, &b"."[..], links);
@@ -1029,6 +1040,9 @@ fn a_listing_resumes_in_the_order_names_were_made() {
     moved.push(made[3].clone());
     assert_eq!(names_in(&store, d), expected(&moved));
     store.sync().unwrap();
+    // Right after the commit, in the same process: a listing remembered before the
+    // change must not be used for the new state.
+    assert_eq!(names_in(&store, d), expected(&moved));
     close(&image, &store);
 
     let store = open(&image);
@@ -1036,8 +1050,10 @@ fn a_listing_resumes_in_the_order_names_were_made() {
     close(&image, &store);
 }
 
-/// A thread that makes a subdirectory sees the count go up by one, whatever the
-/// other threads do with theirs, and the count of a thread's own removal goes back.
+/// Each thread has a parent of its own, and makes and removes subdirectories in it
+/// while the others do the same and a thread commits in a loop. The count of a
+/// parent changes only by its thread, so the thread sees it exactly: 3 links with
+/// one subdirectory, 2 without, through `getattr` and through `lookup`.
 #[test]
 fn a_thread_sees_its_own_subdirectories_in_the_count() {
     let image = image();
@@ -1047,23 +1063,30 @@ fn a_thread_sees_its_own_subdirectories_in_the_count() {
         mode: libc::S_IFDIR | 0o755,
         ..New::default()
     };
+    let parents: Vec<Ino> = (0..6u8)
+        .map(|t| store.create(ROOT, &[b'p' + t], &dir).unwrap().ino)
+        .collect();
     std::thread::scope(|s| {
         s.spawn(|| {
             while !stop.load(Ordering::Relaxed) {
                 store.sync().unwrap();
             }
         });
-        let workers: Vec<_> = (0..6u8)
-            .map(|t| {
+        let workers: Vec<_> = parents
+            .iter()
+            .enumerate()
+            .map(|(t, &parent)| {
                 let (store, dir) = (&store, &dir);
                 s.spawn(move || {
-                    let name = [b'a' + t];
+                    let name = [b'a' + t as u8];
+                    let parent_name = [b'p' + t as u8];
                     for _ in 0..200 {
-                        store.create(ROOT, &name, dir).unwrap();
-                        assert!(store.getattr(ROOT).unwrap().nlink >= 3);
-                        assert_eq!(store.lookup(ROOT, &name).unwrap().unwrap().nlink, 2);
-                        store.rmdir(ROOT, &name).unwrap();
-                        assert!(store.getattr(ROOT).unwrap().nlink >= 2);
+                        store.create(parent, &name, dir).unwrap();
+                        assert_eq!(store.getattr(parent).unwrap().nlink, 3);
+                        assert_eq!(store.lookup(ROOT, &parent_name).unwrap().unwrap().nlink, 3);
+                        store.rmdir(parent, &name).unwrap();
+                        assert_eq!(store.getattr(parent).unwrap().nlink, 2);
+                        assert_eq!(store.lookup(ROOT, &parent_name).unwrap().unwrap().nlink, 2);
                     }
                 })
             })
@@ -1306,4 +1329,119 @@ fn a_missing_or_unreadable_image_is_named() {
         message.contains(&path) && message.contains("Permission denied"),
         "{message}"
     );
+}
+
+/// The row holds the bytes of a file's blocks, and each change of the blocks changes
+/// it in the same transaction. Every path that changes them is checked, and each
+/// step is followed by a restart, which runs `check`: it compares the row with the
+/// blocks.
+#[test]
+fn the_row_counts_the_bytes_of_the_blocks_on_every_path() {
+    let image = image();
+    let store = open(&image);
+    let restart = |store: Arc<Store>| {
+        close(&image, &store);
+        open(&image)
+    };
+    let alloc = |store: &Store, ino: Ino| store.getattr(ino).unwrap().alloc;
+    let chunk = store::CHUNK as u64;
+    let f = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
+
+    // New blocks, then pieces that grow, and one that is written over in place.
+    store.write_file(f, 0, &[1; 100], false).unwrap();
+    assert_eq!(alloc(&store, f), 100);
+    let store = restart(store);
+    assert_eq!(alloc(&store, f), 100);
+    store.write_file(f, 100, &[2; 100], false).unwrap();
+    store.write_file(f, 10, &[3; 5], false).unwrap();
+    // A piece that grows takes a power of two, from 4 KiB: its block holds 4096 bytes.
+    assert_eq!(alloc(&store, f), 4096);
+    // The first piece fills up, and the second starts.
+    store.write_file(f, chunk - 10, &[4; 30], false).unwrap();
+    assert_eq!(alloc(&store, f), chunk + 20);
+    // A piece after a hole.
+    store.write_file(f, 3 * chunk, &[5; 5], false).unwrap();
+    assert_eq!(alloc(&store, f), chunk + 25);
+    let store = restart(store);
+    assert_eq!(alloc(&store, f), chunk + 25);
+
+    // A hole over a whole piece: its bytes are not held any more.
+    store
+        .fallocate(
+            f,
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+            chunk,
+            chunk,
+        )
+        .unwrap();
+    assert_eq!(alloc(&store, f), chunk + 5);
+    // Zeroing inside a piece keeps its length.
+    store
+        .fallocate(f, libc::FALLOC_FL_ZERO_RANGE, 10, 20)
+        .unwrap();
+    assert_eq!(alloc(&store, f), chunk + 5);
+    // Making a hole at the end of a piece takes its last bytes away.
+    store
+        .fallocate(
+            f,
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+            chunk - 5,
+            5,
+        )
+        .unwrap();
+    assert_eq!(alloc(&store, f), chunk);
+    let store = restart(store);
+
+    // Truncating inside the last piece keeps what is left; growing adds nothing.
+    store
+        .setattr(
+            f,
+            &Changes {
+                size: Some(3 * chunk + 2),
+                ..Changes::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(alloc(&store, f), chunk - 3);
+    store
+        .setattr(
+            f,
+            &Changes {
+                size: Some(4 * chunk),
+                ..Changes::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(alloc(&store, f), chunk - 3);
+
+    // A copy holds what it copied, the zeros of the holes included.
+    let g = store.create(ROOT, b"g", &file(0o644)).unwrap().ino;
+    assert_eq!(store.copy(f, 0, g, 0, 4 * chunk).unwrap(), 4 * chunk);
+    assert_eq!(alloc(&store, g), 4 * chunk);
+    let store = restart(store);
+    assert_eq!(alloc(&store, g), 4 * chunk);
+
+    // A symbolic link holds its target, which is written when it is made.
+    let link = New {
+        mode: libc::S_IFLNK | 0o777,
+        target: b"some/where/else",
+        ..New::default()
+    };
+    let l = store.create(ROOT, b"l", &link).unwrap().ino;
+    assert_eq!(alloc(&store, l), 15);
+
+    // A file replaced by a rename is erased in batches, after which its bytes are gone.
+    let r = store.create(ROOT, b"r", &file(0o644)).unwrap().ino;
+    store
+        .write_file(r, 0, &vec![6; 300 * chunk as usize], false)
+        .unwrap();
+    assert_eq!(alloc(&store, r), 300 * chunk);
+    store
+        .rename(ROOT, b"r", ROOT, b"f", RenameMode::Replace, (0, 0))
+        .unwrap();
+    assert_eq!(alloc(&store, r), 300 * chunk);
+    eventually("the replaced file is erased", || !store.exists(f).unwrap());
+    let store = restart(store);
+    assert_eq!(alloc(&store, r), 300 * chunk);
+    close(&image, &store);
 }

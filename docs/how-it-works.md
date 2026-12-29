@@ -25,7 +25,7 @@ It is a normal SQLite database, with the tables of its model, which the engine i
 
 A file's number is the row ID of its `inode`, so it has no limit of Flocon's own, and a new file takes the number SQLite
 gives it. The number of links of a file and the parent of a directory are the rows of `link` that name it. The bytes a
-file holds are the data of its `block` rows.
+file holds are the data of its `block` rows, and the column `inode.allocated` holds their sum.
 
 A block is one piece of 64 KiB of a file, at the position its `first_byte` gives. Its data may be shorter than the piece:
 what is missing at its end reads as zeros, so a small file takes little space. A missing block is a hole. Erasing a
@@ -33,7 +33,7 @@ file deletes its blocks in batches, then its row, and the foreign keys delete it
 that still holds names is never erased, since its names would go with it, and the names of its files with them: `flocon
 check` reports a directory that holds names and has none.
 
-The image has format 3. An image of any other format, such as those of Flocon 0.2.0, is refused: there is no migration.
+The image has format 4. An image of any other format, such as those of Flocon 0.2.0 or of format 3, is refused: there is no migration.
 
 ## Writing
 
@@ -62,6 +62,31 @@ names, missing names, attributes, data, and writes it has not sent yet. Most ope
 Flocon.
 
 Flocon itself keeps a fixed amount of database pages (`--cache`). It does not map the image in memory.
+
+### Values derived in memory
+
+The model stores no count of a directory's subdirectories: its link count is 2 plus these, derived from the rows.
+Counting them on every read is slow, so Flocon keeps them in memory, under the lock that guards the commits. The listing
+order of a directory is kept in memory too. Both are changed or forgotten only at a commit, and a reader uses a
+remembered value only when it reads the committed state:
+
+| Value | Kept for | Changed or forgotten | Limit | Memory (estimate) |
+| --- | --- | --- | --- | --- |
+| Subdirectories of each directory (`subdirs`) | Every directory with a subdirectory: its link count is 2 plus these | At each commit, with the transaction's own subdirectory changes | None: a reader needs the count of any directory, and a cap would need a second way to count | About 50 bytes per directory that has one |
+| Order of a directory's names (`listings`) | Directories listed since the last commit, so a listing resumes without sorting the directory again | Each directory the commit touched is forgotten | 2^18, each listing charged one plus its names | About 20 MiB when full |
+
+A value computed from a snapshot is remembered only if no commit came in during the read, so a commit can never leave a
+stale value behind.
+
+The estimates are not measured. The storage process' peak memory on the metadata and small-file workloads is in the
+benchmark comparison.
+
+### Bytes held
+
+`inode.allocated` is the number of bytes the blocks of a file hold: the sum of the lengths of its `block` rows. It is a
+column of the image, so `stat` reads it without adding up the blocks. Each change of the blocks changes it in the same
+transaction: a write, a truncation, a hole, a copy, and each batch of an erasure. `flocon check` compares it with the
+sum of the lengths of the blocks, and reports a file where they differ.
 
 ## Deleted files
 
