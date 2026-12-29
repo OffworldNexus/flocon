@@ -29,6 +29,35 @@ contents:
     dst: /usr/share/doc/flocon/THIRD-PARTY-LICENSES.txt
     expand: true
     file_info: { mode: 0644 }
+  # The services of systemd (docs/service.md): the directory of the configuration files, and the units for the packages
+  # of systemd distributions. Alpine has no systemd, and gets no units. Nothing is enabled by the packages.
+  - dst: /etc/flocon
+    type: dir
+    file_info: { mode: 0755 }
+  - src: packaging/systemd/flocon-mount@.service
+    dst: /usr/lib/systemd/system/flocon-mount@.service
+    file_info: { mode: 0644 }
+    packager: deb
+  - src: packaging/systemd/flocon-mount@.service
+    dst: /usr/lib/systemd/system/flocon-mount@.service
+    file_info: { mode: 0644 }
+    packager: rpm
+  - src: packaging/systemd/flocon-mount@.service
+    dst: /usr/lib/systemd/system/flocon-mount@.service
+    file_info: { mode: 0644 }
+    packager: archlinux
+  - src: packaging/systemd/flocon-virtiofs@.service
+    dst: /usr/lib/systemd/system/flocon-virtiofs@.service
+    file_info: { mode: 0644 }
+    packager: deb
+  - src: packaging/systemd/flocon-virtiofs@.service
+    dst: /usr/lib/systemd/system/flocon-virtiofs@.service
+    file_info: { mode: 0644 }
+    packager: rpm
+  - src: packaging/systemd/flocon-virtiofs@.service
+    dst: /usr/lib/systemd/system/flocon-virtiofs@.service
+    file_info: { mode: 0644 }
+    packager: archlinux
 
 # fuse3 has fusermount3, which mounts for users who are not root. It is a dependency, not a recommendation: weak
 # dependencies are not installed everywhere (openSUSE containers, apt --no-install-recommends), and a package that

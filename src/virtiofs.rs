@@ -525,6 +525,18 @@ pub fn serve(store: Arc<Store>, socket: &Path, threads: usize) -> io::Result<()>
 /// once its store has been closed by its owner, and an error only when the image
 /// fails.
 pub fn serve_on(store: Arc<Store>, listener: UnixListener, threads: usize) -> io::Result<()> {
+    serve_on_ready(store, listener, threads, || {})
+}
+
+/// `serve_on`, which calls `ready` once the first device is set up and about to accept machines.
+/// A failure before that is a failed start, and `ready` is not called for it.
+pub fn serve_on_ready(
+    store: Arc<Store>,
+    listener: UnixListener,
+    threads: usize,
+    ready: impl FnOnce(),
+) -> io::Result<()> {
+    let mut ready = Some(ready);
     // Not `Listener::new`: that listener removes its path when it is dropped, and
     // the server returns an error at any time. By then the path may hold a file that
     // is not a socket, or another server's socket. A socket left by such an exit is
@@ -550,6 +562,9 @@ pub fn serve_on(store: Arc<Store>, listener: UnixListener, threads: usize) -> io
         let mut daemon = VhostUserDaemon::new("flocon".into(), Arc::new(device), memory)
             .map_err(|e| other(&e))?;
         info!("waiting for a virtual machine on {shown}");
+        if let Some(ready) = ready.take() {
+            ready();
+        }
         daemon.start(&mut listener).map_err(|e| other(&e))?;
         info!("a virtual machine is connected");
         match daemon.wait() {

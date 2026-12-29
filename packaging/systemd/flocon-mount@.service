@@ -1,0 +1,29 @@
+[Unit]
+Description=Flocon image %i, mounted
+Documentation=https://offworldnexus.github.io/flocon/service/
+
+[Service]
+# The process tells systemd when the filesystem is mounted: see `flocon mount`. It stays in the foreground, so the
+# journal has its messages.
+Type=notify
+# IMAGE, MOUNT_POINT and OPTIONS, written by the administrator. Without the file the unit does not start.
+EnvironmentFile=/etc/flocon/mount-%i.conf
+# OPTIONS is split on spaces, as on a command line, and is empty for the defaults.
+ExecStart=/usr/bin/flocon mount $OPTIONS ${IMAGE} ${MOUNT_POINT}
+# A stop is `flocon umount`, which waits until the image is complete. When the process has exited by itself, systemd sets
+# EXIT_CODE, and the mount is gone with it (unmounted by hand, or the process ended): then there is nothing to unmount,
+# and the stop ends. The unit shows the exit status of the process, so a process that failed is still a failed unit.
+# The mount point is not asked first: a store that stopped fails stat, which would end the stop with the image still open
+# and no message. A failed stop leaves the process serving the mount, or leaves the mount gone when the log could not be
+# folded, and the unit is failed with the reason in the journal. systemd does not run the stop of a failed unit again.
+ExecStop=/bin/sh -c 'test -n "$$EXIT_CODE" && exit 0; exec /usr/bin/flocon umount "$0"' ${MOUNT_POINT}
+# A start that takes longer than the default 90 seconds is waited for, up to ten minutes, and is not killed at 90 s.
+TimeoutStartSec=10min
+# No signal is sent to the process. Its signal handler unmounts lazily, and then writes go past the image, so systemd
+# must not send one, and must not kill it: a stop that is slow is waited for. systemd warns that KillMode=none is
+# deprecated, and it is the only setting that sends nothing and does not wait for the process of a failed stop.
+KillMode=none
+TimeoutStopSec=10min
+
+[Install]
+WantedBy=multi-user.target
