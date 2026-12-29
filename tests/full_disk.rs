@@ -5,6 +5,10 @@
 //! The disk is a tmpfs of 96 MiB, mounted in a private user and mount namespace
 //! (`unshare`), so that the shared disk of the machine never fills up.
 //!
+//! It also holds how a foreground mount of Flocon stops: a clean stop, a stop that
+//! cannot fold the log and names the `-wal` it keeps, and a second signal during the
+//! close, which gives one outcome line. Those mount, so they are here too.
+//!
 //! These tests are `#[ignore]`d, because they need a user namespace, a mount and
 //! `/dev/fuse`, which CI's unprivileged job does not get (and must not: the
 //! repository is public). `cargo test` lists them as ignored, with the reason.
@@ -15,9 +19,9 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::IntoRawFd;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -135,7 +139,16 @@ impl Mount {
     }
 
     fn start(&self) {
-        let out = flocon(&["mount", "--daemonize", path(&self.image), path(&self.mnt)]);
+        // A daemon needs a system log or a log file: the container has no journal.
+        let log = self.dir.join("flocon.log");
+        let out = flocon(&[
+            "--log-file",
+            path(&log),
+            "mount",
+            "--daemonize",
+            path(&self.image),
+            path(&self.mnt),
+        ]);
         report(&out);
         assert!(out.status.success(), "mount failed");
     }
@@ -1043,4 +1056,389 @@ fn copy_for_space_in_the_background_keeps_the_log() {
             assert!(out.status.success(), "the image is not consistent");
         },
     );
+}
+
+/// What a stop may take. A stop that cannot fold the log waits out the busy timeout of
+/// the store's connections twice, so it is slow, not stuck.
+const STOP_PATIENCE: Duration = Duration::from_secs(120);
+
+/// A foreground `flocon mount`, killed when dropped if it still runs.
+struct ForegroundMount(Child);
+
+impl Drop for ForegroundMount {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Whether `mnt` is a mount: it is on another device than its parent directory.
+fn is_mount_point(mnt: &Path, parent: &Path) -> bool {
+    mnt.metadata().unwrap().dev() != parent.metadata().unwrap().dev()
+}
+
+/// Mounts a new image in the foreground, and waits until the mount point is a mount.
+/// Returns the process, the mount point and the image.
+fn mount_in_foreground(dir: &Path) -> (ForegroundMount, PathBuf, PathBuf) {
+    let image = dir.join("image");
+    store::create(&image, 0o755, 0, 0).unwrap();
+    let mnt = dir.join("mnt");
+    fs::create_dir(&mnt).unwrap();
+    let child = Command::new(flocon_bin())
+        .arg("mount")
+        .arg(&image)
+        .arg(&mnt)
+        .env_remove("NO_COLOR")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut mounting = ForegroundMount(child);
+    let start = Instant::now();
+    while !is_mount_point(&mnt, dir) {
+        if let Some(status) = mounting.0.try_wait().unwrap() {
+            panic!("flocon mount stopped before it mounted: {status}");
+        }
+        assert!(
+            start.elapsed() < STOP_PATIENCE,
+            "{} did not mount",
+            mnt.display()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    (mounting, mnt, image)
+}
+
+/// Waits until the mount point is no longer a mount, while the process runs.
+fn wait_until_unmounted(mounting: &mut ForegroundMount, mnt: &Path, dir: &Path) {
+    let start = Instant::now();
+    while is_mount_point(mnt, dir) {
+        if let Some(status) = mounting.0.try_wait().unwrap() {
+            panic!("flocon mount stopped before it unmounted: {status}");
+        }
+        assert!(
+            start.elapsed() < STOP_PATIENCE,
+            "{} stayed mounted",
+            mnt.display()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Sends SIGTERM, the signal that asks a mount to stop.
+fn terminate(mounting: &ForegroundMount) {
+    unsafe { libc::kill(mounting.0.id() as libc::pid_t, libc::SIGTERM) };
+}
+
+/// Waits for the process to end, for at most `STOP_PATIENCE`. Returns its status and
+/// what it said on standard error.
+fn wait_for_stop(mounting: &mut ForegroundMount) -> (ExitStatus, String) {
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = mounting.0.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() > STOP_PATIENCE {
+            let _ = mounting.0.kill();
+            let _ = mounting.0.wait();
+            panic!("flocon mount did not stop within {STOP_PATIENCE:?}");
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let mut said = String::new();
+    if let Some(mut pipe) = mounting.0.stderr.take() {
+        use std::io::Read;
+        pipe.read_to_string(&mut said).unwrap();
+    }
+    (status, said)
+}
+
+/// The line that says how a stop ended. Exactly one line says it, it is the last line
+/// of what the process said, and the output has no colour codes.
+fn outcome_of_stop(said: &str) -> &str {
+    assert!(!said.contains('\u{1b}'), "colour codes in a stop: {said:?}");
+    let outcomes: Vec<&str> = said
+        .lines()
+        .filter(|l| l.contains("stopped cleanly") || l.contains("stop failed"))
+        .collect();
+    assert_eq!(
+        outcomes.len(),
+        1,
+        "a stop must say how it ended in one line: {said}"
+    );
+    let last = said.lines().last().unwrap_or_default();
+    assert_eq!(
+        last, outcomes[0],
+        "the line that says how the stop ended is not the last: {said}"
+    );
+    last
+}
+
+/// Leaves frames in the log of an image, and keeps a read open on them. While that read
+/// is open, a stop cannot fold the log into the image, as `Store::close` reports. The
+/// probe table is created and dropped again, so the schema is as it was.
+fn open_read_on_log(image: &Path) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open(image).unwrap();
+    conn.execute_batch("begin; create table probe (x); drop table probe; commit;")
+        .unwrap();
+    conn.execute_batch("begin; select count(*) from sqlite_master;")
+        .unwrap();
+    conn
+}
+
+/// A foreground mount stopped by SIGTERM ends with one line that says so.
+#[test]
+#[ignore = "needs /dev/fuse and the right to mount: run by tests/conformance/run"]
+fn a_clean_mount_stop_ends_with_one_line_that_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut mounting, _mnt, _image) = mount_in_foreground(dir.path());
+    terminate(&mounting);
+    let (status, said) = wait_for_stop(&mut mounting);
+    assert!(status.success(), "the stop was not clean: {said}");
+    let outcome = outcome_of_stop(&said);
+    assert!(outcome.contains("stopped cleanly"), "{said}");
+}
+
+/// A mount whose image cannot be closed fails its stop. The one line says why, and names
+/// the `-wal` that is kept beside the image, as the store resolves the image's name.
+#[test]
+#[ignore = "needs /dev/fuse and the right to mount: run by tests/conformance/run"]
+fn a_failed_mount_stop_ends_with_one_line_that_names_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut mounting, _mnt, image) = mount_in_foreground(dir.path());
+    let reader = open_read_on_log(&image);
+    terminate(&mounting);
+    let (status, said) = wait_for_stop(&mut mounting);
+    drop(reader);
+    assert!(!status.success(), "a failed stop exited cleanly: {said}");
+    let outcome = outcome_of_stop(&said);
+    let log = format!("{}-wal", image.canonicalize().unwrap().display());
+    assert!(
+        outcome.contains("stop failed") && outcome.contains("a reader still uses it"),
+        "{said}"
+    );
+    assert!(
+        outcome.contains(&format!("the log is kept at {log}")),
+        "the outcome does not name the kept log {log}: {said}"
+    );
+}
+
+/// A second signal while the first stop is closing the image gives one outcome line, not
+/// one for each signal: the second waits for the first stop's answer.
+#[test]
+#[ignore = "needs /dev/fuse and the right to mount: run by tests/conformance/run"]
+fn a_second_signal_during_the_close_gives_one_outcome_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut mounting, mnt, image) = mount_in_foreground(dir.path());
+    let reader = open_read_on_log(&image);
+    terminate(&mounting);
+    wait_until_unmounted(&mut mounting, &mnt, dir.path());
+    // The close waits for the reader, and the second signal arrives during that wait.
+    thread::sleep(Duration::from_millis(500));
+    terminate(&mounting);
+    let (status, said) = wait_for_stop(&mut mounting);
+    drop(reader);
+    assert!(!status.success(), "a failed stop exited cleanly: {said}");
+    // The second signal must not close the image itself: it waits for the first stop.
+    assert!(
+        !said.contains("stopping without waiting"),
+        "the second signal closed the image: {said}"
+    );
+    let outcome = outcome_of_stop(&said);
+    let log = format!("{}-wal", image.canonicalize().unwrap().display());
+    assert!(
+        outcome.contains("stop failed") && outcome.contains("a reader still uses it"),
+        "{said}"
+    );
+    assert!(
+        outcome.contains(&format!("the log is kept at {log}")),
+        "the outcome does not name the kept log {log}: {said}"
+    );
+}
+
+/// Unmounts a mount point from outside, as an operator does, while the daemon serves it.
+fn unmount(mnt: &Path) {
+    let c = std::ffi::CString::new(mnt.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::umount2(c.as_ptr(), 0) }, 0, "umount failed");
+}
+
+/// Waits until the file holds `needle`, for at most `STOP_PATIENCE`, and returns its text.
+fn wait_for_text(path: &Path, needle: &str) -> String {
+    let start = Instant::now();
+    loop {
+        let text = fs::read_to_string(path).unwrap_or_default();
+        if text.contains(needle) {
+            return text;
+        }
+        assert!(
+            start.elapsed() < STOP_PATIENCE,
+            "{} never said {needle:?}: {text}",
+            path.display()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The fields of one datagram of the journal's native protocol. A value that is not a
+/// single line is sent as its length and its bytes.
+fn journal_fields(datagram: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let mut fields = Vec::new();
+    let mut at = 0;
+    while at < datagram.len() {
+        let end = datagram[at..].iter().position(|&b| b == b'\n').unwrap() + at;
+        let line = &datagram[at..end];
+        if let Some(eq) = line.iter().position(|&b| b == b'=') {
+            fields.push((
+                String::from_utf8_lossy(&line[..eq]).into_owned(),
+                line[eq + 1..].to_vec(),
+            ));
+            at = end + 1;
+        } else {
+            let len_bytes: [u8; 8] = datagram[end + 1..end + 9].try_into().unwrap();
+            let len = u64::from_le_bytes(len_bytes) as usize;
+            let value = datagram[end + 9..end + 9 + len].to_vec();
+            fields.push((String::from_utf8_lossy(line).into_owned(), value));
+            at = end + 9 + len + 1;
+        }
+    }
+    fields
+}
+
+/// A daemonized mount whose stop fails writes the failure to the file of `--log-file`,
+/// which is where its messages go when there is no system log.
+#[test]
+#[ignore = "needs /dev/fuse and the right to mount: run by tests/conformance/run"]
+fn a_failed_stop_of_a_daemonized_mount_is_in_the_log_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("image");
+    store::create(&image, 0o755, 0, 0).unwrap();
+    let mnt = dir.path().join("mnt");
+    fs::create_dir(&mnt).unwrap();
+    let log = dir.path().join("flocon.log");
+    let started = Command::new(flocon_bin())
+        .env("FLOCON_JOURNAL_SOCKET", "/nonexistent/journal")
+        .env("FLOCON_SYSLOG_SOCKET", "/nonexistent/syslog")
+        .arg("--log-file")
+        .arg(&log)
+        .args(["mount", "--daemonize"])
+        .arg(&image)
+        .arg(&mnt)
+        .output()
+        .unwrap();
+    report(&started);
+    assert!(started.status.success(), "the daemon did not start");
+    let reader = open_read_on_log(&image);
+    unmount(&mnt);
+    let text = wait_for_text(&log, "stop failed");
+    drop(reader);
+    let log_wal = format!("{}-wal", image.canonicalize().unwrap().display());
+    assert!(text.contains("a reader still uses it"), "{text}");
+    assert!(
+        text.contains(&format!("the log is kept at {log_wal}")),
+        "{text}"
+    );
+}
+
+/// The same failed stop, sent to the journal, is an error there: its priority is that of
+/// an error (3), not that of an informational message (6).
+#[test]
+#[ignore = "needs /dev/fuse and the right to mount: run by tests/conformance/run"]
+fn a_failed_stop_of_a_daemonized_mount_is_an_error_in_the_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("image");
+    store::create(&image, 0o755, 0, 0).unwrap();
+    let mnt = dir.path().join("mnt");
+    fs::create_dir(&mnt).unwrap();
+    let journal_path = dir.path().join("journal");
+    let journal = std::os::unix::net::UnixDatagram::bind(&journal_path).unwrap();
+    journal.set_read_timeout(Some(STOP_PATIENCE)).unwrap();
+    let started = Command::new(flocon_bin())
+        .env("FLOCON_JOURNAL_SOCKET", &journal_path)
+        .env("FLOCON_SYSLOG_SOCKET", "/nonexistent/syslog")
+        .args(["mount", "--daemonize"])
+        .arg(&image)
+        .arg(&mnt)
+        .output()
+        .unwrap();
+    report(&started);
+    assert!(started.status.success(), "the daemon did not start");
+    let reader = open_read_on_log(&image);
+    unmount(&mnt);
+    let mut buf = vec![0u8; 1 << 20];
+    let failure = loop {
+        let n = journal
+            .recv(&mut buf)
+            .expect("the journal got no failed stop");
+        let fields = journal_fields(&buf[..n]);
+        let message = fields
+            .iter()
+            .find(|(k, _)| k == "MESSAGE")
+            .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+            .unwrap_or_default();
+        if message.contains("stop failed") {
+            break fields;
+        }
+    };
+    drop(reader);
+    let priority = failure
+        .iter()
+        .find(|(k, _)| k == "PRIORITY")
+        .map(|(_, v)| v.clone());
+    assert_eq!(
+        priority.as_deref(),
+        Some(&b"3"[..]),
+        "not an error priority"
+    );
+    assert!(
+        failure
+            .iter()
+            .any(|(k, v)| k == "SYSLOG_IDENTIFIER" && v == b"flocon"),
+        "not named flocon"
+    );
+}
+
+/// The next datagram that holds `needle`, from a fake system log, for at most `STOP_PATIENCE`.
+fn datagram_with(socket: &std::os::unix::net::UnixDatagram, needle: &str) -> String {
+    socket.set_read_timeout(Some(STOP_PATIENCE)).unwrap();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = socket
+            .recv(&mut buf)
+            .unwrap_or_else(|e| panic!("no datagram holds {needle:?}: {e}"));
+        let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+        if text.contains(needle) {
+            return text;
+        }
+    }
+}
+
+/// A system log that restarts is a new socket at the same path. The daemon's connection to the
+/// old one is dead, so its stop line must be sent again on a new connection, or it is lost.
+#[test]
+#[ignore = "needs /dev/fuse and the right to mount: run by tests/conformance/run"]
+fn a_restarted_system_log_still_gets_the_stop_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("image");
+    store::create(&image, 0o755, 0, 0).unwrap();
+    let mnt = dir.path().join("mnt");
+    fs::create_dir(&mnt).unwrap();
+    let syslog_path = dir.path().join("syslog");
+    let first = std::os::unix::net::UnixDatagram::bind(&syslog_path).unwrap();
+    let started = Command::new(flocon_bin())
+        .env("FLOCON_JOURNAL_SOCKET", "/nonexistent/journal")
+        .env("FLOCON_SYSLOG_SOCKET", &syslog_path)
+        .args(["mount", "--daemonize"])
+        .arg(&image)
+        .arg(&mnt)
+        .output()
+        .unwrap();
+    report(&started);
+    assert!(started.status.success(), "the daemon did not start");
+    drop(first);
+    fs::remove_file(&syslog_path).unwrap();
+    let second = std::os::unix::net::UnixDatagram::bind(&syslog_path).unwrap();
+    unmount(&mnt);
+    let text = datagram_with(&second, "stopped cleanly");
+    assert!(text.starts_with("<30>flocon["), "{text}");
 }

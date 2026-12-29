@@ -1,10 +1,11 @@
 # Troubleshooting
 
-Flocon writes its messages to standard error, after the time and the level, as in
-`2026-01-01T12:00:00.000000Z ERROR disk.flocon is already in use`. This page leaves the time and the level out. `IMAGE`
-and `MOUNT_POINT` stand for your paths.
+Flocon writes each message after the time and the level, as in `2026-01-01T12:00:00.000000Z ERROR disk.flocon is already in
+use`. This page leaves the time and the level out. `IMAGE` and `MOUNT_POINT` stand for your paths. Where the messages go
+depends on how Flocon runs: see [where messages go](reference.md#where-messages-go).
 
-With `--daemonize`, what happens after the mount is not written anywhere. To see it, mount without that option.
+With `--daemonize`, the messages after the mount go to the system log: `journalctl SYSLOG_IDENTIFIER=flocon`, with
+`-p err` for errors alone. With `--log-file`, they are also in that file.
 
 ## Mounting fails
 
@@ -165,7 +166,7 @@ nothing. Data written since the last successful `fsync` may be lost, and only wr
 `fsync` may succeed although the data was dropped. What an `fsync` returned success for is kept.
 
 If another program fills the disk past those 64 MiB, Flocon may stop, and prints `the filesystem stops after an error on
-IMAGE: ...` (not seen with `--daemonize`). From then on every operation, reads and deletions included, fails with
+IMAGE: ...` (with `--daemonize`, it is in the system log, as an error). From then on every operation, reads and deletions included, fails with
 `No space left on device`. Free space on the host, then restart Flocon: unmount and mount again, or stop
 `flocon virtiofs` and start it again.
 

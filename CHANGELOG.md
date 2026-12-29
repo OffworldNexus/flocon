@@ -15,6 +15,11 @@
   metadata workload fell from 14.8 s to 6.2 s, and rename, link and unlink ran 1.4 to 1.7 times faster. A cold
   `git status` on a source tree went from 0.82 s to 0.28 s. Small-file reads and deletes, and the memory of the metadata
   workload, stay slower than before the owner's model.
+- **Image format 3:** images of the previous format, such as those of 0.2.0, are refused. There is no migration.
+- **Logging:** messages go to standard error in a terminal, to the journal (or to syslog where there is no journal) with
+  their priority under systemd and with `--daemonize`, and to the file of the global `--log-file PATH` option in any
+  mode. `flocon mount --daemonize` now refuses to start when there is no journal and no syslog, unless `--log-file` is given:
+  before, its messages were lost. A panic is logged as an error too. See [where messages go](docs/reference.md#where-messages-go).
 
 ## 0.2.0 (2026-12-28)
 

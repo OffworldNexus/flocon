@@ -242,6 +242,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tracing",
+ "tracing-log",
  "tracing-subscriber",
  "vhost",
  "vhost-user-backend",
