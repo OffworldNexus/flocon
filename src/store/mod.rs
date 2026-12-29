@@ -287,6 +287,9 @@ pub struct Store {
     wal_pages: Arc<AtomicI32>,
     /// What can still be written before asking the host again for its free space.
     space: AtomicI64,
+    /// The rows of the table `inode`, as the writer sees them. Changed under the writer
+    /// lock, with each insert and each erasure, so that `statfs` need not count the table.
+    files: AtomicI64,
     /// The errno of the error that stopped the store, 0 while it runs. Every
     /// operation then fails with it.
     failed: AtomicI32,
@@ -432,6 +435,7 @@ impl Store {
             counter.store(pages, Ordering::Relaxed);
             Ok(())
         }))?;
+        let files: i64 = conn.query_row("select count(*) from inode", [], |r| r.get(0))?;
         // A file without a name is erased: the root has none, and is never one. A
         // directory that still holds names is not: they would go with it, and the
         // names of its files with them. Such an image is damaged, and `check` says so.
@@ -502,6 +506,7 @@ impl Store {
             synced: Mutex::new(0),
             wal_pages,
             space: AtomicI64::new(0),
+            files: AtomicI64::new(files),
             failed: AtomicI32::new(0),
             signals: Mutex::new(Signals {
                 reap: orphans,
@@ -976,11 +981,10 @@ impl Store {
     /// numbers below it are not given again, and count as neither.
     pub fn inodes(&self) -> Result<(u64, u64)> {
         let w = self.writer()?;
-        let (used, highest) = w.conn.query_row(
-            "select count(*), coalesce(max(id), 0) from inode",
-            [],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
-        )?;
+        let highest: i64 = w
+            .conn
+            .query_row("select coalesce(max(id), 0) from inode", [], |r| r.get(0))?;
+        let used = self.files.load(Ordering::Relaxed);
         Ok((used as u64, (i64::MAX - highest) as u64))
     }
 

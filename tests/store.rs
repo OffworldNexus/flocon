@@ -1616,3 +1616,59 @@ fn a_damaged_allocation_does_not_stop_the_erasure_of_its_file() {
     store.unlink(ROOT, b"g").unwrap();
     close(&image, &store);
 }
+
+/// The rows of the table `inode`, counted by another connection, as the image holds them.
+fn rows(image: &Image) -> u64 {
+    let conn = rusqlite::Connection::open(&image.path).unwrap();
+    conn.query_row("select count(*) from inode", [], |r| r.get::<_, i64>(0))
+        .unwrap() as u64
+}
+
+/// The files `df -i` counts as in use, from `statfs`.
+fn in_use(store: &Arc<Store>) -> u64 {
+    let st = Fuse(store.clone())
+        .statfs(&Context::default(), ROOT)
+        .unwrap();
+    st.f_files - st.f_ffree
+}
+
+/// The count behind `df -i` is kept in memory, not counted in the table at each `statfs`.
+/// It must follow the table: a create that is refused leaves it alone, a file deleted while
+/// it is held stays counted, and the erasure after the next open takes it away.
+#[test]
+fn the_count_of_files_follows_the_table() {
+    let image = image();
+    let store = open(&image);
+    store.create(ROOT, b"a", &file(0o644)).unwrap();
+    store.create(ROOT, b"b", &file(0o644)).unwrap();
+    store.sync().unwrap();
+    assert_eq!((in_use(&store), rows(&image)), (3, 3));
+    assert_eq!(errno(store.create(ROOT, b"a", &file(0o644))), libc::EEXIST);
+    store.sync().unwrap();
+    assert_eq!((in_use(&store), rows(&image)), (3, 3));
+    store.close().unwrap();
+    drop(store);
+
+    let store = open(&image);
+    assert_eq!((in_use(&store), rows(&image)), (3, 3), "after a restart");
+    let fuse = Fuse(store.clone());
+    let held = fuse.lookup(&Context::default(), ROOT, c"a").unwrap().inode;
+    store.unlink(ROOT, b"a").unwrap();
+    store.sync().unwrap();
+    assert_eq!((in_use(&store), rows(&image)), (3, 3), "held: still there");
+    drop(fuse);
+    store.close().unwrap();
+    drop(store);
+
+    let store = open(&image);
+    eventually("the file deleted while held is erased", || {
+        !store.exists(held).unwrap()
+    });
+    store.sync().unwrap();
+    assert_eq!(
+        (in_use(&store), rows(&image)),
+        (2, 2),
+        "erased after the open"
+    );
+    close(&image, &store);
+}
