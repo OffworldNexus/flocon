@@ -866,6 +866,11 @@ fn a_machine_that_leaves_after_the_close_is_not_an_error() {
 
 /// Log rotation is truncation: `SIGHUP` means stop, so the log is cut back in place. The
 /// messages that come after it are written at its new end, with no gap.
+///
+/// The test waits for the start message, and does not connect to the socket to wait for
+/// the server. A machine that connects and leaves makes the server log "waiting" a second
+/// time, a few milliseconds after the first; that second message could come after the
+/// truncation and be kept in the log.
 #[test]
 fn a_log_file_truncated_while_serving_gets_the_next_messages_at_its_end() {
     let scratch = scratch();
@@ -888,9 +893,12 @@ fn a_log_file_truncated_while_serving_gets_the_next_messages_at_its_end() {
             .unwrap()
     };
     let mut serving = Serving(child);
-    wait_until_serving(&mut serving, &socket);
+    // The start message is logged once the socket is bound and listening.
     let start = Instant::now();
     while !fs::read_to_string(&log).is_ok_and(|t| t.contains("waiting for a virtual machine")) {
+        if let Some(status) = serving.0.try_wait().unwrap() {
+            panic!("flocon virtiofs stopped before it served: {status}");
+        }
         assert!(
             start.elapsed() < PATIENCE,
             "the log file has no start message"
