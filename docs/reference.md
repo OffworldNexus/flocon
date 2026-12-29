@@ -7,11 +7,34 @@ options.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--log-level` | `info` | How much to say: `trace`, `debug`, `info`, `warn` or `error`. Messages go to standard error, in colour only when that is a terminal. Works before or after the command name. |
+| `--log-level` | `info` | How much to say: `trace`, `debug`, `info`, `warn` or `error`. Where the messages go is in [where messages go](#where-messages-go). Works before or after the command name. |
+| `--log-file` | off | Also append the messages to this file, in any mode. Truncating the file rotates it. A file that cannot be opened stops the command. Works before or after the command name. |
 | `-h`, `--help` | | Print help. `flocon --help` lists the commands. `flocon <command> --help`, or `flocon help <command>`, gives a command's options. |
 | `-V`, `--version` | | Print the version. Only before the command name: `flocon --version`. After it, the command line is wrong. |
 
 Exit status: `0` on success, `1` when the command fails, `2` when the command line is wrong, such as an option out of range.
+
+## Where messages go
+
+Every message goes to each destination of its process. A line has the time, the level and the text. `error` means that
+someone must act, `warn` that something is degraded, `info` covers starts, stops and machines connecting, and `debug` the
+internals. Nothing is written per request at `info`.
+
+| How it runs | Destination |
+| --- | --- |
+| In a terminal | standard error, in colour unless `NO_COLOR` is set |
+| Under systemd, as a service | the journal, with each message's priority: `journalctl SYSLOG_IDENTIFIER=flocon`, and `journalctl SYSLOG_IDENTIFIER=flocon -p err` for errors alone |
+| `--daemonize` | the journal, or else syslog, under the tag `flocon`. Standard error stays open until the mount is ready, so a start that fails is shown there |
+| `--log-file PATH`, in any mode | that file, appended to. In a terminal it also goes to standard error. With `--daemonize` it goes to the system log too |
+
+- A daemon with no system log, which is neither the journal nor syslog, does not start unless `--log-file` is given. It
+  says so on standard error, before it goes to the background, so that its messages have a home.
+- A log file that cannot be opened stops the command before anything else, and the message names the file.
+- A destination that fails, such as a log file whose disk is full, is dropped. Its failure is written to the others as an
+  error: `cannot write to the log file PATH: ...; its messages are not written from now on`. A message that has no
+  destination left is not written. Keep a terminal, a system log or a log file where you can read the messages.
+- To rotate a log file, truncate it in place, for example with `truncate -s 0 PATH`. Flocon does not reopen files, and it
+  keeps writing to a file that was moved away, so moving it is no rotation.
 
 ## mkfs
 
@@ -45,13 +68,13 @@ To stop it:
   the files. A second signal stops at once: the image is closed, and programs that still use the files get errors.
 - If the unmount fails, the filesystem stays mounted and the command goes on.
 
-In the foreground, the last message on standard error says how it ended: `stopped cleanly`, or `stop failed` with the reason. A stop that fails keeps the image's changes in `IMAGE-wal`, beside the file the image's name leads to, and the message names that file.
+The last message says how it ended, in every mode: `stopped cleanly`, or `stop failed` with the reason. A stop that fails keeps the image's changes in `IMAGE-wal`, beside the file the image's name leads to, and the message names that file. With `--daemonize`, read the message in the system log: `journalctl SYSLOG_IDENTIFIER=flocon -p err` shows a failed stop.
 
 | Argument or option | Default | Meaning |
 | --- | --- | --- |
 | `<IMAGE>` | | The image to mount. It must exist, and no other Flocon process may use it. |
 | `<MOUNT_POINT>` | | An existing directory. |
-| `--daemonize` | off | Return once the filesystem is mounted, and serve it in the background. Errors before the mount are shown, and the command exits with `1`. Once the mount is ready, the background process writes nothing to the terminal, so later messages, such as the unmount, are lost. |
+| `--daemonize` | off | Return once the filesystem is mounted, and serve it in the background. Errors before the mount are shown, and the command exits with `1`. Once the mount is ready, the background process writes to the system log, not to the terminal: see [where messages go](#where-messages-go). It refuses to start when there is no system log and no `--log-file`. |
 | `--cache` | `48` | Memory for the database pages of the image, in MiB. Values below `4` count as `4`. Half of it is for writes, and half for reads. |
 | `--threads` | `4` | Requests handled at the same time, from `1` to `64`. It also sets the number of connections that read the image. |
 
@@ -74,9 +97,11 @@ replaced. A socket that another process listens on is refused, and so is anythin
 image itself. It is left as it is, and the command stops with an error. Put the socket in a directory that only you can
 write to, such as `/run/user/$UID`.
 
-A signal (`SIGINT`, `SIGTERM` or `SIGHUP`) stops Flocon, and it removes the socket when it stops. It removes only the socket
-it made: when another process has bound `SOCKET` since, that socket is left as it is. The last message says how the stop
-ended: `stopped cleanly`, or `stop failed` with the reason, the `IMAGE-wal` file that keeps the changes (beside the file the image's name leads to), and the socket left in place.
+A signal (`SIGINT`, `SIGTERM` or `SIGHUP`) stops Flocon. It removes the socket only after a clean stop, once the image is closed.
+It removes only the socket it made: when another process has bound `SOCKET` since, that socket is left as it is. After a
+failed stop the socket stays where it is, and the last message says so, with the reason and the `IMAGE-wal` file that keeps
+the changes (beside the file the image's name leads to). The next `flocon virtiofs` on that path replaces the socket, as it
+replaces any socket that no program listens on.
 
 Flocon takes a lock on the path with a file beside the socket, `SOCKET.lock`. It creates that file with mode `0600`, never
 removes it, and does not follow a link at its name. Two Flocon processes on one `SOCKET` take turns on this lock. If another

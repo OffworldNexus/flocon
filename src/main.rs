@@ -1,5 +1,7 @@
+mod logging;
+
 use std::fmt;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::FromRawFd;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -23,6 +25,10 @@ struct Cli {
     /// How much to say
     #[arg(long, value_enum, default_value_t = LogLevel::Info, global = true)]
     log_level: LogLevel,
+
+    /// Also append the messages to this file. Truncating it rotates it: it is opened for appending
+    #[arg(long, global = true, value_name = "PATH")]
+    log_file: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -247,6 +253,7 @@ fn mount(image: &Path, mount_point: &Path, background: bool, tuning: &Tuning) ->
     if background {
         foreground.ready();
         leave_terminal();
+        logging::background();
     }
     let stopping = AtomicBool::new(false);
     let (detacher, stop, image_store) = (mount.clone(), stopping, store.clone());
@@ -345,16 +352,21 @@ fn main() -> ExitCode {
         LogLevel::Warn => Level::WARN,
         LogLevel::Error => Level::ERROR,
     };
-    tracing_subscriber::fmt()
-        .with_max_level(level)
-        .with_target(false)
-        // Colour codes are for a terminal, and none when NO_COLOR asks for it, as the
-        // subscriber's own default says. A file or a pipe gets plain text.
-        .with_ansi(
-            io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty()),
-        )
-        .with_writer(io::stderr)
-        .init();
+    if let Err(e) = logging::install(level) {
+        eprintln!("flocon: cannot log: {e}");
+        return ExitCode::FAILURE;
+    }
+    let daemon = matches!(
+        cli.command,
+        Command::Mount {
+            daemonize: true,
+            ..
+        }
+    );
+    if let Err(e) = logging::configure(daemon, cli.log_file.as_deref()) {
+        error!("{e}");
+        return ExitCode::FAILURE;
+    }
     let result = match &cli.command {
         Command::Mkfs {
             image,

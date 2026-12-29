@@ -139,7 +139,16 @@ impl Mount {
     }
 
     fn start(&self) {
-        let out = flocon(&["mount", "--daemonize", path(&self.image), path(&self.mnt)]);
+        // A daemon needs a system log or a log file: the container has no journal.
+        let log = self.dir.join("flocon.log");
+        let out = flocon(&[
+            "--log-file",
+            path(&log),
+            "mount",
+            "--daemonize",
+            path(&self.image),
+            path(&self.mnt),
+        ]);
         report(&out);
         assert!(out.status.success(), "mount failed");
     }
@@ -1245,5 +1254,146 @@ fn a_second_signal_during_the_close_gives_one_outcome_line() {
     assert!(
         outcome.contains(&format!("the log is kept at {log}")),
         "the outcome does not name the kept log {log}: {said}"
+    );
+}
+
+/// Unmounts a mount point from outside, as an operator does, while the daemon serves it.
+fn unmount(mnt: &Path) {
+    let c = std::ffi::CString::new(mnt.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::umount2(c.as_ptr(), 0) }, 0, "umount failed");
+}
+
+/// Waits until the file holds `needle`, for at most `STOP_PATIENCE`, and returns its text.
+fn wait_for_text(path: &Path, needle: &str) -> String {
+    let start = Instant::now();
+    loop {
+        let text = fs::read_to_string(path).unwrap_or_default();
+        if text.contains(needle) {
+            return text;
+        }
+        assert!(
+            start.elapsed() < STOP_PATIENCE,
+            "{} never said {needle:?}: {text}",
+            path.display()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The fields of one datagram of the journal's native protocol. A value that is not a
+/// single line is sent as its length and its bytes.
+fn journal_fields(datagram: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let mut fields = Vec::new();
+    let mut at = 0;
+    while at < datagram.len() {
+        let end = datagram[at..].iter().position(|&b| b == b'\n').unwrap() + at;
+        let line = &datagram[at..end];
+        if let Some(eq) = line.iter().position(|&b| b == b'=') {
+            fields.push((
+                String::from_utf8_lossy(&line[..eq]).into_owned(),
+                line[eq + 1..].to_vec(),
+            ));
+            at = end + 1;
+        } else {
+            let len_bytes: [u8; 8] = datagram[end + 1..end + 9].try_into().unwrap();
+            let len = u64::from_le_bytes(len_bytes) as usize;
+            let value = datagram[end + 9..end + 9 + len].to_vec();
+            fields.push((String::from_utf8_lossy(line).into_owned(), value));
+            at = end + 9 + len + 1;
+        }
+    }
+    fields
+}
+
+/// A daemonized mount whose stop fails writes the failure to the file of `--log-file`,
+/// which is where its messages go when there is no system log.
+#[test]
+#[ignore = "needs /dev/fuse and the right to mount: run by tests/conformance/run"]
+fn a_failed_stop_of_a_daemonized_mount_is_in_the_log_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("image");
+    store::create(&image, 0o755, 0, 0).unwrap();
+    let mnt = dir.path().join("mnt");
+    fs::create_dir(&mnt).unwrap();
+    let log = dir.path().join("flocon.log");
+    let started = Command::new(flocon_bin())
+        .env("FLOCON_JOURNAL_SOCKET", "/nonexistent/journal")
+        .env("FLOCON_SYSLOG_SOCKET", "/nonexistent/syslog")
+        .arg("--log-file")
+        .arg(&log)
+        .args(["mount", "--daemonize"])
+        .arg(&image)
+        .arg(&mnt)
+        .output()
+        .unwrap();
+    report(&started);
+    assert!(started.status.success(), "the daemon did not start");
+    let reader = open_read_on_log(&image);
+    unmount(&mnt);
+    let text = wait_for_text(&log, "stop failed");
+    drop(reader);
+    let log_wal = format!("{}-wal", image.canonicalize().unwrap().display());
+    assert!(text.contains("a reader still uses it"), "{text}");
+    assert!(
+        text.contains(&format!("the log is kept at {log_wal}")),
+        "{text}"
+    );
+}
+
+/// The same failed stop, sent to the journal, is an error there: its priority is that of
+/// an error (3), not that of an informational message (6).
+#[test]
+#[ignore = "needs /dev/fuse and the right to mount: run by tests/conformance/run"]
+fn a_failed_stop_of_a_daemonized_mount_is_an_error_in_the_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("image");
+    store::create(&image, 0o755, 0, 0).unwrap();
+    let mnt = dir.path().join("mnt");
+    fs::create_dir(&mnt).unwrap();
+    let journal_path = dir.path().join("journal");
+    let journal = std::os::unix::net::UnixDatagram::bind(&journal_path).unwrap();
+    journal.set_read_timeout(Some(STOP_PATIENCE)).unwrap();
+    let started = Command::new(flocon_bin())
+        .env("FLOCON_JOURNAL_SOCKET", &journal_path)
+        .env("FLOCON_SYSLOG_SOCKET", "/nonexistent/syslog")
+        .args(["mount", "--daemonize"])
+        .arg(&image)
+        .arg(&mnt)
+        .output()
+        .unwrap();
+    report(&started);
+    assert!(started.status.success(), "the daemon did not start");
+    let reader = open_read_on_log(&image);
+    unmount(&mnt);
+    let mut buf = vec![0u8; 1 << 20];
+    let failure = loop {
+        let n = journal
+            .recv(&mut buf)
+            .expect("the journal got no failed stop");
+        let fields = journal_fields(&buf[..n]);
+        let message = fields
+            .iter()
+            .find(|(k, _)| k == "MESSAGE")
+            .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+            .unwrap_or_default();
+        if message.contains("stop failed") {
+            break fields;
+        }
+    };
+    drop(reader);
+    let priority = failure
+        .iter()
+        .find(|(k, _)| k == "PRIORITY")
+        .map(|(_, v)| v.clone());
+    assert_eq!(
+        priority.as_deref(),
+        Some(&b"3"[..]),
+        "not an error priority"
+    );
+    assert!(
+        failure
+            .iter()
+            .any(|(k, v)| k == "SYSLOG_IDENTIFIER" && v == b"flocon"),
+        "not named flocon"
     );
 }

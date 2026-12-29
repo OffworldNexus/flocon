@@ -828,3 +828,49 @@ fn a_machine_that_leaves_after_the_close_is_not_an_error() {
         Vec::<String>::new()
     );
 }
+
+/// Log rotation is truncation: `SIGHUP` means stop, so the log is cut back in place. The
+/// messages that come after it are written at its new end, with no gap.
+#[test]
+fn a_log_file_truncated_while_serving_gets_the_next_messages_at_its_end() {
+    let scratch = scratch();
+    let image = image_in(scratch.path());
+    let socket = scratch.path().join("flocon.sock");
+    let log = scratch.path().join("flocon.log");
+    let child = {
+        let _forking = forking();
+        Command::new(FLOCON)
+            .arg("--log-file")
+            .arg(&log)
+            .arg("virtiofs")
+            .arg(&image)
+            .arg(&socket)
+            .env_remove("NO_COLOR")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut serving = Serving(child);
+    wait_until_serving(&mut serving, &socket);
+    let start = Instant::now();
+    while !fs::read_to_string(&log).is_ok_and(|t| t.contains("waiting for a virtual machine")) {
+        assert!(
+            start.elapsed() < PATIENCE,
+            "the log file has no start message"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    fs::File::create(&log).unwrap();
+    let (status, said) = stop_and_read(&mut serving);
+    assert!(status.success(), "the stop was not clean: {said}");
+    let kept = fs::read(&log).unwrap();
+    assert!(!kept.contains(&0), "a gap of zeros before the new messages");
+    let kept = String::from_utf8(kept).unwrap();
+    assert!(kept.contains("stopped cleanly"), "{kept}");
+    assert!(
+        !kept.contains("waiting for"),
+        "the truncated message came back: {kept}"
+    );
+}

@@ -4,7 +4,7 @@ set -u
 image=/scratch/image mnt=/mnt/flocon failures=0
 mkdir -p $mnt
 
-start() { flocon --log-level warn mount --daemonize $image $mnt || exit 1; }
+start() { flocon --log-level warn --log-file /scratch/flocon.log mount --daemonize $image $mnt || exit 1; }
 stop() {
     umount $mnt || { failures=$((failures + 1)); echo "FAIL: umount"; umount -l $mnt; }
     while pidof flocon >/dev/null; do sleep 0.1; done
