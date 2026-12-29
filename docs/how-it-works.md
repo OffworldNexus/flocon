@@ -86,7 +86,10 @@ The memory figures are estimates: they are not measured.
 column of the image, so `stat` reads it without adding up the blocks. Each change of the blocks changes it in the same
 transaction: a write, a truncation, a hole, a copy, and each batch of an erasure. `flocon check` compares it with the
 sum of the lengths of the blocks, and reports a file where they differ. A change that would make the column negative
-is damage: the store stops after it, as after an error of the database, and the change is not committed.
+is damage: the store stops after it, as after an error of the database, and the change is not committed. An erasure is
+the exception: its file's row goes away with the file, so the column saturates at zero and the erasure never stops the
+store. A stop also drops the uncommitted changes, up to a second of them and up to 12 MiB, as after any stop that
+leaves nothing to trust.
 
 ## Deleted files
 

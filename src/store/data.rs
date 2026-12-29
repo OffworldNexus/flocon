@@ -308,7 +308,11 @@ pub(super) fn erase(conn: &Connection, ino: Ino, limit: i64) -> Result<usize> {
         (erased, bytes)
     };
     if bytes != 0 {
-        add_allocated(conn, ino, -bytes)?;
+        // The row goes away with its file, once its last block is erased. A damaged
+        // value must not stop the erasure: the file would be queued again at every
+        // start, and the store would stop at every mount. So it saturates at zero.
+        conn.prepare_cached("update inode set allocated = max(allocated - ?, 0) where id = ?")?
+            .execute(params![bytes, ino as i64])?;
     }
     Ok(erased)
 }

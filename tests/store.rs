@@ -1532,3 +1532,42 @@ fn a_damaged_allocation_stops_the_store_with_an_error() {
         );
     }
 }
+
+/// Erasing a file whose row is damaged must not fail. The row goes away with the
+/// file: a failed erasure would be queued again at every start, and the store would
+/// stop at every mount. The store keeps working, and the image checks clean once the
+/// file is gone.
+#[test]
+fn a_damaged_allocation_does_not_stop_the_erasure_of_its_file() {
+    let chunk = store::CHUNK;
+    let image = image();
+    let store = open(&image);
+    let ino = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
+    store
+        .write_file(ino, 0, &vec![1; 3 * chunk], false)
+        .unwrap();
+    close(&image, &store);
+
+    let conn = rusqlite::Connection::open(&image.path).unwrap();
+    conn.execute(
+        "update inode set allocated = 0 where id = ?",
+        params![ino as i64],
+    )
+    .unwrap();
+    drop(conn);
+
+    let store = open(&image);
+    store.unlink(ROOT, b"f").unwrap();
+    store.sync().unwrap();
+    eventually("the unlinked damaged file is erased", || {
+        !store.exists(ino).unwrap()
+    });
+    let g = store.create(ROOT, b"g", &file(0o644)).unwrap().ino;
+    store.write_file(g, 0, &[3; 100], false).unwrap();
+    close(&image, &store);
+
+    let store = open(&image);
+    assert_eq!(store.getattr(g).unwrap().size, 100);
+    store.unlink(ROOT, b"g").unwrap();
+    close(&image, &store);
+}
