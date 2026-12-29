@@ -59,7 +59,7 @@ enum Command {
     },
     /// Unmount a mount of Flocon, and wait until its image is complete and alone
     ///
-    /// Returns 0 once the log is folded into the image and no process holds it: only then
+    /// Returns 0 once no log is left beside the image and no process holds it: only then
     /// is the image safe to copy. Otherwise it fails and says why, and names the log to keep.
     Umount { mount_point: PathBuf },
     /// Serve an image to virtual machines, over virtio-fs

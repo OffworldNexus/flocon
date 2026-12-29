@@ -100,7 +100,7 @@ they cannot tell you that. Any user who mounted can run it, with or without `--d
 
 An image served by `flocon virtiofs` has no mount, so `flocon umount` does not apply. Stop that process with Ctrl+C or
 `SIGTERM`, and wait for it to exit. Its last line says `stopped cleanly`, or `stop failed` with the reason and the name of
-the log. Copy the image only after `stopped cleanly`, and then only with a log that is empty or absent: a `stop failed`
+the log. Copy the image only after `stopped cleanly`, and only when no log is beside it: a `stop failed`
 leaves the log with the recent changes, and the image is then not whole.
 
 While a mount runs, or after a crash, recent changes are in a second file next to the image,

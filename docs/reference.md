@@ -73,6 +73,10 @@ flocon mount [OPTIONS] <IMAGE> <MOUNT_POINT>
 Mounts the image on `MOUNT_POINT`, which must be an existing directory. The command stays in the foreground, and serves
 the files until the filesystem is unmounted.
 
+`mount` and `df` show the image's path as the source of the mount. Every byte that is not an ASCII letter, a digit, `.`, `_`,
+`-` or `/` is written as `%XX`, with two uppercase hex digits: a space is `%20`, and `é` is `%C3%A9`. `flocon umount` reads
+the same encoding back, so the name in the mount table always finds the image.
+
 To stop it:
 
 - Unmount from another terminal with `flocon umount MOUNT_POINT`, which waits for the stop and says how it ended: see
@@ -105,8 +109,8 @@ Unmounts a mount of Flocon, and waits until its image is complete and alone. Use
 `umount` and `fusermount3 -u` return before Flocon has written its last changes, so they cannot tell whether a copy is
 whole.
 
-The command waits until the process that served the image has finished its stop, then checks that the image's log is
-gone. It exits with `0` only then: the image is complete, and no process holds it. A large log takes a while to fold.
+The command waits until the process that served the image has finished its stop, then checks that no log is left beside
+the image. It exits with `0` only then: the image is complete, and no process holds it. A large log takes a while to fold.
 
 Otherwise it exits with `1`, and prints why:
 
@@ -115,6 +119,10 @@ Otherwise it exits with `1`, and prints why:
 - The stop failed. Flocon left the image without folding its log into it. The message names the log, `IMAGE-wal`, which
   keeps the recent changes, and says not to copy the image without it. Mount the image again, and run `flocon umount`
   once more.
+- The log is empty, and still there. A clean stop removes the log, so this is not one. Either another program still has the
+  image open, or the stop failed before it logged anything, and the command cannot tell which. The message names the log.
+  Close the other programs, and read the messages of the mount. Then mount the image again, and run `flocon umount` once
+  more. Do not copy the image while its log is there.
 - No Flocon process serves the image: its process was killed, and left the mount behind. The command does not remove
   such a mount. Remove it with `fusermount3 -u MOUNT_POINT`, then mount the image again, and run `flocon umount`.
 

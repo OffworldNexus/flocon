@@ -286,6 +286,31 @@ impl Drop for Leftovers {
 /// Whether the process has exited. A zombie has, as far as the image is concerned:
 /// it has let go of its files, and so of the lock. It is not reaped when this test
 /// is PID 1 of a container, so its entry may stay.
+/// The processes that hold a lock on `file`, from `/proc/locks`, for a failure message.
+fn holders_of(file: &Path) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = fs::metadata(file) else {
+        return "no such file".to_owned();
+    };
+    let locks = fs::read_to_string("/proc/locks").unwrap_or_default();
+    let holders: Vec<String> = locks
+        .lines()
+        .filter(|line| line.contains(&format!(":{} ", meta.ino())))
+        .filter_map(|line| {
+            let pid: i32 = line.split_whitespace().nth(4)?.parse().ok()?;
+            let cmd = fs::read(format!("/proc/{pid}/cmdline"))
+                .map(|c| String::from_utf8_lossy(&c).replace('\0', " "))
+                .unwrap_or_default();
+            Some(format!("pid {pid} ({cmd})"))
+        })
+        .collect();
+    if holders.is_empty() {
+        "no holder in /proc/locks".to_owned()
+    } else {
+        holders.join(", ")
+    }
+}
+
 fn exited(pid: i32) -> bool {
     match fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(stat) => stat
@@ -1998,11 +2023,13 @@ fn umount_of_a_dead_mount_names_its_log() {
     }
 }
 
-/// An idle reader holds no read open, so a clean stop folds the log. What it leaves behind, if
-/// anything, is an empty `-wal`: that holds no change, so the stop is clean.
+/// An idle reader holds no read open, so the stop folds the log, but the reader keeps the empty
+/// `-wal` beside the image. That cannot be told from a stop that failed before it logged anything,
+/// so `umount` refuses it, and names the empty log. Once the reader lets go, the next mount and
+/// umount remove the log.
 #[test]
 #[ignore = "needs /dev/fuse and the right to mount: run by tests/conformance/run"]
-fn an_idle_reader_does_not_make_the_stop_fail() {
+fn an_idle_reader_makes_umount_refuse_the_empty_log() {
     let dir = tempfile::tempdir().unwrap();
     let mount = Mount::new(dir.path());
     let file = create(&mount.file());
@@ -2010,6 +2037,7 @@ fn an_idle_reader_does_not_make_the_stop_fail() {
     file.sync_all().expect("fsync before the stop");
     drop(file);
     let image = fs::canonicalize(&mount.image).unwrap();
+    let log = log_of(&image);
     let reader = rusqlite::Connection::open(&image).unwrap();
     reader
         .query_row("select count(*) from inode", [], |_| Ok(()))
@@ -2019,15 +2047,94 @@ fn an_idle_reader_does_not_make_the_stop_fail() {
     report(&out);
     let said = text_of(&out);
     assert!(
-        out.status.success(),
-        "umount with an idle reader failed: {said}"
+        !out.status.success(),
+        "umount with an idle reader succeeded: {said}"
     );
-    let residue = fs::metadata(log_of(&image)).map(|m| m.len());
-    println!("idle reader: the log after the stop: {residue:?}");
     assert!(
-        residue.is_err() || residue.as_ref().is_ok_and(|len| *len == 0),
-        "the stop left changes in the log: {residue:?}"
+        said.contains("is empty") && said.contains(&log.display().to_string()),
+        "the refusal does not name the empty log {}: {said}",
+        log.display()
+    );
+    // Checked while the reader is open: closing the last connection folds the log and deletes it.
+    assert_eq!(
+        fs::metadata(&log).map(|m| m.len()).ok(),
+        Some(0),
+        "the empty log is not there"
     );
     drop(reader);
     wait_gone(&pids);
+    mount.start();
+    let out = flocon(&["umount", path(&mount.mnt)]);
+    report(&out);
+    assert!(
+        out.status.success(),
+        "umount after the reader let go failed: {}",
+        text_of(&out)
+    );
+    assert!(!log.exists(), "the next stop left its log");
+}
+
+/// A daemon that crashed leaves an empty log when nothing had been written, and whoever holds the
+/// image then decides when the wait ends. `umount` must not call the image complete: here another
+/// program takes the image while `umount` waits, and the log beside the image is empty.
+#[test]
+#[ignore = "needs /dev/fuse and the right to mount: run by tests/conformance/run"]
+fn a_dead_daemon_and_an_empty_log_are_not_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let mount = Mount::new(dir.path());
+    let image = fs::canonicalize(&mount.image).unwrap();
+    let log = log_of(&image);
+    let pids = mount.daemons();
+    for pid in &pids {
+        unsafe { libc::kill(*pid, libc::SIGKILL) };
+    }
+    wait_gone(&pids);
+    // Another program takes the image, as a reader that is open would: umount waits for it.
+    let other = File::open(&image).unwrap();
+    // The server's lock goes a moment after it is reaped in /proc, so the image is taken once it
+    // is free. A holder that stays is named.
+    let start = Instant::now();
+    while unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "the image stays held, against {}",
+            holders_of(&image)
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let errors = dir.path().join("umount.err");
+    let mut child = Command::new(flocon_bin())
+        .arg("umount")
+        .arg(&mount.mnt)
+        .stdout(Stdio::null())
+        .stderr(File::create(&errors).unwrap())
+        .spawn()
+        .unwrap();
+    // The wait starts once umount has detached the dead mount: it says so before it waits.
+    let start = Instant::now();
+    while !fs::read_to_string(&errors).is_ok_and(|said| said.contains("waiting for")) {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "umount did not start to wait"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    drop(other);
+    let status = child.wait().unwrap();
+    let said = fs::read_to_string(&errors).unwrap();
+    println!("empty log: umount {status}: {said}");
+    assert!(
+        !status.success(),
+        "umount of an empty log succeeded: {said}"
+    );
+    assert!(
+        said.contains("is empty") && said.contains(&log.display().to_string()),
+        "the refusal does not name the empty log {}: {said}",
+        log.display()
+    );
+    assert_eq!(
+        fs::metadata(&log).map(|m| m.len()).ok(),
+        Some(0),
+        "the log is not empty, or not there"
+    );
 }

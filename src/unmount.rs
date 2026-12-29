@@ -3,7 +3,7 @@
 //! `umount` and `fusermount3 -u` return before Flocon has written its last changes into the
 //! image, so they cannot say whether a copy of the image is whole. This does: it unmounts, then
 //! waits until no process holds the image, which a store does from its start to the end of its
-//! stop, clean or not. Then it checks that the log beside the image is gone, or empty.
+//! stop, clean or not. Then it checks that no log is left beside the image.
 //!
 //! No process is named, and no PID is read: a PID can be reused. The mount is found in the mount
 //! table by its mount point, it must be a mount of Flocon, and the image is the file that its
@@ -108,15 +108,13 @@ pub fn unmount(mount_point: &Path) -> Result<(), String> {
             Ok(())
         }
         Err(e) => Err(format!("cannot check {}: {e}", log.display())),
-        // An idle reader leaves an empty log behind after a clean stop. It holds no change.
-        Ok(meta) if meta.len() == 0 => {
-            info!(
-                "unmounted {}: {} is complete",
-                mount_point.display(),
-                image.display()
-            );
-            Ok(())
-        }
+        // A clean stop removes the log, so an empty one that is still there is not a clean stop:
+        // another program has the image open, or the stop failed before it logged anything.
+        Ok(meta) if meta.len() == 0 => Err(format!(
+            "the log {} is empty, and it is still there: another program has the image open, or the stop failed before it logged anything. The image may be whole, but this command cannot tell: close the other programs that open the image, read the messages of the mount, then mount the image again and run flocon umount. Do not copy {} while its log is there",
+            log.display(),
+            image.display()
+        )),
         Ok(_) => Err(format!(
             "the stop failed: Flocon stopped without folding its log into {}, so the log {} keeps the recent changes: do not copy {} without its log. The reason is in the messages of the mount (--log-file, or the system log). Mount the image again and run flocon umount to fold the log",
             image.display(),
