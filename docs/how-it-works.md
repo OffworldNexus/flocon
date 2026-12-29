@@ -14,18 +14,24 @@ Both ways in speak the FUSE protocol. Only the transport differs: a device on th
 
 ## The image
 
-It is a normal SQLite database, with five tables:
+It is a normal SQLite database, with the tables of its model, which the engine is built on:
 
 | Table | Content |
 | --- | --- |
-| `inode` | One row per file: type, mode, owner, size, times, number of links. |
-| `dirent` | One row per name: the directory, the name, the inode it leads to. |
-| `chunk` | The data, by pieces of 64 KiB. |
+| `inode` | One row per file: its number, type, mode, owner, size, times, and flags. |
+| `link` | One row per name: the directory, the name, the inode it leads to. A file without a name has none. |
+| `block` | The data, by pieces of 64 KiB: the bytes a piece covers, and its data. |
 | `xattr` | Extended attributes, ACLs included. |
-| `meta` | The parameters of the image. |
 
-A missing chunk is a hole. A chunk can be shorter than 64 KiB, and what is missing at its end reads as zeros, so a small
-file takes little space. Chunks are numbered so that those of a file follow each other, without an index.
+A file's number is the row ID of its `inode`, so it has no limit of Flocon's own, and a new file takes the number SQLite
+gives it. The number of links of a file and the parent of a directory are the rows of `link` that name it. The bytes a
+file holds are the data of its `block` rows.
+
+A block is one piece of 64 KiB of a file, at the position its `first_byte` gives. Its data may be shorter than the piece:
+what is missing at its end reads as zeros, so a small file takes little space. A missing block is a hole. Erasing a
+file deletes its blocks in batches, then its row, and the foreign keys delete its names and attributes with it.
+
+The image has format 3. An image of any other format, such as those of Flocon 0.2.0, is refused: there is no migration.
 
 ## Writing
 

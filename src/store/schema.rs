@@ -1,75 +1,103 @@
 //! The on-disk format, and how connections to it are configured.
+//!
+//! The tables are the owner's model, as it was before the rewrite of the storage
+//! engine: `migrations/2025-07-05-000001_create_tables/up.sql` at `9bad63d~1`. Two
+//! differences only: `inode.flags` has been added, and of the two identical block
+//! indexes, `idx_block_range` is the one kept. The engine is built on the model,
+//! not the other way round. Images of the previous format are refused.
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, ErrorCode, OpenFlags, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 
 use super::error::{Error, Result, cannot_open};
 use super::inode::{Inode, now};
-use super::{CHUNK, ROOT, vfs};
+use super::{ROOT, vfs};
 
 /// "FLCN", in the SQLite header, so that `file` and others can tell an image
 /// from any other database.
 const APPLICATION_ID: i64 = 0x464c_434e;
-/// Bumped whenever an older Flocon could misread the image.
-const FORMAT: i64 = 2;
+/// Bumped whenever an older Flocon could misread the image. Images of another
+/// format are refused: there is no migration.
+const FORMAT: i64 = 3;
 pub const PAGE_SIZE: i64 = 4096;
 
-/// - `inode.parent` is only meaningful for directories, which have one.
-/// - `inode.nlink = 0` marks a file that was deleted while in use. It is erased
-///   once nobody uses it any more, or at the next opening after a crash.
-/// - `inode.alloc` is the sum of the lengths of its chunks.
-/// - `dirent.id` doubles as the position of the entry in a directory listing.
-/// - `chunk.id` is `inode << 31 | index`. The chunks of a file are therefore
-///   next to each other and need no index. A missing chunk is a hole, a chunk
-///   shorter than `CHUNK` continues with zeros, and nothing but zeros may lie
-///   past the end of the file.
+/// The model. Times are nanoseconds since 1970, in `datetime` columns as the model
+/// has them. Names are bytes, kept as they are in the `text` columns.
+///
+/// - `inode.id` is the file's number. A new file takes the row ID SQLite gives it.
+/// - A file is erased when no `link` names it any more and nobody uses it. A file
+///   removed while in use has no `link` row, and its data stays until then.
+/// - `block` rows are the pieces of 64 KiB of a file: `first_byte` and `last_byte`
+///   are the range a piece covers, and its `data` may be shorter than the range,
+///   what is missing reads as zeros. A `null` `data` is zeros too. A missing piece
+///   is a hole.
 const SCHEMA: &str = "
-create table meta (key text primary key, value) without rowid;
+-- Main inode table to store file/directory metadata
 create table inode (
-    id integer primary key,
-    mode integer not null,
-    uid integer not null,
-    gid integer not null,
-    rdev integer not null,
-    nlink integer not null,
-    flags integer not null,
-    parent integer not null,
-    size integer not null,
-    alloc integer not null,
-    atime integer not null,
-    mtime integer not null,
-    ctime integer not null,
-    btime integer not null
+    id integer primary key not null,
+    mode integer not null,           -- File type and permissions
+    uid integer not null,            -- User ID
+    gid integer not null,            -- Group ID
+    size integer not null default 0, -- File size in bytes
+    rdev integer not null default 0, -- Raw device ID
+    atime datetime not null,         -- Access time
+    mtime datetime not null,         -- Modification time
+    ctime datetime not null,         -- Change time
+    btime datetime not null,         -- Birth/creation time
+    flags integer not null default 0 -- Immutable, append-only, and which attributes the file has
 );
-create index inode_orphan on inode (id) where nlink = 0;
-create table dirent (
-    id integer primary key,
-    parent integer not null,
-    name blob not null,
-    child integer not null
+
+-- Directory structure - links between parent and child inodes
+create table link (
+    parent_id integer not null,
+    child_id integer not null,
+    name text not null,
+
+    primary key (parent_id, name),
+    foreign key (parent_id) references inode(id) on delete cascade,
+    foreign key (child_id) references inode(id) on delete cascade
 );
-create unique index dirent_name on dirent (parent, name);
-create index dirent_list on dirent (parent);
-create table chunk (id integer primary key, data blob not null);
+
+-- File data storage in blocks
+create table block (
+    id integer primary key not null,
+    inode_id integer not null,
+    first_byte integer not null,    -- Starting byte position (inclusive)
+    last_byte integer not null,     -- Ending byte position (inclusive)
+    data blob,                      -- Actual data (null for zero-filled blocks)
+
+    foreign key (inode_id) references inode(id) on delete cascade,
+    check (first_byte <= last_byte)
+);
+
+-- Extended attributes storage
 create table xattr (
-    inode integer not null,
-    name blob not null,
+    inode_id integer not null,
+    name text not null,
     value blob not null,
-    primary key (inode, name)
-) without rowid;
+
+    primary key (inode_id, name),
+    foreign key (inode_id) references inode(id) on delete cascade
+);
+
+-- Indexes for performance
+create index idx_link_child on link(child_id);
+create index idx_block_range on block(inode_id, first_byte, last_byte);
+create index idx_inode_mode on inode(mode);
 ";
 
 /// Settings of every connection. `synchronous = NORMAL` keeps the database
 /// consistent through a power cut; the store itself makes commits durable, see
 /// `Store::sync`. Memory mapping stays off: it would make the whole image count
-/// as the memory of this process.
+/// as the memory of this process. Foreign keys are on: the cascading deletes of
+/// the model are what erase a file's links, blocks and attributes.
 fn configure(conn: &Connection, cache_kib: usize) -> Result<()> {
     conn.execute_batch(&format!(
         "pragma synchronous = normal;
-         pragma foreign_keys = off;
+         pragma foreign_keys = on;
          pragma temp_store = memory;
          pragma mmap_size = 0;
          pragma cache_size = -{cache_kib};
@@ -96,7 +124,6 @@ pub fn create(path: &Path, mode: u32, uid: u32, gid: u32) -> Result<()> {
     configure(&conn, 2048)?;
     let tx = conn.transaction()?;
     tx.execute_batch(SCHEMA)?;
-    tx.execute("insert into meta values ('chunk_size', ?)", [CHUNK as i64])?;
     let now = now();
     Inode {
         ino: ROOT,
@@ -235,14 +262,6 @@ fn open_with(path: &Path, access: OpenFlags, cache_kib: usize) -> Result<Connect
             "{} has format {format}, this version of Flocon reads format {FORMAT}",
             path.display()
         )));
-    }
-    let chunk: i64 = conn.query_row(
-        "select value from meta where key = 'chunk_size'",
-        params![],
-        |r| r.get(0),
-    )?;
-    if chunk != CHUNK as i64 {
-        return Err(Error::Image(format!("unsupported chunk size {chunk}")));
     }
     configure(&conn, cache_kib)?;
     Ok(conn)

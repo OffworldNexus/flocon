@@ -30,14 +30,14 @@ fn flag_of(name: &[u8]) -> u32 {
 
 pub fn load(conn: &Connection, ino: Ino, name: &[u8]) -> Result<Option<Vec<u8>>> {
     Ok(conn
-        .prepare_cached("select value from xattr where inode = ? and name = ?")?
+        .prepare_cached("select value from xattr where inode_id = ? and name = ?")?
         .query_row(params![ino as i64, name], |r| r.get(0))
         .optional()?)
 }
 
 /// Writes an attribute. The caller saves the inode.
 pub fn store(conn: &Connection, inode: &mut Inode, name: &[u8], value: &[u8]) -> Result<()> {
-    conn.prepare_cached("insert or replace into xattr values (?, ?, ?)")?
+    conn.prepare_cached("insert or replace into xattr (inode_id, name, value) values (?, ?, ?)")?
         .execute(params![inode.ino as i64, name, value])?;
     inode.flags |= HAS_XATTR | flag_of(name);
     Ok(())
@@ -46,7 +46,7 @@ pub fn store(conn: &Connection, inode: &mut Inode, name: &[u8], value: &[u8]) ->
 /// Removes an attribute and says whether it was there. The caller saves the inode.
 pub fn delete(conn: &Connection, inode: &mut Inode, name: &[u8]) -> Result<bool> {
     let found = conn
-        .prepare_cached("delete from xattr where inode = ? and name = ?")?
+        .prepare_cached("delete from xattr where inode_id = ? and name = ?")?
         .execute(params![inode.ino as i64, name])?;
     inode.flags &= !flag_of(name);
     Ok(found > 0)
@@ -55,7 +55,7 @@ pub fn delete(conn: &Connection, inode: &mut Inode, name: &[u8]) -> Result<bool>
 impl Store {
     pub fn getxattr(&self, ino: Ino, name: &[u8]) -> Result<Vec<u8>> {
         self.view(ino, |conn| {
-            let inode = Inode::load(conn, ino)?;
+            let inode = Inode::load_row(conn, ino)?;
             if inode.flags & HAS_XATTR == 0 {
                 return refuse(libc::ENODATA);
             }
@@ -82,7 +82,7 @@ impl Store {
             return refuse(libc::E2BIG);
         }
         self.mutate(value.len() as u64, |tx| {
-            let mut inode = Inode::load(tx.conn, ino)?;
+            let mut inode = Inode::load_row(tx.conn, ino)?;
             if how != SetMode::Any {
                 match (load(tx.conn, ino, name)?.is_some(), how) {
                     (true, SetMode::Create) => return refuse(libc::EEXIST),
@@ -117,7 +117,7 @@ impl Store {
 
     pub fn removexattr(&self, ino: Ino, name: &[u8]) -> Result<()> {
         self.mutate(0, |tx| {
-            let mut inode = Inode::load(tx.conn, ino)?;
+            let mut inode = Inode::load_row(tx.conn, ino)?;
             if !delete(tx.conn, &mut inode, name)? {
                 return refuse(libc::ENODATA);
             }
@@ -129,11 +129,11 @@ impl Store {
     /// The names, each followed by a NUL, as `listxattr` returns them.
     pub fn listxattr(&self, ino: Ino) -> Result<Vec<u8>> {
         self.view(ino, |conn| {
-            if Inode::load(conn, ino)?.flags & HAS_XATTR == 0 {
+            if Inode::load_row(conn, ino)?.flags & HAS_XATTR == 0 {
                 return Ok(Vec::new());
             }
             let mut names = Vec::new();
-            let mut query = conn.prepare_cached("select name from xattr where inode = ?")?;
+            let mut query = conn.prepare_cached("select name from xattr where inode_id = ?")?;
             let mut rows = query.query([ino as i64])?;
             while let Some(row) = rows.next()? {
                 names.extend_from_slice(row.get_ref(0)?.as_bytes().map_err(rusqlite::Error::from)?);

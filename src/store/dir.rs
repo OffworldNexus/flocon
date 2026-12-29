@@ -1,9 +1,12 @@
 //! Names: directories, links, and the operations that create and remove files.
+//!
+//! A name is a row of `link`. The position of an entry in a listing is the row ID
+//! of its link, and a file's `nlink` is the number of its links.
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::error::{Result, refuse};
-use super::inode::{HAS_DEFAULT_ACL, Inode, columns, now};
+use super::inode::{HAS_DEFAULT_ACL, Inode, columns, linked, now, parent_of};
 use super::{Ino, Store, Tx, acl, data, xattr};
 
 const NAME_MAX: usize = 255;
@@ -13,13 +16,13 @@ const DOTS: u64 = 2;
 const LOOKUP: &str = concat!(
     "select ",
     columns!(),
-    " from dirent d join inode i on i.id = d.child where d.parent = ? and d.name = ?"
+    " from link l join inode i on i.id = l.child_id where l.parent_id = ? and l.name = ?"
 );
 const LIST: &str = concat!(
     "select ",
     columns!(),
-    ", d.name, d.id from dirent d indexed by dirent_list join inode i on i.id = d.child \
-     where d.parent = ? and d.id > ? order by d.id limit ?"
+    ", l.name, l.rowid from link l join inode i on i.id = l.child_id \
+     where l.parent_id = ? and l.rowid > ? order by l.rowid limit ?"
 );
 
 /// One line of a directory listing.
@@ -53,9 +56,9 @@ pub enum RenameMode {
     Whiteout,
 }
 
-/// A name in a directory, and the inode it leads to.
+/// A name in a directory: its link, and the inode it leads to.
 struct Dirent {
-    id: i64,
+    rowid: i64,
     child: Ino,
 }
 
@@ -72,10 +75,10 @@ fn check_name(name: &[u8]) -> Result<()> {
 
 fn find(conn: &Connection, parent: Ino, name: &[u8]) -> Result<Option<Dirent>> {
     Ok(conn
-        .prepare_cached("select id, child from dirent where parent = ? and name = ?")?
+        .prepare_cached("select rowid, child_id from link where parent_id = ? and name = ?")?
         .query_row(params![parent as i64, name], |r| {
             Ok(Dirent {
-                id: r.get(0)?,
+                rowid: r.get(0)?,
                 child: r.get::<_, i64>(1)? as u64,
             })
         })
@@ -86,7 +89,7 @@ fn find(conn: &Connection, parent: Ino, name: &[u8]) -> Result<Option<Dirent>> {
 fn load_target(conn: &Connection, parent: Ino, name: &[u8]) -> Result<Inode> {
     check_name(name)?;
     let dir = Inode::load_dir(conn, parent)?;
-    if dir.is_orphan() {
+    if !linked(conn, parent)? {
         return refuse(libc::ENOENT);
     }
     match find(conn, parent, name)? {
@@ -97,21 +100,21 @@ fn load_target(conn: &Connection, parent: Ino, name: &[u8]) -> Result<Inode> {
 
 fn add(tx: &Tx<'_>, parent: Ino, name: &[u8], child: Ino) -> Result<()> {
     tx.conn
-        .prepare_cached("insert into dirent (parent, name, child) values (?, ?, ?)")?
-        .execute(params![parent as i64, name, child as i64])?;
+        .prepare_cached("insert into link (parent_id, child_id, name) values (?, ?, ?)")?
+        .execute(params![parent as i64, child as i64, name])?;
     Ok(())
 }
 
 fn delete(tx: &Tx<'_>, entry: &Dirent) -> Result<()> {
     tx.conn
-        .prepare_cached("delete from dirent where id = ?")?
-        .execute([entry.id])?;
+        .prepare_cached("delete from link where rowid = ?")?
+        .execute([entry.rowid])?;
     Ok(())
 }
 
 fn is_empty(conn: &Connection, dir: Ino) -> Result<bool> {
     Ok(!conn
-        .prepare_cached("select 1 from dirent where parent = ? limit 1")?
+        .prepare_cached("select 1 from link where parent_id = ? limit 1")?
         .exists([dir as i64])?)
 }
 
@@ -121,7 +124,7 @@ fn is_below(conn: &Connection, mut dir: Ino, ancestor: Ino) -> Result<bool> {
         if dir == ancestor {
             return Ok(true);
         }
-        let parent = Inode::load(conn, dir)?.parent;
+        let parent = parent_of(conn, dir)?;
         if parent == dir {
             return Ok(false);
         }
@@ -131,7 +134,7 @@ fn is_below(conn: &Connection, mut dir: Ino, ancestor: Ino) -> Result<bool> {
 
 /// Builds the inode of a new file, and writes it with what comes along: the ACL
 /// inherited from its directory, the target of a symlink.
-fn create_inode(tx: &Tx<'_>, dir: &Inode, new: &New<'_>, nlink: u32) -> Result<Inode> {
+fn create_inode(tx: &Tx<'_>, dir: &Inode, new: &New<'_>) -> Result<Inode> {
     let now = now();
     let mut inode = Inode {
         ino: 0,
@@ -139,7 +142,7 @@ fn create_inode(tx: &Tx<'_>, dir: &Inode, new: &New<'_>, nlink: u32) -> Result<I
         uid: new.uid,
         gid: new.gid,
         rdev: 0,
-        nlink,
+        nlink: 0,
         flags: 0,
         parent: 0,
         size: 0,
@@ -151,9 +154,6 @@ fn create_inode(tx: &Tx<'_>, dir: &Inode, new: &New<'_>, nlink: u32) -> Result<I
     };
     if matches!(inode.kind(), libc::S_IFBLK | libc::S_IFCHR) {
         inode.rdev = new.rdev;
-    }
-    if inode.is_dir() {
-        inode.parent = dir.ino;
     }
     // A setgid directory gives its group to its content.
     if dir.mode & libc::S_ISGID != 0 {
@@ -199,20 +199,13 @@ fn create_inode(tx: &Tx<'_>, dir: &Inode, new: &New<'_>, nlink: u32) -> Result<I
 
 /// A name of `inode` was removed. Returns true if it was the last one.
 fn unlinked(tx: &Tx<'_>, mut inode: Inode, now: i64) -> Result<bool> {
-    // A directory has a second link, its own `.`.
-    inode.nlink = if inode.is_dir() {
-        0
-    } else {
-        inode.nlink.saturating_sub(1)
-    };
     inode.ctime = now;
     inode.save(tx)?;
-    Ok(inode.is_orphan())
+    Ok(!linked(tx.conn, inode.ino)?)
 }
 
 /// A directory got or lost an entry.
-fn changed(tx: &Tx<'_>, dir: &mut Inode, subdirs: i32, now: i64) -> Result<()> {
-    dir.nlink = dir.nlink.saturating_add_signed(subdirs);
+fn changed(tx: &Tx<'_>, dir: &mut Inode, now: i64) -> Result<()> {
     dir.mtime = now;
     dir.ctime = now;
     dir.save(tx)
@@ -224,13 +217,15 @@ impl Store {
         if name.len() > NAME_MAX {
             return refuse(libc::ENAMETOOLONG);
         }
-        if name == b"." || name == b".." {
-            let dir = self.view(parent, |conn| Inode::load_dir(conn, parent))?;
-            return if name == b"." {
-                Ok(Some(dir))
-            } else {
-                self.getattr(dir.parent).map(Some)
-            };
+        if name == b"." {
+            return self.getattr(parent).map(Some);
+        }
+        if name == b".." {
+            let up = self.view(parent, |conn| {
+                Inode::load_dir(conn, parent)?;
+                parent_of(conn, parent)
+            })?;
+            return self.getattr(up).map(Some);
         }
         self.view_with(
             parent,
@@ -257,8 +252,11 @@ impl Store {
     pub fn list(&self, dir: Ino, position: u64, max: usize) -> Result<Vec<DirItem>> {
         let mut items = Vec::new();
         if position < DOTS {
-            let inode = self.view(dir, |conn| Inode::load_dir(conn, dir))?;
-            let parent = self.getattr(inode.parent)?;
+            let (inode, up) = self.view(dir, |conn| {
+                Inode::load_dir(conn, dir)?;
+                Ok((Inode::load(conn, dir)?, parent_of(conn, dir)?))
+            })?;
+            let parent = self.getattr(up)?;
             if position == 0 {
                 items.push(DirItem {
                     name: b".".to_vec(),
@@ -298,11 +296,10 @@ impl Store {
     pub fn create(&self, parent: Ino, name: &[u8], new: &New<'_>) -> Result<Inode> {
         self.mutate(4096, |tx| {
             let mut dir = load_target(tx.conn, parent, name)?;
-            let is_dir = new.mode & libc::S_IFMT == libc::S_IFDIR;
-            let inode = create_inode(tx, &dir, new, if is_dir { 2 } else { 1 })?;
+            let inode = create_inode(tx, &dir, new)?;
             add(tx, parent, name, inode.ino)?;
-            changed(tx, &mut dir, is_dir.into(), inode.ctime)?;
-            Ok(inode)
+            changed(tx, &mut dir, inode.ctime)?;
+            Inode::load(tx.conn, inode.ino)
         })
     }
 
@@ -311,7 +308,8 @@ impl Store {
     pub fn create_unnamed(&self, parent: Ino, new: &New<'_>) -> Result<Inode> {
         let inode = self.mutate(4096, |tx| {
             let dir = Inode::load_dir(tx.conn, parent)?;
-            create_inode(tx, &dir, new, 0)
+            let inode = create_inode(tx, &dir, new)?;
+            Inode::load(tx.conn, inode.ino)
         })?;
         self.hold(inode.ino);
         self.orphaned(inode.ino);
@@ -320,7 +318,7 @@ impl Store {
 
     pub fn readlink(&self, ino: Ino) -> Result<Vec<u8>> {
         self.view(ino, |conn| {
-            let inode = Inode::load(conn, ino)?;
+            let inode = Inode::load_row(conn, ino)?;
             if inode.kind() != libc::S_IFLNK {
                 return refuse(libc::EINVAL);
             }
@@ -332,19 +330,18 @@ impl Store {
     pub fn link(&self, ino: Ino, parent: Ino, name: &[u8]) -> Result<Inode> {
         let inode = self.mutate(4096, |tx| {
             let mut dir = load_target(tx.conn, parent, name)?;
-            let mut inode = Inode::load(tx.conn, ino)?;
+            let mut inode = Inode::load_row(tx.conn, ino)?;
             if inode.is_dir() {
                 return refuse(libc::EPERM);
             }
-            if inode.nlink == u32::MAX {
+            if Inode::load(tx.conn, ino)?.nlink == u32::MAX {
                 return refuse(libc::EMLINK);
             }
-            inode.nlink += 1;
             inode.ctime = now();
             inode.save(tx)?;
             add(tx, parent, name, ino)?;
-            changed(tx, &mut dir, 0, inode.ctime)?;
-            Ok(inode)
+            changed(tx, &mut dir, inode.ctime)?;
+            Inode::load(tx.conn, ino)
         })?;
         if inode.nlink == 1 {
             self.adopted(ino);
@@ -373,7 +370,7 @@ impl Store {
             let Some(entry) = find(tx.conn, parent, name)? else {
                 return refuse(libc::ENOENT);
             };
-            let inode = Inode::load(tx.conn, entry.child)?;
+            let inode = Inode::load_row(tx.conn, entry.child)?;
             match (is_dir, inode.is_dir()) {
                 (true, false) => return refuse(libc::ENOTDIR),
                 (false, true) => return refuse(libc::EISDIR),
@@ -382,7 +379,7 @@ impl Store {
             }
             let now = now();
             delete(tx, &entry)?;
-            changed(tx, &mut dir, -i32::from(is_dir), now)?;
+            changed(tx, &mut dir, now)?;
             Ok(unlinked(tx, inode, now)?.then_some(entry.child))
         })?;
         if let Some(ino) = orphan {
@@ -416,7 +413,7 @@ impl Store {
                 let Some(entry) = find(conn, parent, name)? else {
                     return refuse(libc::ENOENT);
                 };
-                if to_dir.is_orphan() {
+                if !linked(conn, to)? {
                     return refuse(libc::ENOENT);
                 }
                 let target = find(conn, to, new_name)?;
@@ -429,10 +426,10 @@ impl Store {
                 if target.as_ref().is_some_and(|t| t.child == entry.child) {
                     return Ok(None);
                 }
-                let mut moved = Inode::load(conn, entry.child)?;
+                let mut moved = Inode::load_row(conn, entry.child)?;
                 let mut replaced = target
                     .as_ref()
-                    .map(|t| Inode::load(conn, t.child))
+                    .map(|t| Inode::load_row(conn, t.child))
                     .transpose()?;
                 if moved.is_dir() && is_below(conn, to, moved.ino)? {
                     return refuse(libc::EINVAL);
@@ -455,33 +452,24 @@ impl Store {
                 }
 
                 let now = now();
-                // How many directories each side gains.
-                let (mut from_gain, mut to_gain) =
-                    (-i32::from(moved.is_dir()), i32::from(moved.is_dir()));
                 let mut orphan = None;
                 if mode == RenameMode::Exchange {
                     if let (Some(target), Some(replaced)) = (&target, &mut replaced) {
                         let mut swap =
-                            conn.prepare_cached("update dirent set child = ? where id = ?")?;
-                        swap.execute([replaced.ino as i64, entry.id])?;
-                        swap.execute([moved.ino as i64, target.id])?;
-                        if replaced.is_dir() {
-                            replaced.parent = parent;
-                            from_gain += 1;
-                            to_gain -= 1;
-                        }
+                            conn.prepare_cached("update link set child_id = ? where rowid = ?")?;
+                        swap.execute([replaced.ino as i64, entry.rowid])?;
+                        swap.execute([moved.ino as i64, target.rowid])?;
                         replaced.ctime = now;
                         replaced.save(tx)?;
                     }
                 } else {
                     if let (Some(target), Some(replaced)) = (&target, replaced) {
-                        to_gain -= i32::from(replaced.is_dir());
                         delete(tx, target)?;
                         let ino = replaced.ino;
                         orphan = unlinked(tx, replaced, now)?.then_some(ino);
                     }
-                    conn.prepare_cached("update dirent set parent = ?, name = ? where id = ?")?
-                        .execute(params![to as i64, new_name, entry.id])?;
+                    conn.prepare_cached("update link set parent_id = ?, name = ? where rowid = ?")?
+                        .execute(params![to as i64, new_name, entry.rowid])?;
                     if mode == RenameMode::Whiteout {
                         let new = New {
                             mode: libc::S_IFCHR,
@@ -489,20 +477,17 @@ impl Store {
                             gid: who.1,
                             ..New::default()
                         };
-                        let whiteout = create_inode(tx, &from_dir, &new, 1)?;
+                        let whiteout = create_inode(tx, &from_dir, &new)?;
                         add(tx, parent, name, whiteout.ino)?;
                     }
-                }
-                if moved.is_dir() {
-                    moved.parent = to;
                 }
                 moved.ctime = now;
                 moved.save(tx)?;
                 if parent == to {
-                    changed(tx, &mut from_dir, from_gain + to_gain, now)?;
+                    changed(tx, &mut from_dir, now)?;
                 } else {
-                    changed(tx, &mut from_dir, from_gain, now)?;
-                    changed(tx, &mut to_dir, to_gain, now)?;
+                    changed(tx, &mut from_dir, now)?;
+                    changed(tx, &mut to_dir, now)?;
                 }
                 Ok(orphan)
             },
