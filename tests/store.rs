@@ -1331,6 +1331,51 @@ fn a_missing_or_unreadable_image_is_named() {
     );
 }
 
+/// What `df -i` shows: the files in use, and the numbers a new file can still take.
+/// A number is a 64-bit row ID, and SQLite gives a new file the number after the
+/// highest one in use, so the numbers left are those above it, up to `i64::MAX`.
+/// Freed numbers below the highest are not given again, so they are in neither count.
+#[test]
+fn statfs_counts_the_files_and_the_numbers_left() {
+    let image = image();
+    let store = open(&image);
+    let fuse = Fuse(store.clone());
+    let ctx = Context::default();
+    let top = i64::MAX as u64;
+    let st = fuse.statfs(&ctx, ROOT).unwrap();
+    assert_eq!(
+        st.f_files, top,
+        "a new image: the root, and every number above 1"
+    );
+    assert_eq!(st.f_ffree, top - 1);
+    assert_eq!(st.f_favail, top - 1);
+    let a = store.create(ROOT, b"a", &file(0o644)).unwrap().ino;
+    let b = store.create(ROOT, b"b", &file(0o644)).unwrap().ino;
+    let st = fuse.statfs(&ctx, ROOT).unwrap();
+    assert_eq!(st.f_files, top);
+    assert_eq!(
+        st.f_files - st.f_ffree,
+        3,
+        "the root and two files are in use"
+    );
+    assert_eq!(
+        st.f_ffree,
+        top - b,
+        "the numbers above the highest one in use"
+    );
+    store.unlink(ROOT, b"b").unwrap();
+    eventually("b is still there", || !store.exists(b).unwrap());
+    let st = fuse.statfs(&ctx, ROOT).unwrap();
+    assert_eq!(st.f_files - st.f_ffree, 2);
+    assert_eq!(st.f_ffree, top - a, "the highest in use is a again");
+    store.unlink(ROOT, b"a").unwrap();
+    eventually("a is still there", || !store.exists(a).unwrap());
+    let st = fuse.statfs(&ctx, ROOT).unwrap();
+    assert_eq!(st.f_files - st.f_ffree, 1, "only the root is left");
+    assert_eq!(st.f_ffree, top - 1, "the highest in use is the root again");
+    close(&image, &store);
+}
+
 /// The row holds the bytes of a file's blocks, and each change of the blocks changes
 /// it in the same transaction. Every path that changes them is checked, and each
 /// step is followed by a restart, which runs `check`: it compares the row with the
@@ -1569,5 +1614,61 @@ fn a_damaged_allocation_does_not_stop_the_erasure_of_its_file() {
     let store = open(&image);
     assert_eq!(store.getattr(g).unwrap().size, 100);
     store.unlink(ROOT, b"g").unwrap();
+    close(&image, &store);
+}
+
+/// The rows of the table `inode`, counted by another connection, as the image holds them.
+fn rows(image: &Image) -> u64 {
+    let conn = rusqlite::Connection::open(&image.path).unwrap();
+    conn.query_row("select count(*) from inode", [], |r| r.get::<_, i64>(0))
+        .unwrap() as u64
+}
+
+/// The files `df -i` counts as in use, from `statfs`.
+fn in_use(store: &Arc<Store>) -> u64 {
+    let st = Fuse(store.clone())
+        .statfs(&Context::default(), ROOT)
+        .unwrap();
+    st.f_files - st.f_ffree
+}
+
+/// The count behind `df -i` is kept in memory, not counted in the table at each `statfs`.
+/// It must follow the table: a create that is refused leaves it alone, a file deleted while
+/// it is held stays counted, and the erasure after the next open takes it away.
+#[test]
+fn the_count_of_files_follows_the_table() {
+    let image = image();
+    let store = open(&image);
+    store.create(ROOT, b"a", &file(0o644)).unwrap();
+    store.create(ROOT, b"b", &file(0o644)).unwrap();
+    store.sync().unwrap();
+    assert_eq!((in_use(&store), rows(&image)), (3, 3));
+    assert_eq!(errno(store.create(ROOT, b"a", &file(0o644))), libc::EEXIST);
+    store.sync().unwrap();
+    assert_eq!((in_use(&store), rows(&image)), (3, 3));
+    store.close().unwrap();
+    drop(store);
+
+    let store = open(&image);
+    assert_eq!((in_use(&store), rows(&image)), (3, 3), "after a restart");
+    let fuse = Fuse(store.clone());
+    let held = fuse.lookup(&Context::default(), ROOT, c"a").unwrap().inode;
+    store.unlink(ROOT, b"a").unwrap();
+    store.sync().unwrap();
+    assert_eq!((in_use(&store), rows(&image)), (3, 3), "held: still there");
+    drop(fuse);
+    store.close().unwrap();
+    drop(store);
+
+    let store = open(&image);
+    eventually("the file deleted while held is erased", || {
+        !store.exists(held).unwrap()
+    });
+    store.sync().unwrap();
+    assert_eq!(
+        (in_use(&store), rows(&image)),
+        (2, 2),
+        "erased after the open"
+    );
     close(&image, &store);
 }
