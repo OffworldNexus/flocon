@@ -8,7 +8,7 @@
 - **Blocks as they were written:** a write is one block of its own, covering exactly its bytes, cut only above 1 MiB, as
   in the engine before the rewrite. Overlapping blocks are trimmed or split, and `flocon check` reports blocks that overlap.
 - **Overwrites in place:** a write over bytes that blocks already hold, in one run of data, changes those bytes where they
-  lie, as develop did. It adds, cuts and trims no block, and changes no byte count. It needs room only for the bytes it
+  lie. It adds, cuts and trims no block, and changes no byte count. It needs room only for the bytes it
   stores, so it is not refused on a disk that cannot cut a block. A write over zeros, or past the blocks, is stored as before.
 - **`df -i` tells the truth:** it counts the files of the image and the numbers left for new ones, instead of 4 billion
   (`u32::MAX`). Space still limits the files: `df` shows that as before.

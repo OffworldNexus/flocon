@@ -179,12 +179,14 @@ emulator is in the figure: compare its growth, not its level.
 virtual CPU threads of QEMU.
 
 **Blocks** is the number of rows of the block table of a Flocon image when the
-run ends, and **final size on disk** is what the image takes on the host. A block
-is one write as the kernel sent it, up to the cut at 1 MiB, so the count follows
-the write sizes the guest kernel chooses, not the calls of the workload. Small
-writes cost one row each: a count that grows with the number of writes is that
-cost. A rise in the time of a write-heavy workload needs its own explanation: the
-search through the index of the blocks is one candidate, and `appends` measures it.
+run ends, and **final size on disk** is what the image takes on the host. A write
+adds a block for the bytes it stores, cut at 1 MiB, so the count follows the write
+sizes the guest kernel sends. An overwrite of bytes that blocks already hold writes
+them in place and adds no block, so it does not move the count. Small writes that
+add bytes cost one row each: a count that grows with the number of such writes is
+that cost. A rise in the time of a write-heavy workload needs its own explanation:
+the search through the index of the blocks is one candidate, and `appends` measures
+it.
 
 **Verdicts.** `compare` calls a change real when all of this is true:
 

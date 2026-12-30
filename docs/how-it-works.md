@@ -30,7 +30,7 @@ file holds are the data of its `block` rows, and the column `inode.allocated` ho
 A write is one block of its own, covering exactly the bytes it wrote, and a write above 1 MiB is cut into blocks of 1 MiB.
 Blocks of a file never overlap: a later write, a hole or a truncation that covers part of a block trims it, or splits it
 in two. A write over bytes that blocks already hold, lying end to end with data and not zeros, is an overwrite: it changes
-those bytes where they lie, as develop did, and adds, cuts or trims no block. The bytes held do not change either, so the
+those bytes where they lie, and adds, cuts or trims no block. The bytes held do not change either, so the
 column `inode.allocated` stays as it was. A write that reaches past those blocks, or into zeros, is cut as above. A missing
 block is a hole, which reads as zeros. Erasing a file deletes its blocks in batches of at most 8 MiB,
 then its row, and the foreign keys delete its names and attributes with it. A directory

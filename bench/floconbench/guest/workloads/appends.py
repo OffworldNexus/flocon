@@ -1,8 +1,8 @@
 """Small appends: 4 KiB at the end of a file, with and without an fdatasync per write.
 
-A log grows by small writes, and each one of them is a block of its own in the image
-the kernel sends them as it wrote them, up to the cut at 1 MiB. This is the common case
-where the block model costs the most, so it is measured on its own.
+A log grows by small writes. Each write the kernel sends becomes a block of its own,
+cut at 1 MiB. This is the common case where the block model costs the most, so it is
+measured on its own.
 """
 
 from __future__ import annotations

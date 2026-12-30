@@ -336,7 +336,8 @@ def flocon_check(image: Path) -> str:
 
 
 def flocon_blocks(image: Path) -> int:
-    """How many blocks the image holds: one per write the kernel sent, up to the cut at 1 MiB."""
+    """How many blocks the image holds. A write adds the blocks it stores, cut at 1 MiB; an
+    overwrite in place adds none."""
     done = subprocess.run(
         ["sqlite3", image, "select count(*) from block"], capture_output=True, text=True
     )

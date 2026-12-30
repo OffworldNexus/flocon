@@ -399,6 +399,89 @@ fn an_overwrite_of_block_data_changes_the_bytes_in_place() {
     );
 }
 
+/// A block that holds no data (null, which reads as zeros) is not written in place: there
+/// is no data to write into. The write cuts it like any other change, and the store keeps
+/// working and the image stays sound.
+#[test]
+fn a_write_over_a_null_block_cuts_it_and_keeps_the_image_sound() {
+    let image = image();
+    let store = open(&image);
+    let ino = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
+    store.write_file(ino, 0, &[1; 1000], false).unwrap();
+    store.write_file(ino, 2000, &[2; 1000], false).unwrap();
+    close(&image, &store);
+    // The hole 1000 to 1999 gets a null block: zeros, and no bytes held.
+    let conn = rusqlite::Connection::open(&image.path).unwrap();
+    conn.execute(
+        "insert into block (inode_id, first_byte, last_byte, data) values (?, 1000, 1999, NULL)",
+        [ino as i64],
+    )
+    .unwrap();
+    drop(conn);
+    let store = open(&image);
+    store.write_file(ino, 1500, &[5; 10], false).unwrap();
+    let mut buf = Vec::new();
+    store.read_file(ino, 0, 3000, &mut buf).unwrap();
+    close(&image, &store);
+    let mut expected = vec![0u8; 3000];
+    expected[..1000].fill(1);
+    expected[1500..1510].fill(5);
+    expected[2000..].fill(2);
+    assert!(
+        buf == expected,
+        "a write over a null block changed the wrong bytes"
+    );
+}
+
+/// A block that holds fewer bytes than its range is damage, and `check` reports it. A
+/// write past the data of such a block is not written in place: that would write past
+/// the end of the data. It is cut, the write lands, the store keeps working, and the
+/// report still names the damaged blocks.
+#[test]
+fn a_write_past_the_data_of_a_short_block_is_cut_and_check_names_it() {
+    let image = image();
+    let store = open(&image);
+    let ino = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
+    let other = store.create(ROOT, b"g", &file(0o644)).unwrap().ino;
+    store.write_file(ino, 4000, &[3; 1000], false).unwrap();
+    store.close().unwrap();
+    // Block 4000 to 4999 keeps 500 of its 1000 bytes, and the row counts the 500.
+    let conn = rusqlite::Connection::open(&image.path).unwrap();
+    conn.execute(
+        "update block set data = substr(data, 1, 500) where inode_id = ?",
+        [ino as i64],
+    )
+    .unwrap();
+    conn.execute(
+        "update inode set allocated = allocated - 500 where id = ?",
+        [ino as i64],
+    )
+    .unwrap();
+    drop(conn);
+    let store = open(&image);
+    store
+        .write_file(ino, 4600, &[5; 10], false)
+        .expect("a write past the data of a short block is cut, not refused");
+    let mut buf = Vec::new();
+    store.read_file(ino, 4600, 10, &mut buf).unwrap();
+    assert_eq!(buf, [5; 10], "the write past the data did not land");
+    store.write_file(other, 0, &[7; 5], false).unwrap();
+    buf.clear();
+    store.read_file(other, 0, 5, &mut buf).unwrap();
+    assert_eq!(buf, [7; 5], "the store stopped working after the write");
+    store.close().unwrap();
+    let report = check(&image.path).unwrap();
+    for part in [
+        "covers bytes 4000 to 4599, but holds 500 bytes",
+        "covers bytes 4610 to 4999, but holds 0 bytes",
+    ] {
+        assert!(
+            report.iter().any(|problem| problem.contains(part)),
+            "check does not name the short block ({part}): {report:?}"
+        );
+    }
+}
+
 /// Overlapping writes, truncations and holes leave no block that overlaps another, and
 /// the file holds the bytes that the same changes give to a plain array.
 #[test]

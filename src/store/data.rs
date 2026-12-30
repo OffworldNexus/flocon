@@ -3,9 +3,11 @@
 //! See `schema` for the blocks. A write is stored as it came: one block whose
 //! `first_byte` and `last_byte` are the range it covers, cut only above
 //! `BLOCK_SIZE`, as the engine before the rewrite stored it. A write over bytes that
-//! blocks already hold, in one run of data, changes those bytes where they lie: as
-//! develop did with `write_all_at`, no block is added, cut or trimmed, and the bytes
-//! held do not change. Blocks of one file never overlap: a change that covers part of
+//! blocks already hold, in one run of data, changes those bytes where they lie: it
+//! writes into the blocks with SQLite's incremental blob I/O, in the same transaction,
+//! so no block is added, cut or trimmed, and the bytes held do not change. That needs
+//! the blocks to hold their whole range: `covering` checks it, and a write that does
+//! not meet it is cut as any other change. Blocks of one file never overlap: a change that covers part of
 //! a block trims it, and one that lies inside a block splits it in two. The data of a
 //! block is exactly its range, or null, which is zeros: zeros are not overwritten in
 //! place, they are cut like any other change. A range with no block is a hole. Nothing
