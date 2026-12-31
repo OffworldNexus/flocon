@@ -31,8 +31,11 @@ A write is one block of its own, covering exactly the bytes it wrote, and a writ
 Blocks of a file never overlap: a later write, a hole or a truncation that covers part of a block trims it, or splits it
 in two. A write over bytes that blocks already hold, lying end to end with data and not zeros, is an overwrite: it changes
 those bytes where they lie, and adds, cuts or trims no block. The bytes held do not change either, so the
-column `inode.allocated` stays as it was. A write that reaches past those blocks, or into zeros, is cut as above. A missing
-block is a hole, which reads as zeros. Erasing a file deletes its blocks in batches of at most 8 MiB,
+column `inode.allocated` stays as it was. A write that reaches past those blocks, or into zeros, is cut as above.
+A write at or past the end of the file is an append: it adds its blocks and cuts nothing, so it does not search the block
+table. That relies on no block of a sound image reaching past the end. A damaged image that has one is still read
+correctly: where blocks overlap, the one written last (the higher row) gives the bytes, so an acknowledged write is not
+hidden under damage, and `flocon check` names the overlap. A missing block is a hole, which reads as zeros. Erasing a file deletes its blocks in batches of at most 8 MiB,
 then its row, and the foreign keys delete its names and attributes with it. A directory
 that still holds names is never erased, since its names would go with it, and the names of its files with them: `flocon
 check` reports a directory that holds names and has none. `flocon check` also reports blocks that overlap.

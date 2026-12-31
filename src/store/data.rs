@@ -7,15 +7,17 @@
 //! writes into the blocks with SQLite's incremental blob I/O, in the same transaction,
 //! so no block is added, cut or trimmed, and the bytes held do not change. That needs
 //! the blocks to hold their whole range: `covering` checks it, and a write that does
-//! not meet it is cut as any other change. Blocks of one file never overlap: a change that covers part of
-//! a block trims it, and one that lies inside a block splits it in two. The data of a
-//! block is exactly its range, or null, which is zeros: zeros are not overwritten in
-//! place, they are cut like any other change. A range with no block is a hole. Nothing
-//! lies past the end of the file:
-//! no block reaches past `size`, so growing a file is only a matter of changing its
-//! size. No block is longer than `BLOCK_SIZE`, so a block that covers a byte starts
-//! at most `BLOCK_SIZE - 1` bytes before it: every search looks that far back, and no
-//! further. A block that starts before byte 0 is damage, and a search never returns it.
+//! not meet it is cut as any other change. Blocks of one file never overlap: a change
+//! that covers part of a block trims it, and one that lies inside a block splits it in
+//! two. The data of a block is exactly its range, or null, which is zeros: zeros are
+//! not overwritten in place, they are cut like any other change. A range with no block
+//! is a hole. Nothing lies past the end of the file: no block reaches past `size`, so
+//! growing a file is only a matter of changing its size, and an append runs no search.
+//! A damaged image may have a block past `size`: `check` reports it, and reads give the
+//! row written last where blocks overlap. No block is longer than `BLOCK_SIZE`, so a
+//! block that covers a byte starts at most `BLOCK_SIZE - 1` bytes before it: every
+//! search looks that far back, and no further. A block that starts before byte 0 is
+//! damage, and a search never returns it.
 
 use rusqlite::blob::Blob;
 use rusqlite::{Connection, MAIN_DB, params};
@@ -41,12 +43,15 @@ fn add_allocated(conn: &Connection, ino: Ino, delta: i64) -> Result<u64> {
             "update inode set allocated = allocated + ? where id = ? returning allocated",
         )?
         .query_row(params![delta, ino as i64], |r| r.get(0))?;
-    u64::try_from(now).map_err(|_| {
-        Error::Image(format!(
-            "inode {ino} has {} bytes allocated, and a change of {delta} bytes makes it negative: the image is damaged",
-            now.wrapping_sub(delta)
-        ))
-    })
+    // A row that was negative before the change is damage too: a change that adds bytes
+    // to it must not hide that by making it positive.
+    let before = now.wrapping_sub(delta);
+    if now < 0 || before < 0 {
+        return Err(Error::Image(format!(
+            "inode {ino} has {before} bytes allocated, and a change of {delta} bytes makes it {now}: the image is damaged"
+        )));
+    }
+    Ok(now as u64)
 }
 
 /// Changes the bytes that the blocks of `inode` hold by `delta`, in its row and in
@@ -71,6 +76,8 @@ fn scan(
     if from >= to {
         return Ok(());
     }
+    #[cfg(test)]
+    SEARCHES.with(|s| s.set(s.get() + 1));
     // A block that covers `from` starts at most `BLOCK_SIZE - 1` bytes before it, so the
     // window starts there. The window never reaches below byte 0: a block that starts
     // before it is damage, and is not returned.
@@ -106,11 +113,18 @@ fn read(conn: &Connection, ino: Ino, offset: u64, buf: &mut [u8]) -> Result<()> 
         return Ok(());
     }
     let end = offset + buf.len() as u64;
-    let mut blob: Option<Blob<'_>> = None;
+    // Blocks of a sound image do not overlap. A damaged image may have them, and then
+    // the row written last wins, in id order: a write is never hidden under older damage.
+    let mut found = Vec::new();
     scan(conn, ino, offset, end, |row, first, _, len| {
-        if len == 0 {
-            return Ok(true);
+        if len > 0 {
+            found.push((row, first, len));
         }
+        Ok(true)
+    })?;
+    found.sort_unstable();
+    let mut blob: Option<Blob<'_>> = None;
+    for (row, first, len) in found {
         let blob = match &mut blob {
             Some(blob) => {
                 blob.reopen(row)?;
@@ -124,8 +138,8 @@ fn read(conn: &Connection, ino: Ino, offset: u64, buf: &mut [u8]) -> Result<()> 
             let target = &mut buf[(from - offset) as usize..(to - offset) as usize];
             blob.read_at_exact(target, (from - first) as usize)?;
         }
-        Ok(true)
-    })
+    }
+    Ok(())
 }
 
 /// Bytes of the blocks that a write of `from..to` cuts. A block the write covers in
@@ -245,7 +259,11 @@ fn trim_end(conn: &Connection, row: i64, first: u64, from: u64) -> Result<i64> {
 /// the inode.
 pub fn write(conn: &Connection, inode: &mut Inode, offset: u64, data: &[u8]) -> Result<()> {
     let end = offset + data.len() as u64;
-    if let Some(blocks) = covering(conn, inode.ino, offset, end)? {
+    // At or past the end, no block is there to overwrite or to cut: a sound image has
+    // none past `size` (`check` reports one that has). So an append runs no search.
+    if offset < inode.size
+        && let Some(blocks) = covering(conn, inode.ino, offset, end)?
+    {
         for (row, first, last) in blocks {
             let from = first.max(offset);
             let to = (last + 1).min(end);
@@ -259,7 +277,9 @@ pub fn write(conn: &Connection, inode: &mut Inode, offset: u64, data: &[u8]) -> 
     let mut at = offset;
     for part in data.chunks(BLOCK_SIZE) {
         let end = at + part.len() as u64;
-        carve(conn, inode, at, end)?;
+        if at < inode.size {
+            carve(conn, inode, at, end)?;
+        }
         let len: i64 = conn
             .prepare_cached(
                 "insert into block (inode_id, first_byte, last_byte, data) values (?, ?, ?, ?) \
@@ -375,6 +395,10 @@ impl Store {
         // place cuts nothing, so it reserves for what it stores only.
         self.mutate_with(
             |conn| {
+                // An append changes no block, see `write`: nothing lies past the end.
+                if offset >= Inode::load_row(conn, ino)?.size {
+                    return Ok(data.len() as u64);
+                }
                 if covering(conn, ino, offset, end)?.is_some() {
                     return Ok(data.len() as u64);
                 }
@@ -487,5 +511,45 @@ impl Store {
             dest += n;
         }
         Ok(copied)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Searches of the block table made by this thread, see `scan`: a test counts them.
+    static SEARCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::store::{New, Options, ROOT, Store, create};
+
+    use super::SEARCHES;
+
+    /// A write at the end of a file is an insert: no search of the block table, for
+    /// the blocks it would cut, and none for the blocks it would overwrite.
+    #[test]
+    fn an_append_searches_no_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image");
+        create(&path, 0o755, 0, 0).unwrap();
+        let store = Store::open(&path, Options::default()).unwrap();
+        let file = New {
+            mode: libc::S_IFREG | 0o644,
+            ..New::default()
+        };
+        let ino = store.create(ROOT, b"f", &file).unwrap().ino;
+        store.write_file(ino, 0, &[1; 4096], false).unwrap();
+        store.sync().unwrap();
+        let before = SEARCHES.with(|s| s.get());
+        for i in 1..=8 {
+            store.write_file(ino, 4096 * i, &[2; 4096], false).unwrap();
+        }
+        let searches = SEARCHES.with(|s| s.get()) - before;
+        assert_eq!(
+            searches, 0,
+            "appends searched the block table {searches} times"
+        );
+        store.close().unwrap();
     }
 }

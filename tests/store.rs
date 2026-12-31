@@ -1788,7 +1788,7 @@ fn the_row_counts_the_bytes_of_the_blocks_on_every_path() {
 #[test]
 fn a_damaged_allocation_stops_the_store_with_an_error() {
     type Change = fn(&Store, Ino, u64) -> store::Result<()>;
-    let cases: [(i64, &str, Change); 4] = [
+    let cases: [(i64, &str, Change); 5] = [
         (0, "truncation", |s, ino, _| {
             s.setattr(
                 ino,
@@ -1819,6 +1819,10 @@ fn a_damaged_allocation_stops_the_store_with_an_error() {
         }),
         (-5, "growth", |s, ino, chunk| {
             s.write_file(ino, 3 * chunk, &[2; 3], false)
+        }),
+        // Six bytes would make the damaged row positive: it is refused all the same.
+        (-5, "growth that makes the row positive", |s, ino, chunk| {
+            s.write_file(ino, 3 * chunk, &[2; 6], false)
         }),
     ];
     let chunk = CHUNK as usize;
@@ -1958,4 +1962,111 @@ fn the_count_of_files_follows_the_table() {
         "erased after the open"
     );
     close(&image, &store);
+}
+
+/// A block that starts past the end of its file is damage, and `check` reports it. A write
+/// at the end then lands in a block of its own, over that damage, and the read gives the
+/// write where they overlap: no byte written is hidden under the damaged block. `check`
+/// names the overlap.
+#[test]
+fn a_write_at_the_end_wins_over_a_damaged_block_past_it() {
+    let image = image();
+    let store = open(&image);
+    let ino = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
+    store.write_file(ino, 0, &[1; 1000], false).unwrap();
+    store.close().unwrap();
+    // A block of 9s at 1500 to 1999, past the end of 1000 bytes, with its bytes counted.
+    let conn = rusqlite::Connection::open(&image.path).unwrap();
+    conn.execute(
+        "insert into block (inode_id, first_byte, last_byte, data) values (?, 1500, 1999, ?)",
+        params![ino as i64, vec![9u8; 500]],
+    )
+    .unwrap();
+    conn.execute(
+        "update inode set allocated = allocated + 500 where id = ?",
+        [ino as i64],
+    )
+    .unwrap();
+    drop(conn);
+    let store = open(&image);
+    store.write_file(ino, 1000, &[2; 2000], false).unwrap();
+    let mut buf = Vec::new();
+    store.read_file(ino, 0, 3000, &mut buf).unwrap();
+    store.close().unwrap();
+    let mut expected = vec![1u8; 1000];
+    expected.extend([2u8; 2000]);
+    assert!(
+        buf == expected,
+        "a write at the end is hidden under damage past it"
+    );
+    let report = check(&image.path).unwrap();
+    assert!(
+        report.iter().any(|problem| problem
+            .contains("blocks at bytes 1000 to 2999 and 1500 to 1999, which overlap")),
+        "check does not name the overlap: {report:?}"
+    );
+}
+
+/// A damaged image has a block past the size of its file. A write at the end, which covers
+/// none of the damage, leaves the damaged block in the image: no byte is lost. `check`
+/// names the block that is past the end.
+#[test]
+fn a_write_at_the_end_keeps_the_damage_past_it_and_check_names_it() {
+    let image = image();
+    let store = open(&image);
+    let ino = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
+    store.write_file(ino, 0, &[1; 1000], false).unwrap();
+    store.close().unwrap();
+    let conn = rusqlite::Connection::open(&image.path).unwrap();
+    conn.execute(
+        "insert into block (inode_id, first_byte, last_byte, data) values (?, 1500, 1999, ?)",
+        params![ino as i64, vec![9u8; 500]],
+    )
+    .unwrap();
+    conn.execute(
+        "update inode set allocated = allocated + 500 where id = ?",
+        [ino as i64],
+    )
+    .unwrap();
+    drop(conn);
+    let store = open(&image);
+    store.write_file(ino, 1000, &[2; 300], false).unwrap();
+    store.close().unwrap();
+    assert_eq!(
+        blocks(&image, ino),
+        [
+            (0, 999, Some(1000)),
+            (1000, 1299, Some(300)),
+            (1500, 1999, Some(500)),
+        ],
+        "the write or the damage is not in the image"
+    );
+    let report = check(&image.path).unwrap();
+    assert!(
+        report
+            .iter()
+            .any(|p| p.contains("at byte 1500 is past the end")),
+        "check does not name the block past the end: {report:?}"
+    );
+}
+
+/// A write at the end of a file is stored as a block of its own, covering exactly its
+/// bytes: appends do not merge with the blocks before them, as the engine stored them.
+#[test]
+fn an_append_is_stored_as_a_block_of_its_own() {
+    let image = image();
+    let store = open(&image);
+    let ino = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
+    store.write_file(ino, 0, &[1; 1000], false).unwrap();
+    store.write_file(ino, 1000, &[2; 1000], false).unwrap();
+    store.write_file(ino, 2000, &[3; 500], false).unwrap();
+    close(&image, &store);
+    assert_eq!(
+        blocks(&image, ino),
+        [
+            (0, 999, Some(1000)),
+            (1000, 1999, Some(1000)),
+            (2000, 2499, Some(500)),
+        ]
+    );
 }

@@ -10,6 +10,11 @@
 - **Overwrites in place:** a write over bytes that blocks already hold, in one run of data, changes those bytes where they
   lie. It adds, cuts and trims no block, and changes no byte count. It needs room only for the bytes it
   stores, so it is not refused on a disk that cannot cut a block. A write over zeros, or past the blocks, is stored as before.
+- **Appends search no block:** a write at or past the end of the file adds its blocks without searching the block table.
+  Where a damaged image has blocks overlapping, a read gives the row written last, so no acknowledged write is hidden under
+  damage.
+- **Negative allocation refused:** a row that is negative before a change is damage, and the change is refused even when
+  it would make the row positive.
 - **`df -i` tells the truth:** it counts the files of the image and the numbers left for new ones, instead of 4 billion
   (`u32::MAX`). Space still limits the files: `df` shows that as before.
 - **No limit on the number of files:** a file's number is the row ID of its inode, 64 bits, instead of 32 bits of chunk
