@@ -5,7 +5,18 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from ..context import Context
-from . import bigcopy, fio, fsyncprobe, metadata, packages, postgres, smallfiles, sourcetree, sqlite
+from . import (
+    appends,
+    bigcopy,
+    fio,
+    fsyncprobe,
+    metadata,
+    packages,
+    postgres,
+    smallfiles,
+    sourcetree,
+    sqlite,
+)  # fmt: skip
 
 WORKLOADS: dict[str, Callable[[Context], None]] = {
     "postgres": postgres.run,
@@ -15,6 +26,7 @@ WORKLOADS: dict[str, Callable[[Context], None]] = {
     "sqlite": sqlite.run,
     "fio": fio.run,
     "big-copy": bigcopy.run,
+    "appends": appends.run,
     "metadata": metadata.run,
     "fsync-probe": fsyncprobe.run,
 }

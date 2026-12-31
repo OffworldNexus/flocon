@@ -8,9 +8,6 @@ use super::error::Result;
 use super::inode::{has_entries, linked};
 use super::{Ino, Inode, Store, data, lock};
 
-/// Blocks erased at once: other operations wait in the meantime.
-const ERASE_CHUNKS: i64 = 128;
-
 /// Which inodes the kernel still uses. A file without a name lives until then.
 pub struct Usage {
     /// How many times the kernel was given each inode, minus how many times it
@@ -126,8 +123,8 @@ impl Store {
                 usage.orphans.remove(&ino);
                 return Ok(true);
             }
-            let erased = data::erase(tx.conn, ino, ERASE_CHUNKS)?;
-            if erased as i64 == ERASE_CHUNKS {
+            // One batch at a time: the other operations run between the batches.
+            if data::erase(tx.conn, ino)? {
                 return Ok(false);
             }
             // The cascading deletes of the model take the attributes with the row.

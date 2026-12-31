@@ -1,12 +1,15 @@
 //! The on-disk format, and how connections to it are configured.
 //!
 //! The tables are the owner's model, as it was before the rewrite of the storage
-//! engine: `migrations/2025-07-05-000001_create_tables/up.sql` at `9bad63d~1`. Two
+//! engine: `migrations/2025-07-05-000001_create_tables/up.sql` at `9bad63d~1`. Three
 //! differences only: the column `inode.allocated`, which holds the bytes the blocks
-//! of a file hold, kept in the transaction of each change of the blocks; and of the
-//! two identical block indexes, `idx_block_range` is the one kept. The engine is
-//! built on the model, not the other way round. Images of the previous format are
-//! refused.
+//! of a file hold, kept by the triggers below; the triggers themselves, which keep
+//! the blocks of a file from overlapping; and of the two identical block indexes,
+//! `idx_block_range` is the one kept. The engine is built on the model, not the other
+//! way round. Images of the previous format are refused.
+//!
+//! Images may be written with plain SQL, so the rules that the reads rely on are
+//! triggers, which every writer meets: no table or column is needed for them.
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
@@ -23,7 +26,7 @@ use super::{ROOT, vfs};
 const APPLICATION_ID: i64 = 0x464c_434e;
 /// Bumped whenever an older Flocon could misread the image. Images of another
 /// format are refused: there is no migration.
-const FORMAT: i64 = 4;
+const FORMAT: i64 = 5;
 pub const PAGE_SIZE: i64 = 4096;
 
 /// The model. Times are nanoseconds since 1970, in `datetime` columns as the model
@@ -32,10 +35,11 @@ pub const PAGE_SIZE: i64 = 4096;
 /// - `inode.id` is the file's number. A new file takes the row ID SQLite gives it.
 /// - A file is erased when no `link` names it any more and nobody uses it. A file
 ///   removed while in use has no `link` row, and its data stays until then.
-/// - `block` rows are the pieces of 64 KiB of a file: `first_byte` and `last_byte`
-///   are the range a piece covers, and its `data` may be shorter than the range,
-///   what is missing reads as zeros. A `null` `data` is zeros too. A missing piece
-///   is a hole.
+/// - `block` rows are the ranges of a file that were written, cut above 1 MiB:
+///   `first_byte` and `last_byte` are the range a block covers, and its `data` is
+///   exactly that range. A block may be of any length: Flocon cuts its own writes at
+///   1 MiB. The blocks of a file never overlap. A `null` `data` is zeros. A range
+///   with no block is a hole.
 const SCHEMA: &str = "
 -- Main inode table to store file/directory metadata
 create table inode (
@@ -44,7 +48,7 @@ create table inode (
     uid integer not null,            -- User ID
     gid integer not null,            -- Group ID
     size integer not null default 0, -- File size in bytes
-    allocated integer not null default 0, -- Bytes its blocks hold: sum(length(block.data))
+    allocated integer not null default 0, -- Bytes its blocks hold: sum(length(block.data)), kept by the triggers
     rdev integer not null default 0, -- Raw device ID
     atime datetime not null,         -- Access time
     mtime datetime not null,         -- Modification time
@@ -89,7 +93,79 @@ create table xattr (
 create index idx_link_child on link(child_id);
 create index idx_block_range on block(inode_id, first_byte, last_byte);
 create index idx_inode_mode on inode(mode);
+
+-- Blocks of a file never overlap, and start at byte 0 or later, whoever writes them.
+-- So the block that covers a byte is the last one that starts at or before it, and
+-- a read finds it with one search, whatever the length of the blocks. A new or moved
+-- block is compared with its two neighbours: with no two others overlapping, those
+-- are the only blocks it can overlap. Each trigger costs two searches of the index.
+create trigger block_range_insert after insert on block
+when new.first_byte < 0
+  or coalesce((select last_byte from block
+               where inode_id = new.inode_id and id != new.id and first_byte <= new.first_byte
+               order by first_byte desc limit 1), -1) >= new.first_byte
+  or coalesce((select first_byte from block
+               where inode_id = new.inode_id and id != new.id and first_byte > new.first_byte
+               order by first_byte limit 1), 9223372036854775807) <= new.last_byte
+begin
+  select raise(abort, 'a block overlaps another block of its file, or starts before byte 0');
+end;
+
+create trigger block_range_update after update of inode_id, first_byte, last_byte on block
+when new.first_byte < 0
+  or coalesce((select last_byte from block
+               where inode_id = new.inode_id and id != new.id and first_byte <= new.first_byte
+               order by first_byte desc limit 1), -1) >= new.first_byte
+  or coalesce((select first_byte from block
+               where inode_id = new.inode_id and id != new.id and first_byte > new.first_byte
+               order by first_byte limit 1), 9223372036854775807) <= new.last_byte
+begin
+  select raise(abort, 'a block overlaps another block of its file, or starts before byte 0');
+end;
+
+-- `inode.allocated` is the sum of the lengths of the blocks of the file. Each change of
+-- a block adds or takes away its bytes, in the same transaction. An inode that is
+-- inserted gets the sum of the blocks it already has, so the value its writer gave is
+-- replaced: blocks may come before their inode when foreign keys are off. No trigger
+-- resets it on an update: that would sum the blocks of a file on each change of one.
+create trigger block_held_insert after insert on block
+begin
+  update inode set allocated = allocated + ifnull(length(new.data), 0) where id = new.inode_id;
+end;
+
+create trigger block_held_delete after delete on block
+begin
+  update inode set allocated = allocated - ifnull(length(old.data), 0) where id = old.inode_id;
+end;
+
+create trigger block_held_update after update of inode_id, data on block
+begin
+  update inode set allocated = allocated - ifnull(length(old.data), 0) where id = old.inode_id;
+  update inode set allocated = allocated + ifnull(length(new.data), 0) where id = new.inode_id;
+end;
+
+create trigger inode_held_insert after insert on inode
+begin
+  update inode set allocated = (select ifnull(sum(length(data)), 0) from block where inode_id = new.id)
+  where id = new.id;
+end;
 ";
+
+/// The triggers of `SCHEMA`. An image without them is not read: its `allocated` and
+/// its blocks are kept by no rule, so reads would be wrong. `check` still reads it.
+pub(super) const TRIGGERS: [&str; 6] = [
+    "block_range_insert",
+    "block_range_update",
+    "block_held_insert",
+    "block_held_delete",
+    "block_held_update",
+    "inode_held_insert",
+];
+
+/// The table that a split of a block passes its tail through, see `data::carve`:
+/// blocks never overlap, so a tail cannot be inserted while the block still covers it.
+const SPLIT_TABLE: &str = "create temp table if not exists block_split (\
+    first_byte integer not null, last_byte integer not null, data blob)";
 
 /// Settings of every connection. `synchronous = NORMAL` keeps the database
 /// consistent through a power cut; the store itself makes commits durable, see
@@ -105,6 +181,7 @@ fn configure(conn: &Connection, cache_kib: usize) -> Result<()> {
          pragma cache_size = -{cache_kib};
          pragma wal_autocheckpoint = 0;"
     ))?;
+    conn.execute_batch(SPLIT_TABLE)?;
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
     conn.set_prepared_statement_cache_capacity(64);
     Ok(())
@@ -168,7 +245,25 @@ pub fn open(path: &Path, cache_kib: usize) -> Result<Connection> {
             )));
         }
     }
-    open_with(path, OpenFlags::SQLITE_OPEN_READ_WRITE, cache_kib)
+    let conn = open_with(path, OpenFlags::SQLITE_OPEN_READ_WRITE, cache_kib)?;
+    // The rules of the blocks and of `allocated` are triggers. An image without them
+    // was made before they existed, and nothing keeps its bytes right: it is not
+    // mounted. Format 5 is not bumped for them, and there is no migration.
+    let found: i64 = conn.query_row(
+        &format!(
+            "select count(*) from sqlite_schema where type = 'trigger' and name in ({})",
+            TRIGGERS.map(|name| format!("'{name}'")).join(", ")
+        ),
+        [],
+        |r| r.get(0),
+    )?;
+    if found != TRIGGERS.len() as i64 {
+        return Err(Error::Image(format!(
+            "{} has no triggers for its blocks, so it was made before they existed: there is no migration, copy the files to a new image",
+            path.display()
+        )));
+    }
+    Ok(conn)
 }
 
 /// Opens an image to look at it. Nothing is written to the image or to an

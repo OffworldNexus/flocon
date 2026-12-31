@@ -13,6 +13,10 @@ use flocon::store::{
 use fuse_backend_rs::api::filesystem::{Context, FileSystem};
 use rusqlite::params;
 
+/// A unit that the tests cut their writes and offsets by. It is not a size of the
+/// store: blocks are cut at `store::BLOCK_SIZE`, and the tests say so where it matters.
+const CHUNK: u64 = 64 * 1024;
+
 struct Image {
     _dir: tempfile::TempDir,
     path: PathBuf,
@@ -314,6 +318,260 @@ fn store_before_wide_number(image: &Image) -> Arc<Store> {
     open(image)
 }
 
+/// The blocks of an inode in the image, in order: first byte, last byte, and the
+/// bytes of data (`None` for zeros). The store must be closed: this reads the image.
+fn blocks(image: &Image, ino: Ino) -> Vec<(i64, i64, Option<i64>)> {
+    let conn = rusqlite::Connection::open(&image.path).unwrap();
+    conn.prepare(
+        "select first_byte, last_byte, length(data) from block where inode_id = ? order by first_byte",
+    )
+    .unwrap()
+    .query_map(params![ino as i64], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    })
+    .unwrap()
+    .map(Result::unwrap)
+    .collect()
+}
+
+/// A write of at most one block that overlaps nothing is one block with exactly its
+/// range; a longer one is cut at the block size, and each cut is a block of its own.
+#[test]
+fn a_write_that_overlaps_nothing_is_one_block_of_its_range() {
+    let block = store::BLOCK_SIZE as i64;
+    let image = image();
+    let store = open(&image);
+    let f = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
+    let g = store.create(ROOT, b"g", &file(0o644)).unwrap().ino;
+    let h = store.create(ROOT, b"h", &file(0o644)).unwrap().ino;
+    store.write_file(f, 5000, &vec![3; 300_000], false).unwrap();
+    store
+        .write_file(g, 0, &vec![4; store::BLOCK_SIZE], false)
+        .unwrap();
+    store
+        .write_file(h, 7, &vec![5; store::BLOCK_SIZE + 1], false)
+        .unwrap();
+    close(&image, &store);
+    assert_eq!(blocks(&image, f), [(5000, 304_999, Some(300_000))]);
+    assert_eq!(blocks(&image, g), [(0, block - 1, Some(block))]);
+    assert_eq!(
+        blocks(&image, h),
+        [
+            (7, 7 + block - 1, Some(block)),
+            (7 + block, 7 + block, Some(1))
+        ]
+    );
+}
+
+/// A write over bytes that blocks already hold changes them where they lie: no block is
+/// added, cut or trimmed, and the bytes held do not change. Two blocks in a row are one
+/// run of data, and a write over both is in place too.
+#[test]
+fn an_overwrite_of_block_data_changes_the_bytes_in_place() {
+    let image = image();
+    let store = open(&image);
+    let ino = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
+    store.write_file(ino, 0, &[1; 1000], false).unwrap();
+    store.write_file(ino, 1000, &[2; 1000], false).unwrap();
+    close(&image, &store);
+    let before = blocks(&image, ino);
+    assert_eq!(before, [(0, 999, Some(1000)), (1000, 1999, Some(1000))]);
+    let store = open(&image);
+    let held = store.getattr(ino).unwrap().alloc;
+    store.write_file(ino, 900, &[3; 200], false).unwrap(); // across both blocks
+    store.write_file(ino, 150, &[4; 50], false).unwrap(); // inside one block
+    let after = store.getattr(ino).unwrap().alloc;
+    let mut buf = Vec::new();
+    store.read_file(ino, 0, 2000, &mut buf).unwrap();
+    close(&image, &store);
+    assert_eq!(
+        blocks(&image, ino),
+        before,
+        "an overwrite changed the blocks"
+    );
+    assert_eq!(after, held, "an overwrite changed the bytes held");
+    let mut expected = [vec![1u8; 1000], vec![2u8; 1000]].concat();
+    expected[150..200].fill(4);
+    expected[900..1100].fill(3);
+    assert!(
+        buf == expected,
+        "the overwrites did not land where they were written"
+    );
+}
+
+/// A block that holds no data (null, which reads as zeros) is not written in place: there
+/// is no data to write into. The write cuts it like any other change, and the store keeps
+/// working and the image stays sound.
+#[test]
+fn a_write_over_a_null_block_cuts_it_and_keeps_the_image_sound() {
+    let image = image();
+    let store = open(&image);
+    let ino = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
+    store.write_file(ino, 0, &[1; 1000], false).unwrap();
+    store.write_file(ino, 2000, &[2; 1000], false).unwrap();
+    close(&image, &store);
+    // The hole 1000 to 1999 gets a null block: zeros, and no bytes held.
+    let conn = rusqlite::Connection::open(&image.path).unwrap();
+    conn.execute(
+        "insert into block (inode_id, first_byte, last_byte, data) values (?, 1000, 1999, NULL)",
+        [ino as i64],
+    )
+    .unwrap();
+    drop(conn);
+    let store = open(&image);
+    store.write_file(ino, 1500, &[5; 10], false).unwrap();
+    let mut buf = Vec::new();
+    store.read_file(ino, 0, 3000, &mut buf).unwrap();
+    close(&image, &store);
+    let mut expected = vec![0u8; 3000];
+    expected[..1000].fill(1);
+    expected[1500..1510].fill(5);
+    expected[2000..].fill(2);
+    assert!(
+        buf == expected,
+        "a write over a null block changed the wrong bytes"
+    );
+}
+
+/// A block that holds fewer bytes than its range is damage, and `check` reports it. A
+/// write past the data of such a block is not written in place: that would write past
+/// the end of the data. It is cut, the write lands, the store keeps working, and the
+/// report still names the damaged blocks.
+#[test]
+fn a_write_past_the_data_of_a_short_block_is_cut_and_check_names_it() {
+    let image = image();
+    let store = open(&image);
+    let ino = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
+    let other = store.create(ROOT, b"g", &file(0o644)).unwrap().ino;
+    store.write_file(ino, 4000, &[3; 1000], false).unwrap();
+    store.close().unwrap();
+    // Block 4000 to 4999 keeps 500 of its 1000 bytes, and the row counts the 500.
+    let conn = rusqlite::Connection::open(&image.path).unwrap();
+    conn.execute(
+        "update block set data = substr(data, 1, 500) where inode_id = ?",
+        [ino as i64],
+    )
+    .unwrap();
+    conn.execute(
+        "update inode set allocated = allocated - 500 where id = ?",
+        [ino as i64],
+    )
+    .unwrap();
+    drop(conn);
+    let store = open(&image);
+    store
+        .write_file(ino, 4600, &[5; 10], false)
+        .expect("a write past the data of a short block is cut, not refused");
+    let mut buf = Vec::new();
+    store.read_file(ino, 4600, 10, &mut buf).unwrap();
+    assert_eq!(buf, [5; 10], "the write past the data did not land");
+    store.write_file(other, 0, &[7; 5], false).unwrap();
+    buf.clear();
+    store.read_file(other, 0, 5, &mut buf).unwrap();
+    assert_eq!(buf, [7; 5], "the store stopped working after the write");
+    store.close().unwrap();
+    let report = check(&image.path).unwrap();
+    for part in [
+        "covers bytes 4000 to 4599, but holds 500 bytes",
+        "covers bytes 4610 to 4999, but holds 0 bytes",
+    ] {
+        assert!(
+            report.iter().any(|problem| problem.contains(part)),
+            "check does not name the short block ({part}): {report:?}"
+        );
+    }
+}
+
+/// Overlapping writes, truncations and holes leave no block that overlaps another, and
+/// the file holds the bytes that the same changes give to a plain array.
+#[test]
+fn overlapping_changes_leave_no_overlapping_block_and_the_right_bytes() {
+    let image = image();
+    let store = open(&image);
+    let ino = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
+    let mut model: Vec<u8> = Vec::new();
+    fn write(store: &Store, ino: Ino, model: &mut Vec<u8>, at: usize, data: &[u8]) {
+        store.write_file(ino, at as u64, data, false).unwrap();
+        if model.len() < at + data.len() {
+            model.resize(at + data.len(), 0);
+        }
+        model[at..at + data.len()].copy_from_slice(data);
+    }
+    write(&store, ino, &mut model, 0, &[1; 1000]);
+    write(&store, ino, &mut model, 500, &[2; 1000]);
+    write(&store, ino, &mut model, 100, &[3; 50]);
+    write(&store, ino, &mut model, 1200, &[4; 10]);
+    write(&store, ino, &mut model, 0, &vec![5; store::BLOCK_SIZE + 10]);
+    write(&store, ino, &mut model, 900_000, &[6; 300]);
+    store
+        .fallocate(
+            ino,
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+            1000,
+            1000,
+        )
+        .unwrap();
+    model[1000..2000].fill(0);
+    store
+        .fallocate(ino, libc::FALLOC_FL_ZERO_RANGE, 1_048_570, 20)
+        .unwrap();
+    // Without KEEP_SIZE, a zeroed range past the end extends the file.
+    model.resize(1_048_590, 0);
+    model[1_048_570..1_048_590].fill(0);
+    store
+        .setattr(
+            ino,
+            &Changes {
+                size: Some(1_048_576),
+                ..Changes::default()
+            },
+        )
+        .unwrap();
+    model.truncate(1_048_576);
+    write(&store, ino, &mut model, 1_048_000, &[7; 2000]);
+    let mut buf = Vec::new();
+    store.read_file(ino, 0, 1 << 21, &mut buf).unwrap();
+    assert_eq!(buf, model);
+    store.sync().unwrap();
+    close(&image, &store);
+    let store = open(&image);
+    store.read_file(ino, 0, 1 << 21, &mut buf).unwrap();
+    assert_eq!(buf, model);
+    close(&image, &store);
+}
+
+/// Two writes that touch are one run of data for a seek, whatever block each is in,
+/// and a hole is found after a gap between them.
+#[test]
+fn seeks_see_adjacent_writes_as_one_run() {
+    let image = image();
+    let store = open(&image);
+    let ino = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
+    store.write_file(ino, 0, &[1; 100], false).unwrap();
+    store.write_file(ino, 100, &[2; 100], false).unwrap();
+    let seek = |store: &Store, at: u64, what: store::Seek| store.seek(ino, at, what).unwrap();
+    let check_runs = |store: &Store| {
+        assert_eq!(seek(store, 0, store::Seek::Data), 0);
+        assert_eq!(seek(store, 0, store::Seek::Hole), 200);
+        assert_eq!(seek(store, 150, store::Seek::Data), 150);
+        assert_eq!(seek(store, 150, store::Seek::Hole), 200);
+    };
+    check_runs(&store);
+    // A gap of 100 bytes, then one more write.
+    store.write_file(ino, 300, &[3; 100], false).unwrap();
+    assert_eq!(seek(&store, 0, store::Seek::Hole), 200);
+    assert_eq!(seek(&store, 200, store::Seek::Data), 300);
+    assert_eq!(seek(&store, 250, store::Seek::Data), 300);
+    assert_eq!(seek(&store, 300, store::Seek::Hole), 400);
+    store.sync().unwrap();
+    close(&image, &store);
+
+    let store = open(&image);
+    check_runs(&store);
+    assert_eq!(seek(&store, 200, store::Seek::Data), 300);
+    close(&image, &store);
+}
+
 /// The format number of an image, as SQLite holds it.
 fn format_of(path: &Path) -> i64 {
     rusqlite::Connection::open(path)
@@ -331,15 +589,15 @@ fn a_file_numbered_above_32_bits_works_like_any_other() {
     let store = store_before_wide_number(&image);
     let big = store.create(ROOT, b"big", &file(0o644)).unwrap().ino;
     assert_eq!(big, 1 << 32);
-    let chunk = store::CHUNK as u64;
-    let data: Vec<u8> = (0..3 * store::CHUNK + 100)
+    let chunk = CHUNK;
+    let data: Vec<u8> = (0..3 * CHUNK as usize + 100)
         .map(|i| (i % 251) as u8)
         .collect();
     store.write_file(big, 0, &data, false).unwrap();
-    // A chunk after a hole, so that the chunks of the file are not all next to each other.
+    // Data after a hole, so that the file is not one block.
     store.write_file(big, 5 * chunk, b"tail", false).unwrap();
     close(&image, &store);
-    assert_eq!(format_of(&image.path), 4);
+    assert_eq!(format_of(&image.path), 5);
     let store = open(&image);
     let mut buf = Vec::new();
     store.read_file(big, 0, data.len(), &mut buf).unwrap();
@@ -370,7 +628,7 @@ fn a_file_numbered_above_32_bits_works_like_any_other() {
     );
     assert_eq!(
         store.seek(big, 3 * chunk, store::Seek::Hole).unwrap(),
-        4 * chunk
+        3 * chunk + 100
     );
     store
         .setattr(
@@ -596,11 +854,11 @@ fn an_image_of_an_unknown_format_is_refused() {
     let image = image();
     rusqlite::Connection::open(&image.path)
         .unwrap()
-        .pragma_update(None, "user_version", 5)
+        .pragma_update(None, "user_version", 6)
         .unwrap();
     match Store::open(&image.path, Options::default()) {
-        Err(Error::Image(msg)) => assert!(msg.contains("format 5"), "{msg}"),
-        other => panic!("an image of format 5 was opened: {:?}", other.err()),
+        Err(Error::Image(msg)) => assert!(msg.contains("format 6"), "{msg}"),
+        other => panic!("an image of format 6 was opened: {:?}", other.err()),
     }
 }
 
@@ -931,7 +1189,7 @@ fn a_file_reports_the_bytes_its_blocks_hold_through_every_change() {
             },
         ]
     };
-    let chunk = flocon::store::CHUNK;
+    let chunk = CHUNK as usize;
     let ino = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
     assert_eq!(names(&store, ino, b"f"), [(0, 0); 3]);
     store
@@ -966,13 +1224,13 @@ fn a_file_reports_the_bytes_its_blocks_hold_through_every_change() {
         [(3 * chunk as u64, 2 * chunk as u64); 3]
     );
     // Over the hole again, and a shorter file: only what is left is held.
-    // The piece starts at its first byte written: 5 zeros, then 10 bytes.
+    // The block is what was written, and the zeros before it are a hole.
     store
         .write_file(ino, chunk as u64 + 5, &[2; 10], false)
         .unwrap();
     assert_eq!(
         names(&store, ino, b"f"),
-        [(3 * chunk as u64, 2 * chunk as u64 + 15); 3]
+        [(3 * chunk as u64, 2 * chunk as u64 + 10); 3]
     );
     store
         .setattr(
@@ -983,13 +1241,15 @@ fn a_file_reports_the_bytes_its_blocks_hold_through_every_change() {
             },
         )
         .unwrap();
-    let held = chunk as u64 + 7;
-    assert_eq!(names(&store, ino, b"f"), [(held, held); 3]);
+    // The first block, whole, and the two bytes of the second that are left.
+    let held = chunk as u64 + 2;
+    let size = chunk as u64 + 7;
+    assert_eq!(names(&store, ino, b"f"), [(size, held); 3]);
     store.sync().unwrap();
     close(&image, &store);
 
     let store = open(&image);
-    assert_eq!(names(&store, ino, b"f"), [(held, held); 3]);
+    assert_eq!(names(&store, ino, b"f"), [(size, held); 3]);
     store.unlink(ROOT, b"f").unwrap();
     close(&image, &store);
 }
@@ -1389,28 +1649,28 @@ fn the_row_counts_the_bytes_of_the_blocks_on_every_path() {
         open(&image)
     };
     let alloc = |store: &Store, ino: Ino| store.getattr(ino).unwrap().alloc;
-    let chunk = store::CHUNK as u64;
+    let chunk = CHUNK;
+    let block = store::BLOCK_SIZE as u64;
     let f = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
 
-    // New blocks, then pieces that grow, and one that is written over in place.
+    // New blocks, then a write over a block that splits it, and one past the others.
     store.write_file(f, 0, &[1; 100], false).unwrap();
     assert_eq!(alloc(&store, f), 100);
     let store = restart(store);
     assert_eq!(alloc(&store, f), 100);
     store.write_file(f, 100, &[2; 100], false).unwrap();
     store.write_file(f, 10, &[3; 5], false).unwrap();
-    // A piece that grows takes a power of two, from 4 KiB: its block holds 4096 bytes.
-    assert_eq!(alloc(&store, f), 4096);
-    // The first piece fills up, and the second starts.
+    // The bytes written over are not counted twice: the block of 100 bytes is cut.
+    assert_eq!(alloc(&store, f), 200);
     store.write_file(f, chunk - 10, &[4; 30], false).unwrap();
-    assert_eq!(alloc(&store, f), chunk + 20);
-    // A piece after a hole.
+    assert_eq!(alloc(&store, f), 230);
+    // A block after a hole.
     store.write_file(f, 3 * chunk, &[5; 5], false).unwrap();
-    assert_eq!(alloc(&store, f), chunk + 25);
+    assert_eq!(alloc(&store, f), 235);
     let store = restart(store);
-    assert_eq!(alloc(&store, f), chunk + 25);
+    assert_eq!(alloc(&store, f), 235);
 
-    // A hole over a whole piece: its bytes are not held any more.
+    // A hole over the block that ends after it: the block keeps what is before the hole.
     store
         .fallocate(
             f,
@@ -1419,13 +1679,13 @@ fn the_row_counts_the_bytes_of_the_blocks_on_every_path() {
             chunk,
         )
         .unwrap();
-    assert_eq!(alloc(&store, f), chunk + 5);
-    // Zeroing inside a piece keeps its length.
+    assert_eq!(alloc(&store, f), 215);
+    // Zeroing inside a block takes the bytes of the range away, and keeps the rest.
     store
         .fallocate(f, libc::FALLOC_FL_ZERO_RANGE, 10, 20)
         .unwrap();
-    assert_eq!(alloc(&store, f), chunk + 5);
-    // Making a hole at the end of a piece takes its last bytes away.
+    assert_eq!(alloc(&store, f), 195);
+    // A hole over the last bytes of a block takes them away.
     store
         .fallocate(
             f,
@@ -1434,10 +1694,10 @@ fn the_row_counts_the_bytes_of_the_blocks_on_every_path() {
             5,
         )
         .unwrap();
-    assert_eq!(alloc(&store, f), chunk);
+    assert_eq!(alloc(&store, f), 190);
     let store = restart(store);
 
-    // Truncating inside the last piece keeps what is left; growing adds nothing.
+    // Truncating inside the last block keeps what is left; growing adds nothing.
     store
         .setattr(
             f,
@@ -1447,7 +1707,7 @@ fn the_row_counts_the_bytes_of_the_blocks_on_every_path() {
             },
         )
         .unwrap();
-    assert_eq!(alloc(&store, f), chunk - 3);
+    assert_eq!(alloc(&store, f), 187);
     store
         .setattr(
             f,
@@ -1457,7 +1717,7 @@ fn the_row_counts_the_bytes_of_the_blocks_on_every_path() {
             },
         )
         .unwrap();
-    assert_eq!(alloc(&store, f), chunk - 3);
+    assert_eq!(alloc(&store, f), 187);
 
     // A copy holds what it copied, the zeros of the holes included.
     let g = store.create(ROOT, b"g", &file(0o644)).unwrap().ino;
@@ -1476,21 +1736,22 @@ fn the_row_counts_the_bytes_of_the_blocks_on_every_path() {
     assert_eq!(alloc(&store, l), 15);
 
     // A file replaced by a rename is erased in batches, after which its bytes are
-    // gone. 300 blocks take three batches of 128, so the erasure cannot end in one.
+    // gone. Its blocks take more than one batch of erasure, so it cannot end in one.
     let big = store.create(ROOT, b"big", &file(0o644)).unwrap().ino;
     store
         .write_file(big, 0, &vec![6; 300 * chunk as usize], false)
         .unwrap();
     assert_eq!(alloc(&store, big), 300 * chunk);
+    assert!(300 * chunk > 2 * block);
     store
         .rename(ROOT, b"f", ROOT, b"big", RenameMode::Replace, (0, 0))
         .unwrap();
-    assert_eq!(alloc(&store, f), chunk - 3);
+    assert_eq!(alloc(&store, f), 187);
     eventually("the replaced file is erased", || {
         !store.exists(big).unwrap()
     });
     let store = restart(store);
-    assert_eq!(alloc(&store, f), chunk - 3);
+    assert_eq!(alloc(&store, f), 187);
     close(&image, &store);
 }
 
@@ -1501,7 +1762,7 @@ fn the_row_counts_the_bytes_of_the_blocks_on_every_path() {
 #[test]
 fn a_damaged_allocation_stops_the_store_with_an_error() {
     type Change = fn(&Store, Ino, u64) -> store::Result<()>;
-    let cases: [(i64, &str, Change); 4] = [
+    let cases: [(i64, &str, Change); 5] = [
         (0, "truncation", |s, ino, _| {
             s.setattr(
                 ino,
@@ -1533,8 +1794,12 @@ fn a_damaged_allocation_stops_the_store_with_an_error() {
         (-5, "growth", |s, ino, chunk| {
             s.write_file(ino, 3 * chunk, &[2; 3], false)
         }),
+        // Six bytes would make the damaged row positive: it is refused all the same.
+        (-5, "growth that makes the row positive", |s, ino, chunk| {
+            s.write_file(ino, 3 * chunk, &[2; 6], false)
+        }),
     ];
-    let chunk = store::CHUNK;
+    let chunk = CHUNK as usize;
     for (damaged, what, change) in cases {
         let image = image();
         let store = open(&image);
@@ -1581,40 +1846,43 @@ fn a_damaged_allocation_stops_the_store_with_an_error() {
 /// Erasing a file whose row is damaged must not fail. The row goes away with the
 /// file: a failed erasure would be queued again at every start, and the store would
 /// stop at every mount. The store keeps working, and the image checks clean once the
-/// file is gone.
+/// file is gone. A file that is damaged in its count, whether too small or negative,
+/// can be unlinked and erased: a change of its blocks is refused, its name is not.
 #[test]
 fn a_damaged_allocation_does_not_stop_the_erasure_of_its_file() {
-    let chunk = store::CHUNK;
-    let image = image();
-    let store = open(&image);
-    let ino = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
-    store
-        .write_file(ino, 0, &vec![1; 3 * chunk], false)
+    let chunk = CHUNK as usize;
+    for damaged in [0i64, -5] {
+        let image = image();
+        let store = open(&image);
+        let ino = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
+        store
+            .write_file(ino, 0, &vec![1; 3 * chunk], false)
+            .unwrap();
+        close(&image, &store);
+
+        let conn = rusqlite::Connection::open(&image.path).unwrap();
+        conn.execute(
+            "update inode set allocated = ? where id = ?",
+            params![damaged, ino as i64],
+        )
         .unwrap();
-    close(&image, &store);
+        drop(conn);
 
-    let conn = rusqlite::Connection::open(&image.path).unwrap();
-    conn.execute(
-        "update inode set allocated = 0 where id = ?",
-        params![ino as i64],
-    )
-    .unwrap();
-    drop(conn);
+        let store = open(&image);
+        store.unlink(ROOT, b"f").unwrap();
+        store.sync().unwrap();
+        eventually("the unlinked damaged file is erased", || {
+            !store.exists(ino).unwrap()
+        });
+        let g = store.create(ROOT, b"g", &file(0o644)).unwrap().ino;
+        store.write_file(g, 0, &[3; 100], false).unwrap();
+        close(&image, &store);
 
-    let store = open(&image);
-    store.unlink(ROOT, b"f").unwrap();
-    store.sync().unwrap();
-    eventually("the unlinked damaged file is erased", || {
-        !store.exists(ino).unwrap()
-    });
-    let g = store.create(ROOT, b"g", &file(0o644)).unwrap().ino;
-    store.write_file(g, 0, &[3; 100], false).unwrap();
-    close(&image, &store);
-
-    let store = open(&image);
-    assert_eq!(store.getattr(g).unwrap().size, 100);
-    store.unlink(ROOT, b"g").unwrap();
-    close(&image, &store);
+        let store = open(&image);
+        assert_eq!(store.getattr(g).unwrap().size, 100, "allocated {damaged}");
+        store.unlink(ROOT, b"g").unwrap();
+        close(&image, &store);
+    }
 }
 
 /// The rows of the table `inode`, counted by another connection, as the image holds them.
@@ -1670,5 +1938,362 @@ fn the_count_of_files_follows_the_table() {
         (2, 2),
         "erased after the open"
     );
+    close(&image, &store);
+}
+
+/// A write at the end of a file is stored as a block of its own, covering exactly its
+/// bytes: appends do not merge with the blocks before them, as the engine stored them.
+#[test]
+fn an_append_is_stored_as_a_block_of_its_own() {
+    let image = image();
+    let store = open(&image);
+    let ino = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
+    store.write_file(ino, 0, &[1; 1000], false).unwrap();
+    store.write_file(ino, 1000, &[2; 1000], false).unwrap();
+    store.write_file(ino, 2000, &[3; 500], false).unwrap();
+    close(&image, &store);
+    assert_eq!(
+        blocks(&image, ino),
+        [
+            (0, 999, Some(1000)),
+            (1000, 1999, Some(1000)),
+            (2000, 2499, Some(500)),
+        ]
+    );
+}
+
+/// The bytes of a block that a builder writes: not a repeat of a shorter pattern, so a
+/// read at the wrong place is seen.
+fn pattern(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed) ^ (i >> 9) as u8)
+        .collect()
+}
+
+/// A file written with plain SQL, as a builder writes an image: the inode, its name and
+/// one block per (first byte, data). Its bytes are counted by the triggers alone.
+fn sql_file(path: &Path, size: u64, blocks: &[(u64, &[u8])]) -> Ino {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute(
+        "insert into inode (mode, uid, gid, size, atime, mtime, ctime, btime) \
+         values (?, 0, 0, ?, 0, 0, 0, 0)",
+        params![(libc::S_IFREG | 0o644) as i64, size as i64],
+    )
+    .unwrap();
+    let ino = conn.last_insert_rowid();
+    conn.execute(
+        "insert into link (parent_id, child_id, name) values (1, ?, 'f')",
+        [ino],
+    )
+    .unwrap();
+    for (first, data) in blocks {
+        conn.execute(
+            "insert into block (inode_id, first_byte, last_byte, data) values (?, ?, ?, ?)",
+            params![
+                ino,
+                *first as i64,
+                (*first + data.len() as u64 - 1) as i64,
+                *data
+            ],
+        )
+        .unwrap();
+    }
+    ino as Ino
+}
+
+fn allocated_in(path: &Path, ino: Ino) -> i64 {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.query_row(
+        "select allocated from inode where id = ?",
+        [ino as i64],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// A block of any length, written with SQL, is read as it is: a read in the first
+/// megabyte, past it, and across the end of the block.
+#[test]
+fn a_block_of_any_length_written_with_sql_reads_back() {
+    let image = image();
+    let len = 3 << 20;
+    let data = pattern(len, 1);
+    let ino = sql_file(&image.path, len as u64, &[(0, &data)]);
+    let store = open(&image);
+    for (at, n) in [
+        (0usize, 100usize),
+        ((1 << 20) - 7, 20),
+        (1 << 20, 4096),
+        ((2 << 20) + 5, 1000),
+        (len - 10, 10),
+        (0, len),
+    ] {
+        let mut buf = Vec::new();
+        store.read_file(ino, at as u64, n, &mut buf).unwrap();
+        assert_eq!(buf, data[at..at + n], "a read at {at} of {n} bytes");
+    }
+    close(&image, &store);
+    assert_eq!(check(&image.path).unwrap(), Vec::<String>::new());
+    assert_eq!(allocated_in(&image.path, ino), len as i64);
+}
+
+/// A block written with SQL takes writes, a punch and a truncation like any other: the
+/// bytes are the model's, the row counts what is held, and the image checks clean.
+#[test]
+fn a_block_written_with_sql_takes_writes_a_punch_and_a_truncation() {
+    let image = image();
+    let len = 2 << 20;
+    let mut model = pattern(len, 2);
+    let ino = sql_file(&image.path, len as u64, &[(0, &model)]);
+    let store = open(&image);
+    // Over the bytes the block holds: written in place, so no block is added or cut.
+    store
+        .write_file(ino, (1 << 20) + 10, &[7; 20], false)
+        .unwrap();
+    model[(1 << 20) + 10..(1 << 20) + 30].fill(7);
+    assert_eq!(blocks(&image, ino).len(), 1);
+    // A punch inside the block splits it: the bytes on both sides are kept.
+    store
+        .fallocate(
+            ino,
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+            100_000,
+            5000,
+        )
+        .unwrap();
+    model[100_000..105_000].fill(0);
+    // A truncation cuts the tail.
+    store
+        .setattr(
+            ino,
+            &Changes {
+                size: Some(1_500_000),
+                ..Changes::default()
+            },
+        )
+        .unwrap();
+    model.truncate(1_500_000);
+    let mut buf = Vec::new();
+    store.read_file(ino, 0, len, &mut buf).unwrap();
+    assert!(buf == model, "the bytes of the blocks are not the model's");
+    assert_eq!(store.getattr(ino).unwrap().alloc, 1_495_000);
+    close(&image, &store);
+    assert_eq!(
+        blocks(&image, ino),
+        [
+            (0, 99_999, Some(100_000)),
+            (105_000, 1_499_999, Some(1_395_000))
+        ]
+    );
+    assert_eq!(allocated_in(&image.path, ino), 1_495_000);
+    assert_eq!(check(&image.path).unwrap(), Vec::<String>::new());
+}
+
+/// The row counts the bytes of its blocks whatever order the rows come in, and whatever
+/// count its writer gave it: the triggers replace the count with the sum.
+#[test]
+fn allocated_is_the_sum_of_the_blocks_whatever_order_the_rows_come_in() {
+    let image = image();
+    let conn = rusqlite::Connection::open(&image.path).unwrap();
+    conn.execute_batch("pragma foreign_keys = off").unwrap();
+    // Blocks first, then their inode, which gives a count that is wrong.
+    conn.execute(
+        "insert into block (inode_id, first_byte, last_byte, data) values (900, 0, 9, zeroblob(10))",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "insert into block (inode_id, first_byte, last_byte, data) values (900, 20, 24, NULL)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "insert into inode (id, mode, uid, gid, size, allocated, atime, mtime, ctime, btime) \
+         values (900, 33188, 0, 0, 30, 999999, 0, 0, 0, 0)",
+        [],
+    )
+    .unwrap();
+    let held = |ino: i64| -> i64 {
+        conn.query_row("select allocated from inode where id = ?", [ino], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    };
+    // Zeros held as null count nothing.
+    assert_eq!(held(900), 10);
+    // An inode first, with a negative count, then its blocks.
+    conn.execute(
+        "insert into inode (id, mode, uid, gid, size, allocated, atime, mtime, ctime, btime) \
+         values (901, 33188, 0, 0, 30, -7, 0, 0, 0, 0)",
+        [],
+    )
+    .unwrap();
+    assert_eq!(held(901), 0);
+    conn.execute(
+        "insert into block (inode_id, first_byte, last_byte, data) values (901, 0, 3, zeroblob(4))",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "insert into block (inode_id, first_byte, last_byte, data) \
+         values (901, 100, 105, x'010203040506')",
+        [],
+    )
+    .unwrap();
+    assert_eq!(held(901), 10);
+    // A change of a block's bytes, and its removal, follow the same rule.
+    conn.execute(
+        "update block set data = zeroblob(2), last_byte = 1 where inode_id = 901 and first_byte = 0",
+        [],
+    )
+    .unwrap();
+    assert_eq!(held(901), 8);
+    conn.execute(
+        "delete from block where inode_id = 901 and first_byte = 100",
+        [],
+    )
+    .unwrap();
+    assert_eq!(held(901), 2);
+}
+
+/// A block may not overlap another of its file, nor start before byte 0, whoever
+/// writes it: the insert or the change is refused, and the image keeps its blocks.
+#[test]
+fn a_block_that_overlaps_another_or_starts_before_byte_zero_is_refused_by_sql() {
+    let image = image();
+    let one = vec![1u8; 1000];
+    let ino = sql_file(&image.path, 1000, &[(0, &one[..])]);
+    let conn = rusqlite::Connection::open(&image.path).unwrap();
+    let insert = |first: i64, last: i64| {
+        conn.execute(
+            "insert into block (inode_id, first_byte, last_byte, data) values (?, ?, ?, zeroblob(?))",
+            params![ino as i64, first, last, last - first + 1],
+        )
+    };
+    // Touching is not overlapping.
+    insert(1000, 1999).unwrap();
+    for (first, last) in [(500, 1499), (999, 999), (-5, -1), (1500, 1500)] {
+        let message = insert(first, last).unwrap_err().to_string();
+        assert!(
+            message.contains("overlaps another block"),
+            "{first} to {last}: {message}"
+        );
+    }
+    let moved = conn.execute(
+        "update block set first_byte = 500, last_byte = 1000 where inode_id = ? and first_byte = 1000",
+        [ino as i64],
+    );
+    assert!(moved.is_err(), "a change into an overlap was not refused");
+    assert_eq!(
+        blocks(&image, ino),
+        [(0, 999, Some(1000)), (1000, 1999, Some(1000))]
+    );
+}
+
+/// An image without the triggers was made before they existed, and is not mounted.
+#[test]
+fn an_image_without_the_triggers_is_not_mounted() {
+    let image = image();
+    let conn = rusqlite::Connection::open(&image.path).unwrap();
+    conn.execute_batch("drop trigger block_held_insert")
+        .unwrap();
+    drop(conn);
+    match Store::open(&image.path, Options::default()) {
+        Err(Error::Image(message)) => assert!(message.contains("triggers"), "{message}"),
+        Err(e) => panic!("not an image error: {e}"),
+        Ok(_) => panic!("an image without its triggers was mounted"),
+    }
+}
+
+/// A block of a damaged image lies past the end of its file. A write at the end that
+/// would overlap it is refused, and the write is lost but nothing else: the image keeps
+/// its blocks, and `check` names the one past the end.
+#[test]
+fn a_write_over_a_damaged_block_past_the_end_is_refused_and_loses_nothing() {
+    let image = image();
+    let one = vec![1u8; 1000];
+    let nine = vec![9u8; 500];
+    let ino = sql_file(&image.path, 1000, &[(0, &one[..]), (1500, &nine[..])]);
+    let store = open(&image);
+    assert!(
+        store.write_file(ino, 1000, &[2; 2000], false).is_err(),
+        "a write that overlaps damage was not refused"
+    );
+    assert_eq!(errno(store.close()), libc::EIO);
+    // A stopped store keeps the image in use until it is dropped.
+    drop(store);
+    assert_eq!(
+        blocks(&image, ino),
+        [(0, 999, Some(1000)), (1500, 1999, Some(500))]
+    );
+    let report = check(&image.path).unwrap();
+    assert!(
+        report
+            .iter()
+            .any(|p| p.contains("at byte 1500 is past the end")),
+        "check does not name the block: {report:?}"
+    );
+}
+
+/// A write at the end that overlaps no block of a damaged image is kept, and the damage
+/// stays in the image, named by `check`.
+#[test]
+fn a_write_at_the_end_keeps_the_damage_past_it_and_check_names_it() {
+    let image = image();
+    let one = vec![1u8; 1000];
+    let nine = vec![9u8; 500];
+    let ino = sql_file(&image.path, 1000, &[(0, &one[..]), (1500, &nine[..])]);
+    let store = open(&image);
+    store.write_file(ino, 1000, &[2; 300], false).unwrap();
+    // The image is damaged, so `check` is not clean: `close` cannot be used here.
+    store.close().unwrap();
+    assert_eq!(
+        blocks(&image, ino),
+        [
+            (0, 999, Some(1000)),
+            (1000, 1299, Some(300)),
+            (1500, 1999, Some(500)),
+        ],
+        "the write or the damage is not in the image"
+    );
+    let report = check(&image.path).unwrap();
+    assert!(
+        report
+            .iter()
+            .any(|p| p.contains("at byte 1500 is past the end")),
+        "check does not name the block past the end: {report:?}"
+    );
+}
+
+/// A damaged file, negative in its count, is replaced by a rename over it, and its name
+/// is removed: a name is not a change of the blocks, so the damaged file goes, and the
+/// image keeps the new name.
+#[test]
+fn a_damaged_file_is_replaced_by_a_rename_over_it() {
+    let image = image();
+    let store = open(&image);
+    let f = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
+    store.write_file(f, 0, &[1; 100], false).unwrap();
+    let g = store.create(ROOT, b"g", &file(0o644)).unwrap().ino;
+    store.write_file(g, 0, &[2; 50], false).unwrap();
+    close(&image, &store);
+
+    let conn = rusqlite::Connection::open(&image.path).unwrap();
+    conn.execute(
+        "update inode set allocated = -5 where id = ?",
+        params![f as i64],
+    )
+    .unwrap();
+    drop(conn);
+
+    let store = open(&image);
+    store
+        .rename(ROOT, b"g", ROOT, b"f", RenameMode::Replace, (0, 0))
+        .unwrap();
+    store.sync().unwrap();
+    eventually("the replaced damaged file is erased", || {
+        !store.exists(f).unwrap()
+    });
+    assert_eq!(store.getattr(g).unwrap().size, 50);
     close(&image, &store);
 }

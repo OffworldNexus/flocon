@@ -7,7 +7,7 @@ use std::path::Path;
 use rusqlite::Connection;
 
 use super::error::Result;
-use super::{CHUNK, Ino, ROOT, resolve, schema, take};
+use super::{Ino, ROOT, resolve, schema, take};
 
 /// Lists what is wrong with an image, in sentences. Nothing is written to the
 /// image or to its `-wal`, which is read as it is. SQLite may create an empty
@@ -27,11 +27,30 @@ pub fn check(path: &Path) -> Result<Vec<String>> {
         }
     }
     drop(integrity);
+    check_triggers(&conn, &mut problems)?;
     check_foreign_keys(&conn, &mut problems)?;
     check_tree(&conn, &mut problems)?;
     check_data(&conn, &mut problems)?;
     check_allocation(&conn, &mut problems)?;
     Ok(problems)
+}
+
+/// The triggers of `schema` keep the blocks of a file from overlapping and the count of
+/// its bytes. An image without one is not kept by its rules, and the other checks say
+/// little about it.
+fn check_triggers(conn: &Connection, problems: &mut Vec<String>) -> Result<()> {
+    let present: HashSet<String> = conn
+        .prepare("select name from sqlite_schema where type = 'trigger'")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for name in schema::TRIGGERS {
+        if !present.contains(name) {
+            problems.push(format!(
+                "the image has no trigger {name}: the rule it keeps is not kept by the image"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The bytes that each inode says its blocks hold are the bytes they hold. The row
@@ -135,16 +154,18 @@ fn check_tree(conn: &Connection, problems: &mut Vec<String>) -> Result<()> {
     Ok(())
 }
 
-/// Every block belongs to a file, covers one piece of it, and sizes hold.
+/// Every block belongs to a file, holds the bytes of its range, and lies within the
+/// size. A block may be of any length: a block written with SQL is read as it is, and
+/// Flocon's own writes are cut at `BLOCK_SIZE` before they are stored. The blocks of a
+/// file never overlap: once sorted by their first byte, each one starts after the one
+/// before it ends, and it is enough to compare neighbours, since an overlap is then
+/// between two of them.
 fn check_data(conn: &Connection, problems: &mut Vec<String>) -> Result<()> {
     let mut query = conn.prepare(
-        "select b.inode_id, b.first_byte, b.last_byte, length(b.data), i.size, \
-         case when i.size < b.first_byte + length(b.data) \
-         then substr(b.data, max(i.size - b.first_byte, 0) + 1) end \
+        "select b.inode_id, b.first_byte, b.last_byte, length(b.data), i.size \
          from block b left join inode i on i.id = b.inode_id",
     )?;
     let mut rows = query.query([])?;
-    let piece = CHUNK as i64;
     while let Some(r) = rows.next()? {
         let (ino, first, last) = (
             r.get::<_, i64>(0)? as u64,
@@ -158,36 +179,47 @@ fn check_data(conn: &Connection, problems: &mut Vec<String>) -> Result<()> {
             ));
             continue;
         };
-        if first % piece != 0 || last != first + piece - 1 {
+        if first < 0 {
             problems.push(format!(
-                "a block of inode {ino} covers bytes {first} to {last}, not one piece of {CHUNK} bytes"
+                "a block of inode {ino} starts at byte {first}, before byte 0"
             ));
         }
         if let Some(len) = len
-            && (len == 0 || len > piece)
+            && len != last - first + 1
         {
             problems.push(format!(
-                "a block of inode {ino} at byte {first} has {len} bytes"
+                "a block of inode {ino} covers bytes {first} to {last}, but holds {len} bytes"
             ));
         }
         if first >= size {
             problems.push(format!(
                 "a block of inode {ino} at byte {first} is past the end"
             ));
-        }
-        if r.get::<_, Option<Vec<u8>>>(5)?
-            .is_some_and(|tail| tail.iter().any(|&b| b != 0))
-        {
-            problems.push(format!("inode {ino} has data past the end"));
+        } else if last >= size {
+            problems.push(format!(
+                "a block of inode {ino} at byte {first} reaches past the end"
+            ));
         }
     }
     let mut query = conn.prepare(
-        "select inode_id, first_byte from block group by inode_id, first_byte having count(*) > 1",
+        "select inode_id, first_byte, last_byte, next_first, next_last from (\
+             select inode_id, first_byte, last_byte, \
+                 lead(first_byte) over w as next_first, lead(last_byte) over w as next_last \
+             from block window w as (partition by inode_id order by first_byte, last_byte)\
+         ) where next_first <= last_byte",
     )?;
-    for row in query.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
-        let (ino, first) = row?;
+    for row in query.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, i64>(4)?,
+        ))
+    })? {
+        let (ino, first, last, next_first, next_last) = row?;
         problems.push(format!(
-            "inode {ino} has more than one block at byte {first}"
+            "inode {ino} has blocks at bytes {first} to {last} and {next_first} to {next_last}, which overlap"
         ));
     }
     Ok(())

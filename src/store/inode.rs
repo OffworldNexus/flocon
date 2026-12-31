@@ -4,8 +4,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use super::error::{Result, refuse};
-use super::{Counts, Ino, ROOT, Store, Tx, acl, data, xattr};
+use super::error::{Error, Result, refuse};
+use super::{Counts, Ino, MAX_SIZE, ROOT, Store, Tx, acl, data, xattr};
 
 /// Times are nanoseconds since 1970.
 pub fn now() -> i64 {
@@ -22,7 +22,7 @@ pub fn now() -> i64 {
 /// they are counted from those. [`Inode::load`] counts them, for the replies to the
 /// kernel. [`Inode::load_row`] leaves them at zero, and serves the operations that
 /// only write the row back. `alloc` is the column `allocated`: the bytes the blocks
-/// hold, kept in the same transaction as the blocks, see `data::held`.
+/// hold, kept by the triggers of `schema` in the same transaction as the blocks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Inode {
     pub ino: Ino,
@@ -67,6 +67,18 @@ macro_rules! row {
     () => {
         "i.id, i.mode, i.uid, i.gid, i.rdev, 0, 0, i.size, i.allocated, i.atime, i.mtime, i.ctime, i.btime"
     };
+}
+
+/// A negative `allocated` is damage. The triggers of `schema` keep it the sum of the
+/// blocks, and nothing else writes it. The error stops the store, which then refuses
+/// the change, rather than counting about 2^64 bytes.
+fn not_damaged(ino: Ino, allocated: i64) -> Result<()> {
+    if allocated < 0 {
+        return Err(Error::Image(format!(
+            "inode {ino} has {allocated} bytes allocated: the image is damaged"
+        )));
+    }
+    Ok(())
 }
 
 impl Inode {
@@ -192,6 +204,24 @@ impl Inode {
         Ok(())
     }
 
+    /// Refuses a change of the blocks of `ino` that leaves its `allocated` negative. Called
+    /// after the change, in its transaction, so that the change is not committed.
+    pub(super) fn ensure_allocated_after(conn: &Connection, ino: Ino) -> Result<()> {
+        let allocated: i64 = conn
+            .prepare_cached("select allocated from inode where id = ?")?
+            .query_row([ino as i64], |r| r.get(0))?;
+        not_damaged(ino, allocated)
+    }
+
+    /// Refuses a change of the blocks or the size of a file whose `allocated` is negative,
+    /// see `not_damaged`. Only those changes are refused: a name, a link or an erasure of
+    /// the file must still work, so that a damaged file can be removed. The check is made
+    /// before the change, so that the change cannot make the count positive and hide the
+    /// damage.
+    pub(super) fn ensure_not_damaged(&self) -> Result<()> {
+        not_damaged(self.ino, self.alloc as i64)
+    }
+
     /// The file type bits must be compared as a whole: a socket and a block
     /// device both contain the bit of a directory.
     pub fn kind(&self) -> u32 {
@@ -282,37 +312,47 @@ impl Store {
 
     /// Applies the changes of one `chmod`, `chown`, `truncate` or `utimens`.
     pub fn setattr(&self, ino: Ino, c: &Changes) -> Result<Inode> {
-        self.mutate(0, |tx: &Tx<'_>| {
-            let mut inode = Inode::load_row(tx.conn, ino)?;
-            let now = now();
-            if let Some(size) = c.size {
-                if inode.is_dir() {
-                    return refuse(libc::EISDIR);
+        // A truncation cuts the block that holds the new end, and rewrites what is left
+        // of it: that needs room, as a write does. The blocks it removes whole need none.
+        self.mutate_with(
+            |conn| match c.size {
+                Some(size) => data::cut_bytes(conn, ino, size, MAX_SIZE),
+                None => Ok(0),
+            },
+            |tx: &Tx<'_>| {
+                let mut inode = Inode::load_row(tx.conn, ino)?;
+                let now = now();
+                if let Some(size) = c.size {
+                    if inode.is_dir() {
+                        return refuse(libc::EISDIR);
+                    }
+                    if !inode.is_file() {
+                        return refuse(libc::EINVAL);
+                    }
+                    inode.ensure_not_damaged()?;
+                    data::resize(tx.conn, &mut inode, size)?;
+                    Inode::ensure_allocated_after(tx.conn, ino)?;
+                    inode.mtime = now;
                 }
-                if !inode.is_file() {
-                    return refuse(libc::EINVAL);
+                if c.uid.is_some() || c.gid.is_some() || c.size.is_some() {
+                    let owner = c.uid.is_some() || c.gid.is_some();
+                    inode.drop_privileges(tx.conn, owner || c.drop_suid)?;
                 }
-                data::resize(tx.conn, &mut inode, size)?;
-                inode.mtime = now;
-            }
-            if c.uid.is_some() || c.gid.is_some() || c.size.is_some() {
-                let owner = c.uid.is_some() || c.gid.is_some();
-                inode.drop_privileges(tx.conn, owner || c.drop_suid)?;
-            }
-            inode.uid = c.uid.unwrap_or(inode.uid);
-            inode.gid = c.gid.unwrap_or(inode.gid);
-            if let Some(mode) = c.mode {
-                inode.mode = inode.kind() | (mode & 0o7777);
-                if let Some(raw) = xattr::load(tx.conn, ino, acl::ACCESS)? {
-                    let acl = acl::Acl::parse(&raw)?.with_mode(inode.mode);
-                    xattr::store(tx.conn, ino, acl::ACCESS, &acl.to_bytes())?;
+                inode.uid = c.uid.unwrap_or(inode.uid);
+                inode.gid = c.gid.unwrap_or(inode.gid);
+                if let Some(mode) = c.mode {
+                    inode.mode = inode.kind() | (mode & 0o7777);
+                    if let Some(raw) = xattr::load(tx.conn, ino, acl::ACCESS)? {
+                        let acl = acl::Acl::parse(&raw)?.with_mode(inode.mode);
+                        xattr::store(tx.conn, ino, acl::ACCESS, &acl.to_bytes())?;
+                    }
                 }
-            }
-            inode.atime = c.atime.unwrap_or(inode.atime);
-            inode.mtime = c.mtime.unwrap_or(inode.mtime);
-            inode.ctime = c.ctime.unwrap_or(now);
-            inode.save(tx)?;
-            Inode::load(tx.conn, ino, &tx.counts())
-        })
+                inode.atime = c.atime.unwrap_or(inode.atime);
+                inode.mtime = c.mtime.unwrap_or(inode.mtime);
+                inode.ctime = c.ctime.unwrap_or(now);
+                inode.save(tx)?;
+                Inode::load(tx.conn, ino, &tx.counts())
+            },
+        )
     }
 }

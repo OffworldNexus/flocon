@@ -21,8 +21,9 @@ consistent state.
 ### When the disk of the host is full
 
 Flocon keeps 64 MiB of the host's disk free for its log and for deletions. While that room is kept, it refuses new data
-with "No space left on device", and deleting files still works. The room is checked when a write arrives, against the
-host's free space. Data still in the open transaction is not on the disk yet, so the host does not count it: once the
+with "No space left on device": a write, a truncation or a hole that cuts a block, since the rest of that block is
+rewritten. Deleting files, and removing blocks whole, still works. The room is checked when such a change arrives, against
+the host's free space. Data still in the open transaction is not on the disk yet, so the host does not count it: once the
 room counted for the writes is spent, the open transaction is committed before the host's free space is read again. Its
 data is then counted, and a transaction never takes more than the room. Near a full disk, that makes a write commit
 the transaction before it.
