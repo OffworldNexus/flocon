@@ -28,19 +28,23 @@ gives it. The number of links of a file and the parent of a directory are the ro
 file holds are the data of its `block` rows, and the column `inode.allocated` holds their sum.
 
 A write is one block of its own, covering exactly the bytes it wrote, and a write above 1 MiB is cut into blocks of 1 MiB.
-Blocks of a file never overlap: a later write, a hole or a truncation that covers part of a block trims it, or splits it
-in two. A write over bytes that blocks already hold, lying end to end with data and not zeros, is an overwrite: it changes
-those bytes where they lie, and adds, cuts or trims no block. The bytes held do not change either, so the
-column `inode.allocated` stays as it was. A write that reaches past those blocks, or into zeros, is cut as above.
-A write at or past the end of the file is an append: it adds its blocks and cuts nothing, so it does not search the block
-table. That relies on no block of a sound image reaching past the end. A damaged image that has one is still read
-correctly: where blocks overlap, the one written last (the higher row) gives the bytes, so an acknowledged write is not
-hidden under damage, and `flocon check` names the overlap. A missing block is a hole, which reads as zeros. Erasing a file deletes its blocks in batches of at most 8 MiB,
-then its row, and the foreign keys delete its names and attributes with it. A directory
+A block may be of any length: an image written with plain SQL is read as it is, and Flocon's own writes are only the ones
+cut at 1 MiB. Blocks of a file never overlap. The triggers of the image refuse a block that would overlap another of its
+file, or start before byte 0, whoever writes it. So the block that covers a byte is the last one that starts at or before
+it, and a read finds it with one search of the index, whatever the length of the blocks. A later write, a hole or a
+truncation that covers part of a block trims it, or splits it in two. A write over bytes that blocks already hold,
+lying end to end with data and not zeros, is an overwrite: it changes those bytes where they lie, and adds, cuts or trims
+no block. The bytes held do not change either, so the column `inode.allocated` stays as it was. A write that reaches past
+those blocks, or into zeros, is cut as above. A write at or past the end of the file is an append: it adds its blocks
+and cuts nothing, so it does not search the block table. A sound image has no block past the end of its file, and
+`flocon check` reports one that has. A missing block is a hole, which reads as zeros. Erasing a file deletes its blocks
+in batches of at most 8 MiB, then its row, and the foreign keys delete its names and attributes with it. A directory
 that still holds names is never erased, since its names would go with it, and the names of its files with them: `flocon
-check` reports a directory that holds names and has none. `flocon check` also reports blocks that overlap.
+check` reports a directory that holds names and has none. `flocon check` also reports blocks that overlap, and a block
+that starts before byte 0.
 
-The image has format 5. An image of any other format, such as those of Flocon 0.2.0 or of format 4, is refused: there is no migration.
+The image has format 5. An image of any other format, such as those of Flocon 0.2.0 or of format 4, is refused: there is no
+migration. A format 5 image made before the triggers existed has none, and is refused as well.
 
 ## Writing
 
@@ -90,13 +94,14 @@ The memory figures are estimates: they are not measured.
 ### Bytes held
 
 `inode.allocated` is the number of bytes the blocks of a file hold: the sum of the lengths of its `block` rows. It is a
-column of the image, so `stat` reads it without adding up the blocks. Each change of the blocks changes it in the same
-transaction: a write that adds or cuts a block (an overwrite in place does not change it), a truncation, a hole, a copy, and
-each batch of an erasure. `flocon check` compares it with the
-sum of the lengths of the blocks, and reports a file where they differ. A change that would make the column negative
-is damage: the store stops after it, as after an error of the database, and the change is not committed. An erasure is
-the exception: its file's row goes away with the file, so the column saturates at zero and the erasure never stops the
-store. A stop also drops the uncommitted changes, up to a second of them and up to 12 MiB, as after any stop that
+column of the image, so `stat` reads it without adding up the blocks. The triggers of the image keep it: each block that
+is added, removed or changed adds or takes away its bytes in the same transaction, so a write, a truncation, a hole, a
+copy, an erasure and an SQL writer all count alike. An inode that is inserted takes the sum of the blocks it already has,
+whatever count its writer gave it, and the blocks may come before their inode. The triggers take no count from the engine,
+which writes the column no other way. `flocon check` compares it with the sum of the lengths of the blocks, and reports a
+file where they differ. A change of a file whose column is negative is damage: the change is refused before it is made,
+and the store stops, as after an error of the database, so the change is not committed. Reads, and the erasure of such a
+file, still work: its row goes away with the file. A stop also drops the uncommitted changes, up to a second of them and up to 12 MiB, as after any stop that
 leaves nothing to trust.
 
 ## Deleted files

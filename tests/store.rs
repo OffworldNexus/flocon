@@ -540,32 +540,6 @@ fn overlapping_changes_leave_no_overlapping_block_and_the_right_bytes() {
     close(&image, &store);
 }
 
-/// A read finds the block that covers it even when a block of a damaged image starts
-/// after that one and ends before the read: the search does not stop at the nearest
-/// block before the read.
-#[test]
-fn a_read_finds_the_block_that_covers_it_past_an_overlapping_one() {
-    let image = image();
-    let store = open(&image);
-    let ino = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
-    store.write_file(ino, 0, &[1; 1000], false).unwrap();
-    store.close().unwrap();
-    // Block B, bytes 100 to 150, overlaps block A, bytes 0 to 999: the damage that
-    // `check` reports. Its data is zeros, so the read must still see A's bytes.
-    let conn = rusqlite::Connection::open(&image.path).unwrap();
-    conn.execute(
-        "insert into block (inode_id, first_byte, last_byte, data) values (?, 100, 150, zeroblob(51))",
-        [ino as i64],
-    )
-    .unwrap();
-    drop(conn);
-    let store = open(&image);
-    let mut buf = Vec::new();
-    store.read_file(ino, 500, 100, &mut buf).unwrap();
-    assert_eq!(buf, [1; 100]);
-    store.close().unwrap();
-}
-
 /// Two writes that touch are one run of data for a seek, whatever block each is in,
 /// and a hole is found after a gap between them.
 #[test]
@@ -1964,92 +1938,6 @@ fn the_count_of_files_follows_the_table() {
     close(&image, &store);
 }
 
-/// A block that starts past the end of its file is damage, and `check` reports it. A write
-/// at the end then lands in a block of its own, over that damage, and the read gives the
-/// write where they overlap: no byte written is hidden under the damaged block. `check`
-/// names the overlap.
-#[test]
-fn a_write_at_the_end_wins_over_a_damaged_block_past_it() {
-    let image = image();
-    let store = open(&image);
-    let ino = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
-    store.write_file(ino, 0, &[1; 1000], false).unwrap();
-    store.close().unwrap();
-    // A block of 9s at 1500 to 1999, past the end of 1000 bytes, with its bytes counted.
-    let conn = rusqlite::Connection::open(&image.path).unwrap();
-    conn.execute(
-        "insert into block (inode_id, first_byte, last_byte, data) values (?, 1500, 1999, ?)",
-        params![ino as i64, vec![9u8; 500]],
-    )
-    .unwrap();
-    conn.execute(
-        "update inode set allocated = allocated + 500 where id = ?",
-        [ino as i64],
-    )
-    .unwrap();
-    drop(conn);
-    let store = open(&image);
-    store.write_file(ino, 1000, &[2; 2000], false).unwrap();
-    let mut buf = Vec::new();
-    store.read_file(ino, 0, 3000, &mut buf).unwrap();
-    store.close().unwrap();
-    let mut expected = vec![1u8; 1000];
-    expected.extend([2u8; 2000]);
-    assert!(
-        buf == expected,
-        "a write at the end is hidden under damage past it"
-    );
-    let report = check(&image.path).unwrap();
-    assert!(
-        report.iter().any(|problem| problem
-            .contains("blocks at bytes 1000 to 2999 and 1500 to 1999, which overlap")),
-        "check does not name the overlap: {report:?}"
-    );
-}
-
-/// A damaged image has a block past the size of its file. A write at the end, which covers
-/// none of the damage, leaves the damaged block in the image: no byte is lost. `check`
-/// names the block that is past the end.
-#[test]
-fn a_write_at_the_end_keeps_the_damage_past_it_and_check_names_it() {
-    let image = image();
-    let store = open(&image);
-    let ino = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
-    store.write_file(ino, 0, &[1; 1000], false).unwrap();
-    store.close().unwrap();
-    let conn = rusqlite::Connection::open(&image.path).unwrap();
-    conn.execute(
-        "insert into block (inode_id, first_byte, last_byte, data) values (?, 1500, 1999, ?)",
-        params![ino as i64, vec![9u8; 500]],
-    )
-    .unwrap();
-    conn.execute(
-        "update inode set allocated = allocated + 500 where id = ?",
-        [ino as i64],
-    )
-    .unwrap();
-    drop(conn);
-    let store = open(&image);
-    store.write_file(ino, 1000, &[2; 300], false).unwrap();
-    store.close().unwrap();
-    assert_eq!(
-        blocks(&image, ino),
-        [
-            (0, 999, Some(1000)),
-            (1000, 1299, Some(300)),
-            (1500, 1999, Some(500)),
-        ],
-        "the write or the damage is not in the image"
-    );
-    let report = check(&image.path).unwrap();
-    assert!(
-        report
-            .iter()
-            .any(|p| p.contains("at byte 1500 is past the end")),
-        "check does not name the block past the end: {report:?}"
-    );
-}
-
 /// A write at the end of a file is stored as a block of its own, covering exactly its
 /// bytes: appends do not merge with the blocks before them, as the engine stored them.
 #[test]
@@ -2068,5 +1956,308 @@ fn an_append_is_stored_as_a_block_of_its_own() {
             (1000, 1999, Some(1000)),
             (2000, 2499, Some(500)),
         ]
+    );
+}
+
+/// The bytes of a block that a builder writes: not a repeat of a shorter pattern, so a
+/// read at the wrong place is seen.
+fn pattern(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed) ^ (i >> 9) as u8)
+        .collect()
+}
+
+/// A file written with plain SQL, as a builder writes an image: the inode, its name and
+/// one block per (first byte, data). Its bytes are counted by the triggers alone.
+fn sql_file(path: &Path, size: u64, blocks: &[(u64, &[u8])]) -> Ino {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute(
+        "insert into inode (mode, uid, gid, size, atime, mtime, ctime, btime) \
+         values (?, 0, 0, ?, 0, 0, 0, 0)",
+        params![(libc::S_IFREG | 0o644) as i64, size as i64],
+    )
+    .unwrap();
+    let ino = conn.last_insert_rowid();
+    conn.execute(
+        "insert into link (parent_id, child_id, name) values (1, ?, 'f')",
+        [ino],
+    )
+    .unwrap();
+    for (first, data) in blocks {
+        conn.execute(
+            "insert into block (inode_id, first_byte, last_byte, data) values (?, ?, ?, ?)",
+            params![
+                ino,
+                *first as i64,
+                (*first + data.len() as u64 - 1) as i64,
+                *data
+            ],
+        )
+        .unwrap();
+    }
+    ino as Ino
+}
+
+fn allocated_in(path: &Path, ino: Ino) -> i64 {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.query_row(
+        "select allocated from inode where id = ?",
+        [ino as i64],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// A block of any length, written with SQL, is read as it is: a read in the first
+/// megabyte, past it, and across the end of the block.
+#[test]
+fn a_block_of_any_length_written_with_sql_reads_back() {
+    let image = image();
+    let len = 3 << 20;
+    let data = pattern(len, 1);
+    let ino = sql_file(&image.path, len as u64, &[(0, &data)]);
+    let store = open(&image);
+    for (at, n) in [
+        (0usize, 100usize),
+        ((1 << 20) - 7, 20),
+        (1 << 20, 4096),
+        ((2 << 20) + 5, 1000),
+        (len - 10, 10),
+        (0, len),
+    ] {
+        let mut buf = Vec::new();
+        store.read_file(ino, at as u64, n, &mut buf).unwrap();
+        assert_eq!(buf, data[at..at + n], "a read at {at} of {n} bytes");
+    }
+    close(&image, &store);
+    assert_eq!(check(&image.path).unwrap(), Vec::<String>::new());
+    assert_eq!(allocated_in(&image.path, ino), len as i64);
+}
+
+/// A block written with SQL takes writes, a punch and a truncation like any other: the
+/// bytes are the model's, the row counts what is held, and the image checks clean.
+#[test]
+fn a_block_written_with_sql_takes_writes_a_punch_and_a_truncation() {
+    let image = image();
+    let len = 2 << 20;
+    let mut model = pattern(len, 2);
+    let ino = sql_file(&image.path, len as u64, &[(0, &model)]);
+    let store = open(&image);
+    // Over the bytes the block holds: written in place, so no block is added or cut.
+    store
+        .write_file(ino, (1 << 20) + 10, &[7; 20], false)
+        .unwrap();
+    model[(1 << 20) + 10..(1 << 20) + 30].fill(7);
+    assert_eq!(blocks(&image, ino).len(), 1);
+    // A punch inside the block splits it: the bytes on both sides are kept.
+    store
+        .fallocate(
+            ino,
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+            100_000,
+            5000,
+        )
+        .unwrap();
+    model[100_000..105_000].fill(0);
+    // A truncation cuts the tail.
+    store
+        .setattr(
+            ino,
+            &Changes {
+                size: Some(1_500_000),
+                ..Changes::default()
+            },
+        )
+        .unwrap();
+    model.truncate(1_500_000);
+    let mut buf = Vec::new();
+    store.read_file(ino, 0, len, &mut buf).unwrap();
+    assert!(buf == model, "the bytes of the blocks are not the model's");
+    assert_eq!(store.getattr(ino).unwrap().alloc, 1_495_000);
+    close(&image, &store);
+    assert_eq!(
+        blocks(&image, ino),
+        [
+            (0, 99_999, Some(100_000)),
+            (105_000, 1_499_999, Some(1_395_000))
+        ]
+    );
+    assert_eq!(allocated_in(&image.path, ino), 1_495_000);
+    assert_eq!(check(&image.path).unwrap(), Vec::<String>::new());
+}
+
+/// The row counts the bytes of its blocks whatever order the rows come in, and whatever
+/// count its writer gave it: the triggers replace the count with the sum.
+#[test]
+fn allocated_is_the_sum_of_the_blocks_whatever_order_the_rows_come_in() {
+    let image = image();
+    let conn = rusqlite::Connection::open(&image.path).unwrap();
+    conn.execute_batch("pragma foreign_keys = off").unwrap();
+    // Blocks first, then their inode, which gives a count that is wrong.
+    conn.execute(
+        "insert into block (inode_id, first_byte, last_byte, data) values (900, 0, 9, zeroblob(10))",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "insert into block (inode_id, first_byte, last_byte, data) values (900, 20, 24, NULL)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "insert into inode (id, mode, uid, gid, size, allocated, atime, mtime, ctime, btime) \
+         values (900, 33188, 0, 0, 30, 999999, 0, 0, 0, 0)",
+        [],
+    )
+    .unwrap();
+    let held = |ino: i64| -> i64 {
+        conn.query_row("select allocated from inode where id = ?", [ino], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    };
+    // Zeros held as null count nothing.
+    assert_eq!(held(900), 10);
+    // An inode first, with a negative count, then its blocks.
+    conn.execute(
+        "insert into inode (id, mode, uid, gid, size, allocated, atime, mtime, ctime, btime) \
+         values (901, 33188, 0, 0, 30, -7, 0, 0, 0, 0)",
+        [],
+    )
+    .unwrap();
+    assert_eq!(held(901), 0);
+    conn.execute(
+        "insert into block (inode_id, first_byte, last_byte, data) values (901, 0, 3, zeroblob(4))",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "insert into block (inode_id, first_byte, last_byte, data) \
+         values (901, 100, 105, x'010203040506')",
+        [],
+    )
+    .unwrap();
+    assert_eq!(held(901), 10);
+    // A change of a block's bytes, and its removal, follow the same rule.
+    conn.execute(
+        "update block set data = zeroblob(2), last_byte = 1 where inode_id = 901 and first_byte = 0",
+        [],
+    )
+    .unwrap();
+    assert_eq!(held(901), 8);
+    conn.execute(
+        "delete from block where inode_id = 901 and first_byte = 100",
+        [],
+    )
+    .unwrap();
+    assert_eq!(held(901), 2);
+}
+
+/// A block may not overlap another of its file, nor start before byte 0, whoever
+/// writes it: the insert or the change is refused, and the image keeps its blocks.
+#[test]
+fn a_block_that_overlaps_another_or_starts_before_byte_zero_is_refused_by_sql() {
+    let image = image();
+    let one = vec![1u8; 1000];
+    let ino = sql_file(&image.path, 1000, &[(0, &one[..])]);
+    let conn = rusqlite::Connection::open(&image.path).unwrap();
+    let insert = |first: i64, last: i64| {
+        conn.execute(
+            "insert into block (inode_id, first_byte, last_byte, data) values (?, ?, ?, zeroblob(?))",
+            params![ino as i64, first, last, last - first + 1],
+        )
+    };
+    // Touching is not overlapping.
+    insert(1000, 1999).unwrap();
+    for (first, last) in [(500, 1499), (999, 999), (-5, -1), (1500, 1500)] {
+        let message = insert(first, last).unwrap_err().to_string();
+        assert!(
+            message.contains("overlaps another block"),
+            "{first} to {last}: {message}"
+        );
+    }
+    let moved = conn.execute(
+        "update block set first_byte = 500, last_byte = 1000 where inode_id = ? and first_byte = 1000",
+        [ino as i64],
+    );
+    assert!(moved.is_err(), "a change into an overlap was not refused");
+    assert_eq!(
+        blocks(&image, ino),
+        [(0, 999, Some(1000)), (1000, 1999, Some(1000))]
+    );
+}
+
+/// An image without the triggers was made before they existed, and is not mounted.
+#[test]
+fn an_image_without_the_triggers_is_not_mounted() {
+    let image = image();
+    let conn = rusqlite::Connection::open(&image.path).unwrap();
+    conn.execute_batch("drop trigger block_held_insert")
+        .unwrap();
+    drop(conn);
+    match Store::open(&image.path, Options::default()) {
+        Err(Error::Image(message)) => assert!(message.contains("triggers"), "{message}"),
+        Err(e) => panic!("not an image error: {e}"),
+        Ok(_) => panic!("an image without its triggers was mounted"),
+    }
+}
+
+/// A block of a damaged image lies past the end of its file. A write at the end that
+/// would overlap it is refused, and the write is lost but nothing else: the image keeps
+/// its blocks, and `check` names the one past the end.
+#[test]
+fn a_write_over_a_damaged_block_past_the_end_is_refused_and_loses_nothing() {
+    let image = image();
+    let one = vec![1u8; 1000];
+    let nine = vec![9u8; 500];
+    let ino = sql_file(&image.path, 1000, &[(0, &one[..]), (1500, &nine[..])]);
+    let store = open(&image);
+    assert!(
+        store.write_file(ino, 1000, &[2; 2000], false).is_err(),
+        "a write that overlaps damage was not refused"
+    );
+    assert_eq!(errno(store.close()), libc::EIO);
+    // A stopped store keeps the image in use until it is dropped.
+    drop(store);
+    assert_eq!(
+        blocks(&image, ino),
+        [(0, 999, Some(1000)), (1500, 1999, Some(500))]
+    );
+    let report = check(&image.path).unwrap();
+    assert!(
+        report
+            .iter()
+            .any(|p| p.contains("at byte 1500 is past the end")),
+        "check does not name the block: {report:?}"
+    );
+}
+
+/// A write at the end that overlaps no block of a damaged image is kept, and the damage
+/// stays in the image, named by `check`.
+#[test]
+fn a_write_at_the_end_keeps_the_damage_past_it_and_check_names_it() {
+    let image = image();
+    let one = vec![1u8; 1000];
+    let nine = vec![9u8; 500];
+    let ino = sql_file(&image.path, 1000, &[(0, &one[..]), (1500, &nine[..])]);
+    let store = open(&image);
+    store.write_file(ino, 1000, &[2; 300], false).unwrap();
+    // The image is damaged, so `check` is not clean: `close` cannot be used here.
+    store.close().unwrap();
+    assert_eq!(
+        blocks(&image, ino),
+        [
+            (0, 999, Some(1000)),
+            (1000, 1299, Some(300)),
+            (1500, 1999, Some(500)),
+        ],
+        "the write or the damage is not in the image"
+    );
+    let report = check(&image.path).unwrap();
+    assert!(
+        report
+            .iter()
+            .any(|p| p.contains("at byte 1500 is past the end")),
+        "check does not name the block past the end: {report:?}"
     );
 }

@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use super::error::{Result, refuse};
+use super::error::{Error, Result, refuse};
 use super::{Counts, Ino, MAX_SIZE, ROOT, Store, Tx, acl, data, xattr};
 
 /// Times are nanoseconds since 1970.
@@ -67,6 +67,18 @@ macro_rules! row {
     () => {
         "i.id, i.mode, i.uid, i.gid, i.rdev, 0, 0, i.size, i.allocated, i.atime, i.mtime, i.ctime, i.btime"
     };
+}
+
+/// A negative `allocated` is damage. The triggers of `schema` keep it the sum of the
+/// blocks, and nothing else writes it. The error stops the store, which then refuses
+/// the change, rather than counting about 2^64 bytes.
+fn not_damaged(ino: Ino, allocated: i64) -> Result<()> {
+    if allocated < 0 {
+        return Err(Error::Image(format!(
+            "inode {ino} has {allocated} bytes allocated: the image is damaged"
+        )));
+    }
+    Ok(())
 }
 
 impl Inode {
@@ -174,22 +186,34 @@ impl Inode {
     /// Writes the row back, and hides it from the readers until the commit.
     pub(super) fn save(&self, tx: &Tx<'_>) -> Result<()> {
         tx.touch(self.ino);
-        tx.conn
+        let allocated: i64 = tx
+            .conn
             .prepare_cached(
                 "update inode set mode = ?, uid = ?, gid = ?, size = ?, \
-                 atime = ?, mtime = ?, ctime = ? where id = ?",
+                 atime = ?, mtime = ?, ctime = ? where id = ? returning allocated",
             )?
-            .execute(params![
-                self.mode,
-                self.uid,
-                self.gid,
-                self.size as i64,
-                self.atime,
-                self.mtime,
-                self.ctime,
-                self.ino as i64,
-            ])?;
-        Ok(())
+            .query_row(
+                params![
+                    self.mode,
+                    self.uid,
+                    self.gid,
+                    self.size as i64,
+                    self.atime,
+                    self.mtime,
+                    self.ctime,
+                    self.ino as i64,
+                ],
+                |r| r.get(0),
+            )?;
+        // A change that leaves the count negative is refused, so it is not committed.
+        not_damaged(self.ino, allocated)
+    }
+
+    /// Refuses a change of a file whose `allocated` is negative, see `not_damaged`. It
+    /// is checked before the change is made, so that the change cannot make the count
+    /// positive and hide the damage.
+    pub(super) fn ensure_not_damaged(&self) -> Result<()> {
+        not_damaged(self.ino, self.alloc as i64)
     }
 
     /// The file type bits must be compared as a whole: a socket and a block
@@ -291,6 +315,7 @@ impl Store {
             },
             |tx: &Tx<'_>| {
                 let mut inode = Inode::load_row(tx.conn, ino)?;
+                inode.ensure_not_damaged()?;
                 let now = now();
                 if let Some(size) = c.size {
                     if inode.is_dir() {

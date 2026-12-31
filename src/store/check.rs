@@ -7,7 +7,7 @@ use std::path::Path;
 use rusqlite::Connection;
 
 use super::error::Result;
-use super::{BLOCK_SIZE, Ino, ROOT, resolve, schema, take};
+use super::{Ino, ROOT, resolve, schema, take};
 
 /// Lists what is wrong with an image, in sentences. Nothing is written to the
 /// image or to its `-wal`, which is read as it is. SQLite may create an empty
@@ -135,17 +135,18 @@ fn check_tree(conn: &Connection, problems: &mut Vec<String>) -> Result<()> {
     Ok(())
 }
 
-/// Every block belongs to a file, covers a range no longer than a block, holds the
-/// bytes of that range, and lies within the size. The blocks of a file never overlap:
-/// once sorted by their first byte, each one starts after the one before it ends, and
-/// it is enough to compare neighbours, since an overlap is then between two of them.
+/// Every block belongs to a file, holds the bytes of its range, and lies within the
+/// size. A block may be of any length: a block written with SQL is read as it is, and
+/// Flocon's own writes are cut at `BLOCK_SIZE` before they are stored. The blocks of a
+/// file never overlap: once sorted by their first byte, each one starts after the one
+/// before it ends, and it is enough to compare neighbours, since an overlap is then
+/// between two of them.
 fn check_data(conn: &Connection, problems: &mut Vec<String>) -> Result<()> {
     let mut query = conn.prepare(
         "select b.inode_id, b.first_byte, b.last_byte, length(b.data), i.size \
          from block b left join inode i on i.id = b.inode_id",
     )?;
     let mut rows = query.query([])?;
-    let longest = BLOCK_SIZE as i64;
     while let Some(r) = rows.next()? {
         let (ino, first, last) = (
             r.get::<_, i64>(0)? as u64,
@@ -162,11 +163,6 @@ fn check_data(conn: &Connection, problems: &mut Vec<String>) -> Result<()> {
         if first < 0 {
             problems.push(format!(
                 "a block of inode {ino} starts at byte {first}, before byte 0"
-            ));
-        }
-        if last - first + 1 > longest {
-            problems.push(format!(
-                "a block of inode {ino} covers bytes {first} to {last}, more than the {longest} bytes of a block"
             ));
         }
         if let Some(len) = len

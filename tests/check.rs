@@ -57,16 +57,11 @@ fn killed_while_writing() {
     };
     let conn = rusqlite::Connection::open(&image).unwrap();
     conn.execute_batch("pragma wal_autocheckpoint = 0").unwrap();
-    // The root is empty: a block of it lies past its end.
-    // The row counts the bytes of the block, as the product does: the one problem
-    // left is that the block lies past the end.
+    // The root is empty: a block of it lies past its end. The triggers of the image
+    // count its bytes in the row, so the one problem left is that the block lies past
+    // the end.
     conn.execute(
         "insert into block (inode_id, first_byte, last_byte, data) values (?, 0, 4, zeroblob(5))",
-        [ROOT as i64],
-    )
-    .unwrap();
-    conn.execute(
-        "update inode set allocated = allocated + 5 where id = ?",
         [ROOT as i64],
     )
     .unwrap();
@@ -235,18 +230,19 @@ fn overlapping_blocks_are_reported() {
     s.close().unwrap();
     assert_eq!(check(&path).unwrap(), Vec::<String>::new());
 
-    // The bytes 500 to 999 are held twice: the row and the size agree with the blocks.
+    // The trigger that refuses an overlap is dropped: this damage is made as something
+    // outside Flocon would make it. The bytes 500 to 999 are held twice, and the row
+    // counts both, as the triggers do; the size agrees with the blocks.
     let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("drop trigger block_range_insert")
+        .unwrap();
     conn.execute(
         "insert into block (inode_id, first_byte, last_byte, data) values (?, 500, 1499, zeroblob(1000))",
         [ino as i64],
     )
     .unwrap();
-    conn.execute(
-        "update inode set allocated = allocated + 1000, size = 1500 where id = ?",
-        [ino as i64],
-    )
-    .unwrap();
+    conn.execute("update inode set size = 1500 where id = ?", [ino as i64])
+        .unwrap();
     drop(conn);
     let problems = check(&path).unwrap();
     assert_eq!(problems.len(), 1, "{problems:?}");
@@ -272,8 +268,11 @@ fn a_block_before_byte_zero_is_reported() {
     s.close().unwrap();
     assert_eq!(check(&path).unwrap(), Vec::<String>::new());
 
-    // Bytes -5 to 4: ten bytes, held and counted, but before the start of the file.
+    // Bytes -5 to 4: ten bytes, held and counted, but before the start of the file. The
+    // trigger that refuses it is dropped, as outside damage would be made.
     let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("drop trigger block_range_insert")
+        .unwrap();
     conn.execute("delete from block where inode_id = ?", [ino as i64])
         .unwrap();
     conn.execute(
