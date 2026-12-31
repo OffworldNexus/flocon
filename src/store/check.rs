@@ -27,11 +27,30 @@ pub fn check(path: &Path) -> Result<Vec<String>> {
         }
     }
     drop(integrity);
+    check_triggers(&conn, &mut problems)?;
     check_foreign_keys(&conn, &mut problems)?;
     check_tree(&conn, &mut problems)?;
     check_data(&conn, &mut problems)?;
     check_allocation(&conn, &mut problems)?;
     Ok(problems)
+}
+
+/// The triggers of `schema` keep the blocks of a file from overlapping and the count of
+/// its bytes. An image without one is not kept by its rules, and the other checks say
+/// little about it.
+fn check_triggers(conn: &Connection, problems: &mut Vec<String>) -> Result<()> {
+    let present: HashSet<String> = conn
+        .prepare("select name from sqlite_schema where type = 'trigger'")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for name in schema::TRIGGERS {
+        if !present.contains(name) {
+            problems.push(format!(
+                "the image has no trigger {name}: the rule it keeps is not kept by the image"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The bytes that each inode says its blocks hold are the bytes they hold. The row

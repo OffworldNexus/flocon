@@ -372,6 +372,7 @@ impl Store {
                 let mut inode = load_file(tx.conn, ino)?;
                 inode.ensure_not_damaged()?;
                 write(tx.conn, &mut inode, offset, data)?;
+                Inode::ensure_allocated_after(tx.conn, ino)?;
                 inode.drop_privileges(tx.conn, drop_suid)?;
                 inode.mtime = now();
                 inode.ctime = inode.mtime;
@@ -409,6 +410,7 @@ impl Store {
                 inode.ensure_not_damaged()?;
                 if zero {
                     carve(tx.conn, ino, offset, end)?;
+                    Inode::ensure_allocated_after(tx.conn, ino)?;
                 }
                 if !keep {
                     inode.size = inode.size.max(end);

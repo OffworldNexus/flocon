@@ -1846,40 +1846,43 @@ fn a_damaged_allocation_stops_the_store_with_an_error() {
 /// Erasing a file whose row is damaged must not fail. The row goes away with the
 /// file: a failed erasure would be queued again at every start, and the store would
 /// stop at every mount. The store keeps working, and the image checks clean once the
-/// file is gone.
+/// file is gone. A file that is damaged in its count, whether too small or negative,
+/// can be unlinked and erased: a change of its blocks is refused, its name is not.
 #[test]
 fn a_damaged_allocation_does_not_stop_the_erasure_of_its_file() {
     let chunk = CHUNK as usize;
-    let image = image();
-    let store = open(&image);
-    let ino = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
-    store
-        .write_file(ino, 0, &vec![1; 3 * chunk], false)
+    for damaged in [0i64, -5] {
+        let image = image();
+        let store = open(&image);
+        let ino = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
+        store
+            .write_file(ino, 0, &vec![1; 3 * chunk], false)
+            .unwrap();
+        close(&image, &store);
+
+        let conn = rusqlite::Connection::open(&image.path).unwrap();
+        conn.execute(
+            "update inode set allocated = ? where id = ?",
+            params![damaged, ino as i64],
+        )
         .unwrap();
-    close(&image, &store);
+        drop(conn);
 
-    let conn = rusqlite::Connection::open(&image.path).unwrap();
-    conn.execute(
-        "update inode set allocated = 0 where id = ?",
-        params![ino as i64],
-    )
-    .unwrap();
-    drop(conn);
+        let store = open(&image);
+        store.unlink(ROOT, b"f").unwrap();
+        store.sync().unwrap();
+        eventually("the unlinked damaged file is erased", || {
+            !store.exists(ino).unwrap()
+        });
+        let g = store.create(ROOT, b"g", &file(0o644)).unwrap().ino;
+        store.write_file(g, 0, &[3; 100], false).unwrap();
+        close(&image, &store);
 
-    let store = open(&image);
-    store.unlink(ROOT, b"f").unwrap();
-    store.sync().unwrap();
-    eventually("the unlinked damaged file is erased", || {
-        !store.exists(ino).unwrap()
-    });
-    let g = store.create(ROOT, b"g", &file(0o644)).unwrap().ino;
-    store.write_file(g, 0, &[3; 100], false).unwrap();
-    close(&image, &store);
-
-    let store = open(&image);
-    assert_eq!(store.getattr(g).unwrap().size, 100);
-    store.unlink(ROOT, b"g").unwrap();
-    close(&image, &store);
+        let store = open(&image);
+        assert_eq!(store.getattr(g).unwrap().size, 100, "allocated {damaged}");
+        store.unlink(ROOT, b"g").unwrap();
+        close(&image, &store);
+    }
 }
 
 /// The rows of the table `inode`, counted by another connection, as the image holds them.
@@ -2260,4 +2263,37 @@ fn a_write_at_the_end_keeps_the_damage_past_it_and_check_names_it() {
             .any(|p| p.contains("at byte 1500 is past the end")),
         "check does not name the block past the end: {report:?}"
     );
+}
+
+/// A damaged file, negative in its count, is replaced by a rename over it, and its name
+/// is removed: a name is not a change of the blocks, so the damaged file goes, and the
+/// image keeps the new name.
+#[test]
+fn a_damaged_file_is_replaced_by_a_rename_over_it() {
+    let image = image();
+    let store = open(&image);
+    let f = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
+    store.write_file(f, 0, &[1; 100], false).unwrap();
+    let g = store.create(ROOT, b"g", &file(0o644)).unwrap().ino;
+    store.write_file(g, 0, &[2; 50], false).unwrap();
+    close(&image, &store);
+
+    let conn = rusqlite::Connection::open(&image.path).unwrap();
+    conn.execute(
+        "update inode set allocated = -5 where id = ?",
+        params![f as i64],
+    )
+    .unwrap();
+    drop(conn);
+
+    let store = open(&image);
+    store
+        .rename(ROOT, b"g", ROOT, b"f", RenameMode::Replace, (0, 0))
+        .unwrap();
+    store.sync().unwrap();
+    eventually("the replaced damaged file is erased", || {
+        !store.exists(f).unwrap()
+    });
+    assert_eq!(store.getattr(g).unwrap().size, 50);
+    close(&image, &store);
 }

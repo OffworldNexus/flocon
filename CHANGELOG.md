@@ -15,8 +15,9 @@
   stores, so it is not refused on a disk that cannot cut a block. A write over zeros, or past the blocks, is stored as before.
 - **Appends search no block:** a write at or past the end of the file adds its blocks without searching the block table.
   A read searches one block, the last that starts at or before the byte: no block overlaps another, so none is hidden.
-- **Negative allocation refused:** a file whose `allocated` is negative is damage: a change of it is refused before it is
-  made, even when it would make the count positive, and the store stops. Reads still work.
+- **Negative allocation refused:** a file whose `allocated` is negative is damage: a write, hole or truncation of it is
+  refused before it is made, even when it would make the count positive, and the store stops. Names, reads, and the
+  erasure still work, so a damaged file can be removed.
 - **`df -i` tells the truth:** it counts the files of the image and the numbers left for new ones, instead of 4 billion
   (`u32::MAX`). Space still limits the files: `df` shows that as before.
 - **No limit on the number of files:** a file's number is the row ID of its inode, 64 bits, instead of 32 bits of chunk

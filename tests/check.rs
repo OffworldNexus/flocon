@@ -244,7 +244,7 @@ fn overlapping_blocks_are_reported() {
     conn.execute("update inode set size = 1500 where id = ?", [ino as i64])
         .unwrap();
     drop(conn);
-    let problems = check(&path).unwrap();
+    let problems = without_the_trigger_lines(check(&path).unwrap());
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert!(
         problems[0].contains("overlap") && problems[0].contains(&format!("inode {ino}")),
@@ -281,7 +281,7 @@ fn a_block_before_byte_zero_is_reported() {
     )
     .unwrap();
     drop(conn);
-    let problems = check(&path).unwrap();
+    let problems = without_the_trigger_lines(check(&path).unwrap());
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert!(
         problems[0].contains("before byte 0") && problems[0].contains(&format!("inode {ino}")),
@@ -319,4 +319,130 @@ fn an_allocation_that_differs_from_the_blocks_is_reported() {
         problems[0].contains(&format!("inode {ino}")) && problems[0].contains("1001"),
         "{problems:?}"
     );
+}
+
+/// An image with one file of 1000 bytes in one block, made by the store.
+fn image_with_a_file() -> (tempfile::TempDir, PathBuf, i64) {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let path = dir.path().join("image");
+    store::create(&path, 0o755, 0, 0).unwrap();
+    let s = Store::open(&path, Options::default()).unwrap();
+    let file = store::New {
+        mode: libc::S_IFREG | 0o644,
+        ..store::New::default()
+    };
+    let ino = s.create(ROOT, b"f", &file).unwrap().ino;
+    s.write_file(ino, 0, &[1; 1000], false).unwrap();
+    s.close().unwrap();
+    assert_eq!(check(&path).unwrap(), Vec::<String>::new());
+    (dir, path, ino as i64)
+}
+
+/// An image without one of the triggers of its schema is reported: the rule it keeps is
+/// not kept by it.
+#[test]
+fn a_missing_trigger_is_reported() {
+    let (_dir, path, _) = image_with_a_file();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("drop trigger block_held_insert")
+        .unwrap();
+    drop(conn);
+    let problems = check(&path).unwrap();
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("has no trigger block_held_insert")),
+        "{problems:?}"
+    );
+}
+
+/// A block row that `insert or replace` writes over an existing one is not deleted
+/// through the triggers unless `recursive_triggers` is on: the bytes of the old row stay
+/// counted, and `check` reports the count too high. With the pragma on, the count holds.
+#[test]
+fn replacing_a_block_row_leaves_the_count_too_high_unless_recursive_triggers_are_on() {
+    for recursive in [false, true] {
+        let (_dir, path, ino) = image_with_a_file();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(if recursive {
+            "pragma recursive_triggers = on"
+        } else {
+            "pragma recursive_triggers = off"
+        })
+        .unwrap();
+        let id: i64 = conn
+            .query_row("select id from block where inode_id = ?", [ino], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        conn.execute(
+            "insert or replace into block (id, inode_id, first_byte, last_byte, data) \
+             values (?, ?, 0, 499, zeroblob(500))",
+            rusqlite::params![id, ino],
+        )
+        .unwrap();
+        drop(conn);
+        let problems = check(&path).unwrap();
+        if recursive {
+            assert_eq!(problems, Vec::<String>::new(), "recursive_triggers is on");
+        } else {
+            assert_eq!(
+                problems,
+                [format!(
+                    "inode {ino} holds 500 bytes in its blocks, but its allocation is 1500"
+                )],
+                "a replaced block row was not counted out"
+            );
+        }
+    }
+}
+
+/// `update or replace` that moves a block onto the id of another block deletes that row
+/// without its delete trigger, as `insert or replace` does: `check` reports the count.
+#[test]
+fn updating_a_block_row_over_another_leaves_the_count_too_high() {
+    let (_dir, path, ino) = image_with_a_file();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    // A block of 500 bytes, at 2000, in a file that is long enough to hold it.
+    conn.execute("update inode set size = 2500 where id = ?", [ino])
+        .unwrap();
+    conn.execute(
+        "insert into block (inode_id, first_byte, last_byte, data) values (?, 2000, 2499, zeroblob(500))",
+        [ino],
+    )
+    .unwrap();
+    let (first, second): (i64, i64) = {
+        let mut q = conn
+            .prepare("select id from block where inode_id = ? order by first_byte")
+            .unwrap();
+        let ids: Vec<i64> = q
+            .query_map([ino], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        (ids[0], ids[1])
+    };
+    conn.execute(
+        "update or replace block set id = ? where id = ?",
+        rusqlite::params![first, second],
+    )
+    .unwrap();
+    drop(conn);
+    let problems = check(&path).unwrap();
+    assert_eq!(
+        problems,
+        [format!(
+            "inode {ino} holds 500 bytes in its blocks, but its allocation is 1500"
+        )],
+        "an update over a block row was not counted out"
+    );
+}
+
+/// The two tests above drop the trigger that refuses an overlap, to make damage: the
+/// line that says the trigger is missing is not what they check.
+fn without_the_trigger_lines(problems: Vec<String>) -> Vec<String> {
+    problems
+        .into_iter()
+        .filter(|p| !p.contains("has no trigger"))
+        .collect()
 }

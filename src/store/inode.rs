@@ -22,7 +22,7 @@ pub fn now() -> i64 {
 /// they are counted from those. [`Inode::load`] counts them, for the replies to the
 /// kernel. [`Inode::load_row`] leaves them at zero, and serves the operations that
 /// only write the row back. `alloc` is the column `allocated`: the bytes the blocks
-/// hold, kept in the same transaction as the blocks, see `data::held`.
+/// hold, kept by the triggers of `schema` in the same transaction as the blocks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Inode {
     pub ino: Ino,
@@ -186,32 +186,38 @@ impl Inode {
     /// Writes the row back, and hides it from the readers until the commit.
     pub(super) fn save(&self, tx: &Tx<'_>) -> Result<()> {
         tx.touch(self.ino);
-        let allocated: i64 = tx
-            .conn
+        tx.conn
             .prepare_cached(
                 "update inode set mode = ?, uid = ?, gid = ?, size = ?, \
-                 atime = ?, mtime = ?, ctime = ? where id = ? returning allocated",
+                 atime = ?, mtime = ?, ctime = ? where id = ?",
             )?
-            .query_row(
-                params![
-                    self.mode,
-                    self.uid,
-                    self.gid,
-                    self.size as i64,
-                    self.atime,
-                    self.mtime,
-                    self.ctime,
-                    self.ino as i64,
-                ],
-                |r| r.get(0),
-            )?;
-        // A change that leaves the count negative is refused, so it is not committed.
-        not_damaged(self.ino, allocated)
+            .execute(params![
+                self.mode,
+                self.uid,
+                self.gid,
+                self.size as i64,
+                self.atime,
+                self.mtime,
+                self.ctime,
+                self.ino as i64,
+            ])?;
+        Ok(())
     }
 
-    /// Refuses a change of a file whose `allocated` is negative, see `not_damaged`. It
-    /// is checked before the change is made, so that the change cannot make the count
-    /// positive and hide the damage.
+    /// Refuses a change of the blocks of `ino` that leaves its `allocated` negative. Called
+    /// after the change, in its transaction, so that the change is not committed.
+    pub(super) fn ensure_allocated_after(conn: &Connection, ino: Ino) -> Result<()> {
+        let allocated: i64 = conn
+            .prepare_cached("select allocated from inode where id = ?")?
+            .query_row([ino as i64], |r| r.get(0))?;
+        not_damaged(ino, allocated)
+    }
+
+    /// Refuses a change of the blocks or the size of a file whose `allocated` is negative,
+    /// see `not_damaged`. Only those changes are refused: a name, a link or an erasure of
+    /// the file must still work, so that a damaged file can be removed. The check is made
+    /// before the change, so that the change cannot make the count positive and hide the
+    /// damage.
     pub(super) fn ensure_not_damaged(&self) -> Result<()> {
         not_damaged(self.ino, self.alloc as i64)
     }
@@ -315,7 +321,6 @@ impl Store {
             },
             |tx: &Tx<'_>| {
                 let mut inode = Inode::load_row(tx.conn, ino)?;
-                inode.ensure_not_damaged()?;
                 let now = now();
                 if let Some(size) = c.size {
                     if inode.is_dir() {
@@ -324,7 +329,9 @@ impl Store {
                     if !inode.is_file() {
                         return refuse(libc::EINVAL);
                     }
+                    inode.ensure_not_damaged()?;
                     data::resize(tx.conn, &mut inode, size)?;
+                    Inode::ensure_allocated_after(tx.conn, ino)?;
                     inode.mtime = now;
                 }
                 if c.uid.is_some() || c.gid.is_some() || c.size.is_some() {

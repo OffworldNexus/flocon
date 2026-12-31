@@ -153,7 +153,7 @@ end;
 
 /// The triggers of `SCHEMA`. An image without them is not read: its `allocated` and
 /// its blocks are kept by no rule, so reads would be wrong. `check` still reads it.
-const TRIGGERS: [&str; 6] = [
+pub(super) const TRIGGERS: [&str; 6] = [
     "block_range_insert",
     "block_range_update",
     "block_held_insert",

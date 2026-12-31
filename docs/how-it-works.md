@@ -99,10 +99,15 @@ is added, removed or changed adds or takes away its bytes in the same transactio
 copy, an erasure and an SQL writer all count alike. An inode that is inserted takes the sum of the blocks it already has,
 whatever count its writer gave it, and the blocks may come before their inode. The triggers take no count from the engine,
 which writes the column no other way. `flocon check` compares it with the sum of the lengths of the blocks, and reports a
-file where they differ. A change of a file whose column is negative is damage: the change is refused before it is made,
-and the store stops, as after an error of the database, so the change is not committed. Reads, and the erasure of such a
-file, still work: its row goes away with the file. A stop also drops the uncommitted changes, up to a second of them and up to 12 MiB, as after any stop that
-leaves nothing to trust.
+file where they differ. A change of a file whose column is negative is damage. A write, a hole, or a truncation of it is refused
+before it is made, and so is one that leaves the column negative: the store stops, as after an error of the database, and
+the change is not committed. A name is not a change of the blocks: a file with a negative column can still be unlinked,
+renamed over, and erased, and its row goes away with it. A stop also drops the uncommitted changes, up to a second of them
+and up to 12 MiB, as after any stop that leaves nothing to trust.
+
+A writer that replaces a `block` row, with `insert or replace` or `update or replace` onto the id of an existing row, deletes
+that row without its delete trigger, unless `recursive_triggers` is on: the bytes of the deleted row stay counted, and
+`flocon check` reports the count too high. Flocon never replaces a row. With `recursive_triggers` on, the count holds.
 
 ## Deleted files
 
