@@ -226,6 +226,8 @@ version. To compare 9p closely with the others, use `--kernel generic`.
 | `appends`     | 4 KiB appended to one file, then 4 KiB with an `fdatasync` after each                | SHA-256 of both files after a cold read                |
 | `metadata`    | Create, stat, list, rename, link, unlink                                             | Modes, names, link counts                              |
 | `truncate`    | 4 KiB written at every 8 KiB of one file, one block each, cut in half, then deleted  | Size, SHA-256 of what is kept                          |
+| `large-writes`| 1 GiB written sequentially in 1 MiB blocks, then a sync (`fio`)                      | crc32c of the file, read back after a cold read        |
+| `small-writes`| 4 KiB random writes over 1 GiB at queue depth 1 and 32, and 4 KiB writes each followed by `fdatasync` (`fio`) | crc32c of the file, read back after a cold read |
 
 **A run that fails a check has no number.** It is listed at the top of the
 report, and the command exits with 1. `--sabotage` corrupts a file in
@@ -256,6 +258,30 @@ add bytes cost one row each: a count that grows with the number of such writes i
 that cost. A rise in the time of a write-heavy workload needs its own explanation:
 the search through the index of the blocks is one candidate, and `appends` measures
 it.
+
+**Where a write goes.** Each step of `large-writes` and `small-writes` is a named
+phase of the storage process. Its results have, under `storage.phases`, the seconds,
+the CPU of the process, the start and end of the step on the monotonic clock
+(`begin_ns`, `end_ns`), and the deltas of its counters: `wchar` and `rchar` (bytes it
+asked to write and read), `write_bytes` and `read_bytes` (bytes that reached or left
+the storage layer), `syscw` and `syscr`, the voluntary and involuntary context
+switches (each one a wait or a hand-over between
+threads), and `disk_sectors_written` (sectors the partition that holds the scratch
+directory wrote, from `/proc/diskstats`, so other work on that partition counts too).
+`bench/write-cost.py` prints these per 4 KiB operation, and for the large write per byte
+written (its CPU and switches per GiB):
+
+`read_bytes` is what had to come from the disk, because neither the process's cache
+nor the host's page cache held it. A miss of the process's cache that the page cache
+served is in `rchar` only. The queue depth steps of `small-writes` start with the
+image out of the page cache, so their `read_bytes`, and part of their time, is the
+warm-up. `small-writes-cached` has the host read the image back before each step.
+Give the container enough memory to keep it there (`--memory 8g`), and check that
+`read_bytes` of the step stays near zero.
+
+```bash
+uv run --no-project python bench/write-cost.py bench/results/NAME/results.json
+```
 
 **Verdicts.** `compare` calls a change real when all of this is true:
 
