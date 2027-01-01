@@ -470,6 +470,11 @@ impl VhostUserBackend for Device {
         self.exits.take(thread)
     }
 
+    /// Handles the kick of this thread's queue. A failure is logged here and not returned:
+    /// the library ends a queue thread that returns an error, and drops that error without
+    /// a word (its drop of `VhostUserHandler` logs only a panic). The queue would then be
+    /// dead for as long as the machine stays, with nothing in the log. Kept, the thread
+    /// serves the next kick, and a failure is logged each time it happens.
     fn handle_event(
         &self,
         _: u16,
@@ -479,6 +484,16 @@ impl VhostUserBackend for Device {
     ) -> io::Result<()> {
         // Each thread has one queue, whatever its number in the device.
         let _ = thread;
+        if let Err(e) = self.serve_queue(events, vrings) {
+            warn!("could not serve a queue: {e}");
+        }
+        Ok(())
+    }
+}
+
+impl Device {
+    /// The queue loop of a kick. See `handle_event`, which logs what it returns.
+    fn serve_queue(&self, events: EventSet, vrings: &[Vring]) -> io::Result<()> {
         if !events.contains(EventSet::IN) {
             return Ok(());
         }

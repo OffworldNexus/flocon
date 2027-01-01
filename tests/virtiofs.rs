@@ -1377,3 +1377,100 @@ fn an_available_ring_past_the_end_of_memory_leaves_the_queue_idle_and_the_next_m
         "the server said {said} lines while a queue held an available ring past the end of memory"
     );
 }
+
+/// A driver's used ring starts inside the guest memory, and its tail does not: its flags
+/// and index are the last four bytes of the memory. With event indices on, the server
+/// writes the `avail_event` after the ring's entries to answer a kick, and that write is
+/// past the end. The queue is kicked with nothing in it. The failure must be logged, and
+/// the next machine must be served. Before the fix the queue thread ended with an error,
+/// which the library drops without a word: no line was logged, and the queue was dead.
+#[test]
+fn a_used_ring_past_the_end_of_memory_is_logged_and_the_next_machine_is_served() {
+    // The used ring's flags and index are the last four bytes of the memory, and the
+    // `avail_event` after its entries is past the end.
+    const USED_PAST_END: u64 = GUEST_MEMORY - 4;
+    const FAILURE: &str = "could not serve a queue";
+    let scratch = scratch();
+    let image = image_in(scratch.path());
+    let socket = scratch.path().join("flocon.sock");
+    let mut serving = Serving(spawn(&image, &socket));
+    let stderr = serving.0.stderr.take().unwrap();
+    let (said, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            let _ = said.send(line);
+        }
+    });
+    wait_until_serving(&mut serving, &socket);
+    {
+        let memory = guest_memory(scratch.path());
+        let mut machine = Frontend::connect(&socket, 2).unwrap();
+        machine.set_owner().unwrap();
+        let features = machine.get_features().unwrap();
+        machine.set_features(features).unwrap();
+        machine
+            .set_protocol_features(VhostUserProtocolFeatures::MQ)
+            .unwrap();
+        let region = VhostUserMemoryRegionInfo {
+            guest_phys_addr: 0,
+            memory_size: GUEST_MEMORY,
+            userspace_addr: MAPPED_AT,
+            mmap_offset: 0,
+            mmap_handle: memory.as_raw_fd(),
+        };
+        machine.set_mem_table(&[region]).unwrap();
+        let config = VringConfigData {
+            queue_max_size: QUEUE_SIZE,
+            queue_size: QUEUE_SIZE,
+            flags: 0,
+            desc_table_addr: MAPPED_AT + DESC,
+            used_ring_addr: MAPPED_AT + USED_PAST_END,
+            avail_ring_addr: MAPPED_AT + AVAIL,
+            log_addr: None,
+        };
+        let kick = EventFd::new(EFD_NONBLOCK).unwrap();
+        let call = EventFd::new(EFD_NONBLOCK).unwrap();
+        machine.set_vring_num(QUEUE, QUEUE_SIZE).unwrap();
+        machine.set_vring_base(QUEUE, 0).unwrap();
+        machine.set_vring_addr(QUEUE, &config).unwrap();
+        machine.set_vring_call(QUEUE, &call).unwrap();
+        machine.set_vring_kick(QUEUE, &kick).unwrap();
+        machine.set_vring_enable(QUEUE, true).unwrap();
+        kick.write(1).unwrap();
+        wait_until_kick_is_read(&kick);
+    }
+    // The failure is logged. The lines are read as they come: the server does not end
+    // its queue, so the failure is the only line it has to say.
+    let mut seen = Vec::new();
+    let logged = loop {
+        match lines.recv_timeout(PATIENCE) {
+            Ok(line) if line.contains(FAILURE) => break true,
+            Ok(line) => seen.push(line),
+            Err(_) => break false,
+        }
+    };
+    assert!(
+        logged,
+        "the failure of the used ring was not logged: {seen:?}"
+    );
+    // The machine has left. The next one is served, and its request is answered.
+    drop(assert_serves(&socket));
+    let memory = guest_memory(scratch.path());
+    put_request(&memory);
+    let mut machine = Frontend::connect(&socket, 2).unwrap();
+    let kick = EventFd::new(EFD_NONBLOCK).unwrap();
+    let call = EventFd::new(EFD_NONBLOCK).unwrap();
+    start_queue(&mut machine, &memory, &kick, &call);
+    machine.set_vring_enable(QUEUE, true).unwrap();
+    kick.write(1).unwrap();
+    let start = Instant::now();
+    while answered(&memory) == 0 {
+        assert!(
+            start.elapsed() < PATIENCE,
+            "the next machine's request was not answered"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(machine);
+    stop(&mut serving);
+}
