@@ -15,10 +15,15 @@
   stores, so it is not refused on a disk that cannot cut a block. A write over zeros, or past the blocks, is stored as before.
 - **Appends search no block:** a write at or past the end of the file adds its blocks without searching the block table.
   A read searches one block, the last that starts at or before the byte: no block overlaps another, so none is hidden.
-- **Writes planned before they change anything:** a write that changes blocks is planned under the writer's lock first, and
-  the room it needs is reserved before any row changes. A write the disk cannot hold is refused before it changes anything.
-  A truncation plans every block past its new size at once, and the benchmark's truncate workload measures that cost.
-  Speed and memory showed no regression beyond the benchmark's noise. See [how a write is planned](docs/how-it-works.md#planning-a-write).
+- **Writes planned before they change anything:** a write that changes blocks is planned under the writer's lock, then
+  applied. A truncation or a zeroing cut holds the rows it covers whole as ids only, so it keeps no block of them in memory.
+  See [how a write is planned](docs/how-it-works.md#planning-a-write).
+  Measured against 71c4a09 on one KVM droplet, in interleaved rounds: synced 4 KiB appends over 11 rounds had a median of
+  1,198/s for 71c4a09 and 1,275/s for this change, with spreads of 661 to 1,507 and 673 to 1,557, so no slowdown is shown.
+  Truncating 50,000 blocks over 5 rounds peaked at 48.5 MiB of anonymous memory for 71c4a09 and 48.2 MiB for this change
+  (58.5 MiB for this change before the fix that holds covered rows as ids); the times of the cut and the delete are within
+  the noise. In the five-round comparison of the other workloads, most timings were too noisy to judge, so no speed
+  regression could be proven.
 - **Negative allocation refused:** a file whose `allocated` is negative is damage: a write, hole or truncation of it is
   refused before it is made, even when it would make the count positive, and the store stops. Names, reads, and the
   erasure still work, so a damaged file can be removed.

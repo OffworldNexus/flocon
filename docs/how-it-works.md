@@ -70,7 +70,8 @@ row is trimmed to its new range, a row that no piece of it is left in is deleted
 new blocks. Nothing is inserted, trimmed or deleted until the whole plan is made. The plan also says how much room the
 write needs: the bytes it stores, and the bytes of the rows it cuts, which are rewritten. The room is reserved before the
 write starts, so a write that cannot be stored is refused before it changes anything. A row that a write covers whole is
-deleted, and needs no room.
+deleted, and needs no room. A cut of a range holds the rows it covers whole as ids only, so a truncation of many blocks
+keeps no block of them in memory: only the rows that reach out of the range are read into the plan.
 
 A write over bytes that rows already hold in full is the exception: it is planned in place, and writes those bytes where
 they lie. A row whose data is longer than its range is not written in place, because its extra bytes are not the file's;

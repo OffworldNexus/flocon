@@ -123,6 +123,27 @@ fn fetch<'a>(conn: &Connection, ino: Ino, from: u64, to: u64) -> Result<Vec<Work
     Ok(found)
 }
 
+/// The blocks that overlap `from..to`, as `fetch` gives them, except the rows that `from..to`
+/// covers whole: their ids come first, and no block is kept for them. A cut erases those rows and
+/// changes none, so a cut of many blocks holds an id for each one, not a block.
+fn fetch_cut<'a>(
+    conn: &Connection,
+    ino: Ino,
+    from: u64,
+    to: u64,
+) -> Result<(Vec<i64>, Vec<WorkingBlock<'a>>)> {
+    let mut covered = Vec::new();
+    let mut found = Vec::new();
+    scan(conn, ino, from, to, |block| {
+        match block.id {
+            Some(id) if block.first_byte >= from && block.last_byte < to => covered.push(id),
+            _ => found.push(block),
+        }
+        Ok(true)
+    })?;
+    Ok((covered, found))
+}
+
 fn open_blob(conn: &Connection, row: i64, read_only: bool) -> rusqlite::Result<Blob<'_>> {
     conn.blob_open(MAIN_DB, "block", "data", row, read_only)
 }
@@ -215,6 +236,7 @@ fn apply(conn: &Connection, ino: Ino, changes: &[Change<'_>]) -> Result<()> {
                     trims.push((*row, block.first_byte, block.last_byte, trimmed(block)?))
                 }
                 Change::Delete(row) => deletes.push(*row),
+                Change::Deletes(rows) => deletes.extend(rows.iter().copied()),
             }
         }
     }
@@ -297,8 +319,8 @@ pub(super) fn plan_resize(conn: &Connection, ino: Ino, size: u64) -> Result<Plan
             changes: Vec::new(),
         });
     }
-    let existing = fetch(conn, ino, size, MAX_SIZE)?;
-    blocks::plan_cut(&existing, size, MAX_SIZE)
+    let (covered, existing) = fetch_cut(conn, ino, size, MAX_SIZE)?;
+    blocks::plan_cut(&existing, covered, size, MAX_SIZE)
 }
 
 /// Changes the size as `plan` was made for it. The caller saves the inode.
@@ -439,8 +461,8 @@ impl Store {
         self.mutate_with(
             |conn| {
                 let made = if zero {
-                    let existing = fetch(conn, ino, offset, end)?;
-                    blocks::plan_cut(&existing, offset, end)?
+                    let (covered, existing) = fetch_cut(conn, ino, offset, end)?;
+                    blocks::plan_cut(&existing, covered, offset, end)?
                 } else {
                     Plan::Blocks {
                         reserve: 0,

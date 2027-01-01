@@ -485,6 +485,9 @@ pub enum Change<'a> {
     Trim { row: i64, block: WorkingBlock<'a> },
     /// A row that no block keeps.
     Delete(i64),
+    /// Rows that no block keeps, each of which a cut covers whole: their ids are all that is held,
+    /// so a cut of many blocks holds eight bytes for each one it erases, not a block.
+    Deletes(Vec<i64>),
 }
 
 /// Bytes of a write that go into a stored row, `offset` bytes from the start of its data.
@@ -574,9 +577,18 @@ pub fn plan_write<'a>(
     })
 }
 
-/// Plans the removal of `from..to` from `existing`, the blocks that overlap it.
-pub fn plan_cut<'a>(existing: &[WorkingBlock<'a>], from: u64, to: u64) -> Result<Plan<'a>> {
+/// Plans the removal of `from..to`. `existing` are the blocks that reach out of the range, and
+/// `covered` the ids of the rows that lie inside it: those are erased, and never made into blocks.
+pub fn plan_cut<'a>(
+    existing: &[WorkingBlock<'a>],
+    covered: Vec<i64>,
+    from: u64,
+    to: u64,
+) -> Result<Plan<'a>> {
     if from >= to {
+        if !covered.is_empty() {
+            return damaged(format!("rows {covered:?} lie in an empty range"));
+        }
         return Ok(Plan::Blocks {
             reserve: 0,
             changes: Vec::new(),
@@ -587,7 +599,10 @@ pub fn plan_cut<'a>(existing: &[WorkingBlock<'a>], from: u64, to: u64) -> Result
     for block in existing {
         pieces.extend(block.remove(from, to - 1)?);
     }
-    let (changes, rewritten) = rows.changes(Sequence::new(pieces))?;
+    let (mut changes, rewritten) = rows.changes(Sequence::new(pieces))?;
+    if !covered.is_empty() {
+        changes.push(Change::Deletes(covered));
+    }
     Ok(Plan::Blocks {
         reserve: rewritten,
         changes,
@@ -848,12 +863,16 @@ mod tests {
     fn parts(changes: &[Change<'_>]) -> Vec<(&'static str, Option<i64>, u64, u64)> {
         changes
             .iter()
-            .map(|c| match c {
-                Change::Insert(b) => ("insert", b.id, b.first_byte, b.last_byte),
+            .flat_map(|c| match c {
+                Change::Insert(b) => vec![("insert", b.id, b.first_byte, b.last_byte)],
                 Change::Trim { row, block } => {
-                    ("trim", Some(*row), block.first_byte, block.last_byte)
+                    vec![("trim", Some(*row), block.first_byte, block.last_byte)]
                 }
-                Change::Delete(row) => ("delete", Some(*row), 0, 0),
+                Change::Delete(row) => vec![("delete", Some(*row), 0, 0)],
+                Change::Deletes(rows) => rows
+                    .iter()
+                    .map(|row| ("delete", Some(*row), 0, 0))
+                    .collect(),
             })
             .collect()
     }
@@ -1445,11 +1464,23 @@ mod tests {
         );
     }
 
+    /// A cut that covers rows whole holds them as ids, in one change: it needs no block for them.
+    #[test]
+    fn a_cut_holds_the_rows_it_covers_whole_as_ids() {
+        let existing = vec![stored(1, 0, 9, Some(10))];
+        let plan = plan_cut(&existing, vec![2, 3], 10, 30).unwrap();
+        assert_eq!(plan.reserve(), 0);
+        assert!(matches!(
+            &changes_of(plan)[..],
+            [Change::Deletes(ids)] if ids == &[2, 3]
+        ));
+    }
+
     /// A cut takes the range away: the row it covers is deleted, and the one it cuts is trimmed.
     #[test]
     fn a_cut_deletes_what_it_covers_and_trims_what_it_cuts() {
         let existing = vec![stored(1, 0, 9, Some(10)), stored(2, 10, 19, None)];
-        let plan = plan_cut(&existing, 0, 16).unwrap();
+        let plan = plan_cut(&existing, Vec::new(), 0, 16).unwrap();
         assert_eq!(plan.reserve(), 0);
         assert_eq!(
             parts(&changes_of(plan)),
