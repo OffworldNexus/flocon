@@ -24,7 +24,7 @@ of each other, otherwise the median ratio. The ratio has one decimal below 2 tim
 
 The bars of the picture show these medians. The runs varied: large writes ranged from 133 to
 143 MiB/s on Flocon and from 108 to 150 MiB/s on virtiofsd, so that row is within the noise.
-The largest gaps are the small random writes, 2 times slower, and the deletes, 1.6 times slower. The largest gain is
+The largest losses are the small random writes, 2 times slower, and the deletes, 1.6 times slower. The largest gain is
 installing packages, 2 times faster. Read the ratios as rough, and the ranges as the measure of their noise.
 
 | | This session |
@@ -40,7 +40,7 @@ installing packages, 2 times faster. Read the ratios as rough, and the ranges as
 
 All the measurements of Flocon in a virtual machine, from the session of 1 January 2027: five runs of every workload.
 Each row gives the median, then the lowest and the highest run. For speeds, higher is better; for times, lower is
-better. "Empty caches" means the page cache was dropped before the run; "warm" means it was not.
+better. "Empty caches" means the kernels' caches were emptied just before the step: the guest's, and the host's cache of the image file. The pages Flocon keeps in its own memory (`--cache`) were not, so Flocon may do better there than on a true first read. "Warm" means nothing was emptied.
 
 ### PostgreSQL
 
@@ -176,7 +176,7 @@ median of five runs. The anonymous memory is the process's own; the figures do n
 
 ## Durability and a whole system
 
-[Durability](durability.md) covers what a crash may and may not lose. On commit `355c6b1`, the suite checks it in two ways.
+[Durability](durability.md) covers what a crash may and may not lose. The suite checks it in two ways. Both checks ran on commit `355c6b1`.
 
 `bench/run durability` counts the host syncs that one guest `fsync` causes. For Flocon it is 1.00: a guest sync reaches
 the host disk once, and the suite counts that as durable.
@@ -212,7 +212,7 @@ one file. Both ran in this session, five runs per workload. Each cell gives the 
 
 The host runs cannot empty the caches of names and attributes, so cold metadata figures are left out. On the host, Flocon
 is a FUSE process of its own, and the host file system is part of the kernel: the table compares them as they ran, and
-is not a tuning guide. Flocon's own `--cache` pages are not emptied on the host, so the cold `grep` and the single random
+is not a tuning guide. Flocon's own `--cache` pages are not emptied here either, so the cold `grep` and the single random
 reads are not cold-disk wins.
 
 ## Stacked images
@@ -259,7 +259,7 @@ bench/run stack --layers 10,100,500,1000 --cpus 8 --memory 12g --pids-limit 1000
 bench/run stack --layers 10000 --repeat 1 --cpus 8 --memory 12g --pids-limit 100000
 ```
 
-The first two commands give the figures of [Flocon on its own](#flocon-on-its-own) and the virtiofs table; the third gives
-the host table.
+The first two `bench/run bench` commands give the figures of [Flocon on its own](#flocon-on-its-own) and the virtiofs
+table; the third gives the host table.
 
 [VM tests and benchmarks](development/benchmarks.md) explains the workloads, and how to compare two sessions.
