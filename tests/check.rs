@@ -2,6 +2,7 @@
 //! them: what is in the `-wal` of a killed process may be the only copy of the
 //! data, and SQLite would copy it into the image when it closes.
 
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -211,6 +212,65 @@ fn check_changes_neither_the_image_nor_the_wal() {
         "the image changed"
     );
     assert_eq!(std::fs::read(&wal).unwrap(), wal_before, "the -wal changed");
+}
+
+/// Puts an image in another journal mode, as another SQLite tool does. The connection
+/// is closed before `check` runs.
+fn set_journal_mode(path: &Path, mode: &str) {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let set: String = conn
+        .query_row(&format!("pragma journal_mode = {mode}"), [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(set, mode, "the image did not change its journal mode");
+}
+
+/// An image in rollback-journal mode is refused by `mount`, so `check` reports it as a
+/// problem and fails: a clean check must mean that the image can be mounted.
+#[test]
+fn check_reports_an_image_that_is_not_in_wal_mode() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let path = dir.path().join("image");
+    store::create(&path, 0o755, 0, 0).unwrap();
+    set_journal_mode(&path, "delete");
+    let problems = check(&path).unwrap();
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("is not in WAL mode (its journal_mode is delete)")),
+        "the journal mode was not reported: {problems:?}"
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_flocon"))
+        .arg("check")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "check passed an image in rollback mode"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("is not in WAL mode"), "{stdout}");
+}
+
+/// A path that is not UTF-8 cannot be written in a shell command as it is. The
+/// command then names no file: a lossy copy of the path names another file, which
+/// `sqlite3` would create empty.
+#[test]
+fn check_names_no_file_in_the_command_for_a_path_that_is_not_utf8() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let path = dir.path().join(std::ffi::OsStr::from_bytes(b"image-\xff"));
+    store::create(&path, 0o755, 0, 0).unwrap();
+    set_journal_mode(&path, "delete");
+    let problems = check(&path).unwrap();
+    let message = problems
+        .iter()
+        .find(|p| p.contains("not in WAL mode"))
+        .unwrap_or_else(|| panic!("the journal mode was not reported: {problems:?}"));
+    assert!(
+        !message.contains("sqlite3 '"),
+        "the command names a file: {message}"
+    );
+    assert!(message.contains("`sqlite3`"), "{message}");
 }
 
 /// The blocks of a file never overlap. A block that overlaps another is reported,
