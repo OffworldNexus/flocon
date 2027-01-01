@@ -1061,6 +1061,12 @@ fn machine_stops_its_queue_with_a_request_pending(socket: &Path, memory: &fs::Fi
 #[test]
 fn a_machine_that_stops_its_queue_with_a_request_pending_does_not_stall_the_server() {
     const MACHINES: usize = 50;
+    // Each machine wakes its queue thread with two kicks, the device's own (`Queue::wake`)
+    // and the machine's: two passes at most. The pass that takes the request can say "not
+    // ready" twice, when the stop lands before the next take in `drain`, which looks once
+    // more after running the request. The other pass can say it once. Three per machine,
+    // then. A spin says it without end.
+    const PER_MACHINE: usize = 3;
     let scratch = scratch();
     let image = image_in(scratch.path());
     let socket = scratch.path().join("flocon.sock");
@@ -1096,7 +1102,7 @@ fn a_machine_that_stops_its_queue_with_a_request_pending_does_not_stall_the_serv
     stop(&mut serving);
     let not_ready = not_ready.join().unwrap();
     assert!(
-        not_ready <= MACHINES,
+        not_ready <= PER_MACHINE * MACHINES,
         "the server said {not_ready} times that a queue is not ready, for {MACHINES} machines"
     );
 }
