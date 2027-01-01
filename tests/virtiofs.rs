@@ -999,8 +999,9 @@ fn answered(memory: &fs::File) -> u16 {
     u16::from_le_bytes(idx)
 }
 
-/// A machine sets its connection up as QEMU does, with the guest memory, and starts the
-/// queue. `kick` and `call` are the machine's eventfds for the queue.
+/// A machine sets its connection up as QEMU does, with the guest memory, and sets the
+/// queue up with its eventfds. The queue is not enabled: the caller enables it when it
+/// means the queue to run.
 fn start_queue(machine: &mut Frontend, memory: &fs::File, kick: &EventFd, call: &EventFd) {
     machine.set_owner().unwrap();
     let features = machine.get_features().unwrap();
@@ -1019,8 +1020,8 @@ fn start_queue(machine: &mut Frontend, memory: &fs::File, kick: &EventFd, call: 
     start_vring(machine, kick, call);
 }
 
-/// Starts the queue on a connection that is set up already: as QEMU does on a reset, or
-/// at a start. The queue's next request is at 0, where a stop left it.
+/// Sets the queue up on a connection that is set up already, as QEMU does on a reset. The
+/// queue's next request is at 0, where a stop left it. Not enabled: see `start_queue`.
 fn start_vring(machine: &mut Frontend, kick: &EventFd, call: &EventFd) {
     let config = VringConfigData {
         queue_max_size: QUEUE_SIZE,
@@ -1036,7 +1037,6 @@ fn start_vring(machine: &mut Frontend, kick: &EventFd, call: &EventFd) {
     machine.set_vring_addr(QUEUE, &config).unwrap();
     machine.set_vring_call(QUEUE, call).unwrap();
     machine.set_vring_kick(QUEUE, kick).unwrap();
-    machine.set_vring_enable(QUEUE, true).unwrap();
 }
 
 /// A machine that resets while it writes. It puts one request in its queue, kicks the
@@ -1048,6 +1048,7 @@ fn machine_stops_its_queue_with_a_request_pending(socket: &Path, memory: &fs::Fi
     let kick = EventFd::new(EFD_NONBLOCK).unwrap();
     let call = EventFd::new(EFD_NONBLOCK).unwrap();
     start_queue(&mut machine, memory, &kick, &call);
+    machine.set_vring_enable(QUEUE, true).unwrap();
     kick.write(1).unwrap();
     machine.get_vring_base(QUEUE).unwrap();
 }
@@ -1116,11 +1117,18 @@ fn a_request_left_in_a_stopped_queue_is_answered_when_the_queue_starts_again() {
     let mut machine = Frontend::connect(&socket, 2).unwrap();
     let kick = EventFd::new(EFD_NONBLOCK).unwrap();
     let call = EventFd::new(EFD_NONBLOCK).unwrap();
+    // The first start is not enabled, so nothing runs the queue: a start that is enabled
+    // wakes the queue thread by the device's own kick, and a stop could race that.
     start_queue(&mut machine, &memory, &kick, &call);
     // Stopped before anything kicked: the request is not taken.
     machine.get_vring_base(QUEUE).unwrap();
     assert_eq!(answered(&memory), 0, "a stopped queue answered its request");
+    // The second start has a kick of its own, which nothing has written to. Only the
+    // device's wake, made when the queue starts, can run the queue.
+    let kick = EventFd::new(EFD_NONBLOCK).unwrap();
+    let call = EventFd::new(EFD_NONBLOCK).unwrap();
     start_vring(&mut machine, &kick, &call);
+    machine.set_vring_enable(QUEUE, true).unwrap();
     let start = Instant::now();
     while answered(&memory) == 0 {
         assert!(

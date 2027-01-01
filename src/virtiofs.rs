@@ -235,8 +235,8 @@ impl VringT<Mem> for Queue {
         // A request answered before its call was given was answered without an
         // interrupt. The guest learns of it now: an interrupt it does not need costs
         // little, and a lost one stalls the guest.
-        if given {
-            let _ = self.ring.signal_used_queue();
+        if given && let Err(e) = self.ring.signal_used_queue() {
+            warn!("could not notify the guest: {e}");
         }
     }
 
