@@ -3,8 +3,11 @@
 The image is on a disk of its own: ext4 on a dm-delay device, so that each flush costs time, and Flocon runs in a cgroup
 whose `io.max` limits the bytes it writes per second, its writeback and its log included. The disk is measured first,
 from inside that cgroup. The files are written and the image is complete before the window starts, so the figures are
-those of the window alone. Writers are threads of this process; each has one request in flight, so N threads are a
-queue of depth N.
+those of the window alone.
+
+Writers are threads of this process, each with one operation in progress. N threads on one file are not a queue of depth
+N for Flocon: its FUSE mount lets the kernel send one direct write of a file at a time, and the others wait in the
+kernel. Writes to different files, reads and changes of names go side by side.
 """
 
 from __future__ import annotations
@@ -181,7 +184,8 @@ def read_ahead(run: Run) -> None:
 def tiny(run: Run, index: int, size: int) -> None:
     """One byte written at random, a file created, and an attribute set: each changes pages for few bytes."""
     rng, made = random.Random(index), 0
-    fd = os.open(MNT / "a", os.O_WRONLY)
+    # Direct, so that each byte reaches Flocon when it is written: the mount's writeback cache keeps the others.
+    fd = os.open(MNT / "a", os.O_WRONLY | os.O_DIRECT)
     directory = MNT / f"d{index}"
     os.makedirs(directory, exist_ok=True)
 

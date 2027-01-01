@@ -13,7 +13,7 @@ from typing import Any
 
 SCENARIOS: dict[str, str] = {
     "steady": "4 KiB random rewrites, 32 at once, over 128 MiB",
-    "light-heavy": "8 writers of 1 MiB beside one writer of 4 KiB every 50 ms",
+    "light-heavy": "8 writers of 1 MiB beside one writer of 4 KiB that pauses 50 ms after each write",
     "reads-creates": "32 random rewrites beside reads, file creations, lookups and read-ahead",
     "outside-reader": "32 random rewrites while another program holds a read transaction on the image for a while",
     "tiny-creates": "16 threads: 1-byte writes, file creations and attribute changes",
@@ -118,6 +118,7 @@ def render(doc: dict[str, Any]) -> str:
         f"{' (dirty)' if env.get('suite_dirty') else ''}, "
         f"binary sha256 `{(env.get('flocon_sha256') or 'unknown')[:16]}`.",
         "",
+        *uncommitted(doc.get("uncommitted", {})),
         f"Disk: {doc['parameters']['disk']}. {doc['parameters']['seconds']} s per scenario, after the files are "
         "written and the image is complete.",
         "",
@@ -159,22 +160,41 @@ def render(doc: dict[str, Any]) -> str:
         ])  # fmt: skip
     lines += ["", *table(header, rows), "", "## Over time", ""]
     for run in ok:
+        figures, asked = run["stall"], doc["parameters"]["seconds"]
+        notes = [f"In this run, {note}." for note in run.get("notes", [])]
+        # An operation in progress at the stop is waited for: its wait is real, and the window is longer for it.
+        if figures["window_s"] > asked + 1:
+            notes.append(
+                f"The writers were told to stop at {asked} s; the last operation returned at {figures['window_s']} s, "
+                "and the figures include that time."
+            )
         lines += [
             f"**{run['workload']}**: {SCENARIOS.get(run['workload'], '')}",
             "",
-            *(f"In this run, {note}." for note in run.get("notes", [])),
+            *notes,
             "",
             "Changes completed in each second from the start of the window, then the size of the log file in MiB "
             "(SQLite does not shrink the file when it starts the log over):",
             "",
             "```",
-            " ".join(map(str, run["stall"]["changing_per_s"])),
+            " ".join(map(str, figures["changing_per_s"])),
             "",
             " ".join(map(str, run["log_mib"])),
             "```",
             "",
         ]
+        # In the total, the few writes of the light writer cannot be told from the others.
+        if light := figures["classes"].get("light"):
+            lines += ["The light writer alone:", "", "```", " ".join(map(str, light["per_s"])), "```", ""]
     return "\n".join(lines) + "\n"
+
+
+def uncommitted(files: dict[str, str]) -> list[str]:
+    """Which code made the figures, when it is not that of the commit: `git ls-tree` of a later commit finds it."""
+    if not files:
+        return []
+    named = ", ".join(f"{path} `{blob}`" for path, blob in sorted(files.items()))
+    return [f"Not committed when this ran (file and git blob): {named}.", ""]
 
 
 def describe(state: dict[str, Any]) -> str:

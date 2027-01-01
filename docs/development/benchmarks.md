@@ -112,10 +112,14 @@ and the longest wait. It runs five scenarios, each in a VM of its own, with Floc
 | Scenario         | What runs                                                                                      |
 | ---------------- | ---------------------------------------------------------------------------------------------- |
 | `steady`         | 32 writers of 4 KiB at random offsets over 128 MiB                                             |
-| `light-heavy`    | 8 writers of 1 MiB beside one writer of 4 KiB every 50 ms                                      |
+| `light-heavy`    | 8 writers of 1 MiB beside one writer of 4 KiB that pauses 50 ms after each write               |
 | `reads-creates`  | 32 random writers beside reads that bypass the cache, file creations, lookups and read-ahead   |
 | `outside-reader` | 32 random writers; another program holds a read transaction on the image for a third of the run |
 | `tiny-creates`   | 16 threads: 1-byte writes, file creations and attribute changes                                |
+
+Every write of these scenarios is direct (`O_DIRECT`), so it reaches Flocon when it is made: a cached one stays in the
+kernel's cache, which the mount writes back later. The kernel sends Flocon one direct write of a file at a time, so the
+32 writers of one file wait in the kernel for their turn: Flocon sees a queue of one write, not of 32.
 
 The disk is made in the guest, where the suite is root, so it needs no privilege on the host:
 
@@ -123,7 +127,8 @@ The disk is made in the guest, where the suite is root, so it needs no privilege
     of its log and of its image included. Reads are not limited.
 -   **Flushes.** The disk is a dm-delay device that holds each flush for 4 ms (`--flush-ms`). The initramfs needs
     `dm_delay` for it: run `bench/run image` once if your images are older than this command.
--   **The host's disk is not in the figures.** QEMU ignores the flushes that reach the host file (`cache=unsafe`).
+-   **The host's flushes are not in the figures.** QEMU ignores the guest's flushes of the host file (`cache=unsafe`).
+    The file is still on the host's disk, and a busy host can slow a run.
 
 Each VM first measures its disk from inside the cgroup, and the report gives the result beside the figures. The files
 are written without the limit and the image is complete before each window (`--seconds`, 60 by default) starts.
@@ -131,10 +136,11 @@ are written without the limit and the image is complete before each window (`--s
 maximum), the longest wait of a change, the longest stretch in which no change completed, the largest size of the log
 file, the time the image took to be complete after the window, and the `flocon check` verdict. Then, second by second,
 the changes completed and the size of the log file, which SQLite does not shrink when it starts the log over. Above it
-all, the machine before and after the run, the commit (`FLOCON_COMMIT`) and the digest of the binary.
+all, the machine before and after the run, the commit (`FLOCON_COMMIT`), the digest of the binary, and the files of
+`bench/` that were not committed.
 
-The one-byte writes of `tiny-creates` are not direct: they land in the kernel's cache, which the mount writes back, so
-they rarely wait while the creations beside them do.
+Rebuilding the images also takes Debian's newest guest kernel. Figures taken in images built before this command are
+from another kernel: take both sides of a comparison in the same images.
 
 ```bash
 bin/heavy bash -c 'cargo build --release && FLOCON_COMMIT=$(git rev-parse HEAD) FLOCON_BIN=$CARGO_TARGET_DIR/release/flocon bench/run slow-disk'
@@ -145,23 +151,26 @@ one sample: run it again before comparing two commits, and compare figures of th
 
 ### The freeze today
 
-Commit `7dc4a89`, 1 January 2027, one 60 s window per scenario. Intel i7-8700, 8 processors visible, host Linux 6.12.123,
-guest Linux 6.12.124, KVM. Each disk measured 47.9 to 49.1 MB/s and 4 ms for a write and its flush. The machine was
-busy: load from 15 to 40, and 24 to 34 containers of other work.
+The Flocon of commit `981e3fc`, 1 January 2027, one 60 s window per scenario. Intel i7-8700, 8 processors visible, host
+Linux 6.12.123, guest Linux 6.12.124, KVM. Each disk measured 43.7 to 47.3 MB/s and 4.0 to 4.3 ms for a write and its
+flush. The machine was very busy: load from 18 to 39, and 44 containers of other work.
 
 | Scenario         | Longest wait of a change | Longest gap with no change | Log file at its largest | In the image after |
 | ---------------- | -----------------------: | -------------------------: | ----------------------: | -----------------: |
-| `steady`         |                   10.1 s |                     10.1 s |               2,521 MiB |             16.1 s |
-| `light-heavy`    |                    1.4 s |                      1.0 s |               3,407 MiB |             26.5 s |
-| `reads-creates`  |                    2.4 s |                      2.4 s |               3,254 MiB |             16.1 s |
-| `outside-reader` |                    0.4 s |                      0.4 s |               3,213 MiB |             17.6 s |
-| `tiny-creates`   |                    8.7 s |                      8.7 s |                 638 MiB |              0.4 s |
+| `steady`         |                    6.9 s |                      6.9 s |               1,652 MiB |             20.1 s |
+| `light-heavy`    |                    1.0 s |                      0.6 s |               3,404 MiB |             24.0 s |
+| `reads-creates`  |                   15.3 s |                     15.3 s |               2,813 MiB |              1.0 s |
+| `outside-reader` |                   13.0 s |                     13.0 s |                 837 MiB |              0.2 s |
+| `tiny-creates`   |                    0.4 s |                      0.3 s |                 259 MiB |              0.3 s |
 
--   In `steady`, no write completed for 10 s; in `tiny-creates`, nothing changed for stretches of 4 to 9 s.
--   In `reads-creates`, a read waited 2.4 s too.
--   In `light-heavy`, the light writer asks for about 20 writes a second and got a median of 4, each after 0.2 s.
--   Where no long wait shows, the log ran away instead, and the stop paid for it. Whether a window holds a long wait
-    depends on when the background copy of the log ends, so it varies from run to run.
+-   In `steady`, no write completed for 7 s.
+-   In `reads-creates` and `outside-reader`, the longest wait began before the writers were told to stop at 60 s and
+    ended 6 s after. In `reads-creates`, a read waited 1.0 s.
+-   In `outside-reader`, another program held its read transaction from 20 s to 40 s. Writes stopped for several
+    seconds at a time, before, during and after.
+-   In `light-heavy`, the light writer asks for at most 20 writes a second and got a median of 3, each after 0.2 s
+    (median).
+-   `tiny-creates` had no long wait in this window.
 
 ## Options
 

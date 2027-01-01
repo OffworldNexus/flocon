@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from . import environment, stall
-from .config import CONTAINER_PREFIX
+from .config import CONTAINER_PREFIX, SUITE
 from .docker import Limits
 from .results import SCHEMA
 from .session import Session
@@ -37,6 +37,20 @@ def machine_state() -> dict[str, Any]:
     return stall.machine(os.getloadavg(), memory, os.cpu_count() or 0, len(names), ours)
 
 
+def uncommitted() -> dict[str, str]:
+    """The files of the suite that differ from the commit, each with its git blob: the code the figures came from."""
+
+    def git(*words: str) -> str:
+        done = subprocess.run(["git", "-C", str(SUITE.parent), *words], capture_output=True, text=True, check=True)
+        return done.stdout
+
+    changed = git("status", "--porcelain", "--untracked-files=all", "--", SUITE.name).splitlines()
+    return {
+        path: git("hash-object", "--", path).strip()[:12] if (SUITE.parent / path).is_file() else "deleted"
+        for path in (line[3:] for line in changed)
+    }
+
+
 def run(
     out: Path, limits: Limits, names: list[str], *,
     seconds: int, write_mb_s: float, flush_ms: int, guest_memory: int, guest_cpus: int,
@@ -48,7 +62,7 @@ def run(
         f"{written}, {flush_ms} ms for each flush (dm-delay), ext4, in a VM with {guest_cpus} CPUs and "
         f"{guest_memory} MiB, in a container with {limits.cpus:g} CPUs and {limits.memory}"
     )
-    before = machine_state()
+    before, changed = machine_state(), uncommitted()  # before the runs: the suite that runs is a copy made now
     runs: list[dict[str, Any]] = []
     for name in names:
         spec = session.spec(
@@ -63,6 +77,7 @@ def run(
     doc = {
         "schema": SCHEMA,
         "environment": environment.collect(limits, {"memory_mib": guest_memory, "cpus": guest_cpus}),
+        "uncommitted": changed,
         "parameters": {"scenarios": names, "seconds": seconds, "disk": f"{disk}, {accel}"},
         "before": before,
         "after": machine_state(),

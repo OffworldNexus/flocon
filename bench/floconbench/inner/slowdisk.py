@@ -15,8 +15,9 @@ DISK_SIZE = "12G"  # sparse
 
 
 class SlowDisk(Backend):
-    """The disk that the guest makes slow. The host ignores its flushes (`cache=unsafe`), so the disk of the host is not
-    in the figures: the guest adds the cost of a flush (dm-delay) and the limit on writes (io.max)."""
+    """The disk that the guest makes slow: the guest adds the cost of a flush (dm-delay) and the limit on writes
+    (io.max). The host ignores the guest's flushes (`cache=unsafe`), so what a flush costs there is not added. The
+    file is still on the host's disk, and a busy host can slow a run."""
 
     name = "guest-flocon"
     cache = "decided by Flocon"
