@@ -2,7 +2,8 @@
 """Where the time and the disk writes of the write workloads go (issue #124).
 
 Reads results files of `bench/run bench --workloads large-writes,small-writes`, and prints per
-backend: the medians of the figures, then what each step costs.
+backend: the medians of the figures, then what each step costs. Runs of `small-writes-cached`,
+which start each step with the image in the host's page cache, are listed apart.
 
 A step of the random writes is costed per 4 KiB operation. The large write is costed over the
 whole file (1 GiB in the standard profile): its CPU and context switches are per GiB, and its
@@ -11,7 +12,9 @@ bytes are per byte written. Columns:
 - CPU: of the storage process, while the step ran;
 - context switches: each one is a wait or a hand-over between threads;
 - bytes to the storage layer: what the process asked the kernel to write;
-- bytes read from the storage layer: what it fetched because its own cache did not have them;
+- bytes read by system calls: what it asked to read, whether the host's page cache had it or not;
+- bytes read from the storage layer: what had to come from the disk, because neither its own cache
+  nor the host's page cache had it;
 - bytes the disk wrote: sectors of the partition that holds the scratch directory, from
   /proc/diskstats, so other work on that partition counts too.
 
@@ -85,6 +88,7 @@ def step_costs(run: dict[str, Any], step: str, profile: str) -> dict[str, float]
             "cpu": phase.get("cpu_seconds", nan) / units,
             "ctx": switches / units,
             "storage": phase.get("write_bytes", 0) / size,
+            "asked": phase.get("rchar", nan) / size,
             "read": read / size,
             "disk": phase.get("disk_sectors_written", 0) * 512 / size,
             "per_byte": phase.get("disk_sectors_written", 0) * 512 / size,
@@ -98,10 +102,17 @@ def step_costs(run: dict[str, Any], step: str, profile: str) -> dict[str, float]
         "cpu": phase.get("cpu_seconds", nan) * 1e6 / ops,
         "ctx": switches / ops,
         "storage": phase.get("write_bytes", 0) / ops,
+        "asked": phase.get("rchar", nan) / ops,
         "read": read / ops,
         "disk": disk,
         "per_byte": disk / SMALL_BYTES,
     }
+
+
+def label(run: dict[str, Any]) -> str:
+    """The row of a run: its backend, and whether its steps started with the image cached."""
+    cached = str(run.get("workload", "")).endswith("-cached")
+    return f"{run['backend']}, image cached" if cached else str(run["backend"])
 
 
 def main(paths: list[Path]) -> None:
@@ -110,7 +121,7 @@ def main(paths: list[Path]) -> None:
     for path in paths:
         data = json.loads(path.read_text())
         profile = data.get("profile", profile)
-        runs += [(r["backend"], r) for r in data["runs"] if r.get("status") == "ok"]
+        runs += [(label(r), r) for r in data["runs"] if r.get("status") == "ok"]
     backends = sorted({backend for backend, _ in runs})
 
     print(f"Profile `{profile}`, {len(runs)} good runs from {len(paths)} file(s).\n")
@@ -132,11 +143,13 @@ def main(paths: list[Path]) -> None:
     )
     print(
         "| Backend | Step | Seconds | CPU (µs/op; s/GiB) | Context switches (per op; per GiB) "
-        "| Bytes to storage layer (per op; per byte) | Bytes read from storage (per op; per byte) "
+        "| Bytes to storage layer (per op; per byte) | Bytes read by system calls (per op; per byte) "
+        "| Bytes read from storage (per op; per byte) "
         "| Bytes the disk wrote (per op; per byte) | Disk bytes per byte written |"
     )
-    print("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
-    without = 0
+    print("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    # A run without step counters, not a step that the run's workload does not have.
+    without = sum(1 for _, run in runs if not (run.get("storage") or {}).get("phases"))
     for backend in backends:
         for step in (LARGE_STEP, *SMALL_STEPS):
             costs = []
@@ -144,9 +157,7 @@ def main(paths: list[Path]) -> None:
                 if b != backend:
                     continue
                 found = step_costs(run, step, profile)
-                if found is None:
-                    without += 1
-                else:
+                if found is not None:
                     costs.append(found)
             if not costs:
                 continue
@@ -156,11 +167,12 @@ def main(paths: list[Path]) -> None:
 
             print(
                 f"| {backend} | {step} | {column('seconds', 2)} | {column('cpu', 2)} "
-                f"| {column('ctx', 3)} | {column('storage', 1)} | {column('read', 1)} "
+                f"| {column('ctx', 3)} | {column('storage', 1)} | {column('asked', 1)} "
+                f"| {column('read', 1)} "
                 f"| {column('disk', 1)} | {column('per_byte', 2)} |"
             )
     if without:
-        print(f"\n{without} step run(s) have no step counters: the results predate `phases`.")
+        print(f"\n{without} run(s) have no step counters: the results predate `phases`.")
 
 
 if __name__ == "__main__":

@@ -124,8 +124,9 @@ class Sampler(threading.Thread):
 
 # Counters of the storage process, and of the partition its files are on: what a write costs
 # below the system calls. `write_bytes` is what reaches the storage layer, `read_bytes` what
-# it fetched from it (a miss of its cache), `wchar` and `rchar` what it asked for. Their deltas
-# are the cost of a workload, per byte or per operation.
+# had to come from the disk (neither the process nor the host's page cache held it), `wchar`
+# and `rchar` what it asked for by system calls: reads the page cache served are in `rchar`
+# only. Their deltas are the cost of a workload, per byte or per operation.
 ACCOUNTED = (
     "wchar",
     "write_bytes",

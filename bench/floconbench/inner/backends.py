@@ -82,6 +82,18 @@ class Backend(ABC):
                 finally:
                     os.close(fd)
 
+    def warm(self) -> int:
+        """Read the storage into the host page cache, and say how many bytes. The cache is
+        charged to the container: a limit too low for it would drop pages again, which the
+        step's `read_bytes` shows."""
+        total = 0
+        for directory, _, files in os.walk(self.store):
+            for name in files:
+                with open(os.path.join(directory, name), "rb", buffering=0) as file:
+                    while chunk := file.read(1 << 20):
+                        total += len(chunk)
+        return total
+
     def spawn(self, command: list[str | Path], ready: Path | None) -> None:
         with open(self.logs.with_suffix(".daemon.log"), "ab") as log:
             self.daemon = subprocess.Popen([str(part) for part in command], stdout=log, stderr=log)

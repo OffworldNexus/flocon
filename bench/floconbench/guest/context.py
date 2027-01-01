@@ -74,6 +74,10 @@ class Context:
         yield
         self.channel.request("mark", name=f"{name}:end")
 
+    def warm(self) -> None:
+        """Have the host read the storage into its page cache, so that the next step finds it there."""
+        self.channel.request("warm")
+
     def drop_caches(self) -> None:
         """Make the next reads cold in the guest, and on the host where possible."""
         syncfs(self.root)

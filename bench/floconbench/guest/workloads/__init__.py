@@ -33,5 +33,6 @@ WORKLOADS: dict[str, Callable[[Context], None]] = {
     "truncate": truncate.run,
     "large-writes": writecost.large,
     "small-writes": writecost.small,
+    "small-writes-cached": writecost.small_cached,
     "fsync-probe": fsyncprobe.run,
 }

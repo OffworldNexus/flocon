@@ -3,6 +3,10 @@
 `large-writes`: sequential 1 MiB writes, then a sync, checked by crc32c read back from storage.
 `small-writes`: 4 KiB random writes at queue depth 1 and 32, and 4 KiB writes each followed by an
 `fdatasync`. The same options as `fio`, so that the figures are those of the published table.
+The queue depth steps start cold: each one first reads from the disk the parts of the image it
+touches, and that warm-up is in its time and counters.
+`small-writes-cached`: the same, but the host reads the whole storage back into its page cache
+before each step, so that a step is costed without the warm-up.
 """
 
 from __future__ import annotations
@@ -37,7 +41,11 @@ def large(ctx: Context) -> None:
     ctx.check(True, "large writes, crc32c read back after a cold read")
 
 
-def small(ctx: Context) -> None:
+def small_cached(ctx: Context) -> None:
+    small(ctx, cached=True)
+
+
+def small(ctx: Context, cached: bool = False) -> None:
     size = ctx.pick("32M", "1G", "4G")
     seconds = ctx.pick(5, 30, 60)
     target = ctx.root / "small.dat"
@@ -49,6 +57,8 @@ def small(ctx: Context) -> None:
     _fio(ctx, target, size, "small_fill", "--rw=write", "--bs=1M", "--end_fsync=1")
     for depth in (1, 32):
         ctx.drop_caches()
+        if cached:
+            ctx.warm()
         with ctx.phase(f"randwrite_4k_qd{depth}"):
             job = _fio(
                 ctx, target, size, f"small_randwrite_qd{depth}", "--rw=randwrite", "--bs=4k",
@@ -59,6 +69,8 @@ def small(ctx: Context) -> None:
         if depth == 1:
             p99 = job["write"]["clat_ns"]["percentile"]["99.000000"] / 1000
             ctx.metric("randwrite_4k_qd1_p99", p99, "us", "lower")
+    if cached:
+        ctx.warm()
     with ctx.phase("randwrite_4k_fdatasync"):
         job = _fio(
             ctx, target, size, "small_fdatasync", "--rw=randwrite", "--bs=4k", "--ioengine=psync",

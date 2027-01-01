@@ -154,6 +154,9 @@ def converse(
                 case {"type": "request", "what": "evict"}:
                     backend.evict()
                     link.reply()
+                case {"type": "request", "what": "warm"}:
+                    backend.warm()
+                    link.reply()
                 case {"type": "request", "what": "mark", "name": name}:
                     sampler.mark(name)
                     link.reply()
