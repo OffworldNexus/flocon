@@ -25,7 +25,7 @@ use vhost::vhost_user::message::{VhostUserProtocolFeatures, VhostUserVirtioFeatu
 use vhost_user_backend::{
     VhostUserBackend, VhostUserDaemon, VringMutex, VringStateGuard, VringStateMutGuard, VringT,
 };
-use virtio_queue::{DescriptorChain, Error as VirtQueError, QueueT};
+use virtio_queue::{DescriptorChain, Error as VirtQueError, QueueOwnedT, QueueT};
 use vm_memory::{Bytes, GuestAddressSpace, GuestMemoryAtomic, GuestMemoryMmap};
 use vmm_sys_util::epoll::EventSet;
 use vmm_sys_util::event::{
@@ -393,12 +393,17 @@ struct Device {
 }
 
 impl Device {
+    /// The memory of the guest, as the queue threads read it.
+    fn memory(&self) -> io::Result<Memory> {
+        match self.memory.read() {
+            Ok(m) => Ok(m.memory().into_inner()),
+            Err(_) => Err(io::Error::other("the memory of the guest is lost")),
+        }
+    }
+
     /// Handles everything the queue holds.
     fn drain(&self, vring: &Vring) -> io::Result<()> {
-        let mem: Memory = match self.memory.read() {
-            Ok(m) => m.memory().into_inner(),
-            Err(_) => return Err(io::Error::other("the memory of the guest is lost")),
-        };
+        let mem = self.memory()?;
         let event_idx = self.shared.event_idx.load(Ordering::Relaxed);
         loop {
             let mut mine: Option<Job> = None;
@@ -489,6 +494,7 @@ impl VhostUserBackend for Device {
         // notifications, which write into the queue's memory. After a reset that memory
         // is another boot's. The check of `ready` and the enabling are one step under the
         // lock of the queue, which a stop (`GET_VRING_BASE`) takes too.
+        let mem = self.memory()?;
         loop {
             vring.disable_notification().map_err(io::Error::other)?;
             self.drain(vring)?;
@@ -497,7 +503,13 @@ impl VhostUserBackend for Device {
                 if !ring.get_queue().ready() {
                     return Ok(());
                 }
-                ring.enable_notification().map_err(io::Error::other)?
+                let more = ring.enable_notification().map_err(io::Error::other)?;
+                // `enable_notification` says that requests are pending whenever the driver's
+                // index differs from the next request, even when that index is more than the
+                // queue size ahead. Nothing can be taken then, and the loop would spin on it
+                // (see `AvailIter::new`). Such a queue is left alone: notifications are on, so
+                // the driver's next kick wakes the thread.
+                more && ring.get_queue_mut().iter(mem.clone()).is_ok()
             };
             if !more {
                 return Ok(());
