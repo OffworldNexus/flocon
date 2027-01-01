@@ -173,8 +173,8 @@ power cut the journal can come back and roll back a commit that `fsync` had conf
 mounted. Then the copy is a log image, like the original, and it opens.
 
 Any image not made by `flocon mkfs` can be in rollback mode, for example one that another SQLite tool wrote: the same command
-makes it a log image. `flocon check` reads an image in rollback mode without complaint, so a clean check does not mean that it
-can be mounted.
+makes it a log image. `flocon check` reports an image in rollback mode as a problem, as `mount` refuses it, so a check that
+passes means that the image is not in rollback mode.
 
 A copy made with the instructions of 0.2.0 is image format 2. This version reads only format 5, so it cannot read such a copy.
 0.2.0 reads it, but sets WAL only when it creates an image: run the second command on the copy before mounting it with 0.2.0.

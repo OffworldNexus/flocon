@@ -121,7 +121,7 @@ copies while no Flocon process uses the image (see [backups](durability.md#backu
 The image is in rollback-journal mode. `flocon mkfs` makes images in WAL mode, but a copy made by `vacuum into`, or by any other
 SQLite tool, may not be. Make it a log image, while no Flocon process uses it: run the `sqlite3` command the message gives, which
 sets `pragma journal_mode = wal`. The data is kept; then open the image again. The [backups](durability.md#backups) section says
-why. `check` reads such an image without this refusal, so a clean check does not mean it can be mounted.
+why. `check` gives the same message as a problem, and exits with `1`.
 
 A copy made with the instructions of 0.2.0 is image format 2, which this version does not read. Use 0.2.0 for it, as that
 section says.
