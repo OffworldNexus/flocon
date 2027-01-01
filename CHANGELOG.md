@@ -51,6 +51,12 @@
 - **Performance figures:** the speed picture, the [performance](docs/performance.md) page and the
   [stacked images](docs/development/stacked-images.md) page are measured again on this version, in one session on one
   machine, with the commit of each figure on its page. These are early benchmarks: take them with a grain of salt.
+- **Backups made with `vacuum into` need one more command:** that copy is in rollback-journal mode, and Flocon refuses to open an
+  image in that mode. There a commit that `fsync` confirmed can be rolled back after a power cut: at `synchronous = normal`
+  SQLite does not sync the directory when it removes the journal. Run `sqlite3 COPY 'pragma journal_mode = wal'` on the copy
+  before mounting it, as the [backups](docs/durability.md#backups) section says. A copy made with the 0.2.0 instructions is image
+  format 2, which this version does not read: 0.2.0 reads it, and you run the command with 0.2.0 before mounting it there. Any
+  other image in rollback mode, such as one another SQLite tool wrote, is refused the same way.
 
 ## 0.2.0 (2026-12-28)
 
