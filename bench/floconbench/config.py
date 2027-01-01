@@ -21,7 +21,7 @@ FLOCON_BACKENDS = ("flocon", "host-flocon")
 BACKENDS = VM_BACKENDS + HOST_BACKENDS
 WORKLOADS = (
     "postgres", "packages", "source-tree", "small-files", "sqlite", "fio", "big-copy", "appends",
-    "metadata", "truncate",
+    "metadata", "truncate", "large-writes", "small-writes",
 )  # fmt: skip
 PROBE = "fsync-probe"
 
