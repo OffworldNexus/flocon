@@ -176,8 +176,9 @@ fn stopped(clean: bool) -> AnyResult<()> {
 fn kept(store: &Store, socket: Option<&Path>) -> String {
     let log = store.log_path().display().to_string();
     // A failed flush can leave confirmed data only in the log: a reader that closes last can
-    // delete it. So the copy comes first, before the image is opened by anything else.
-    let advice = "if a flush failed, copy the image and its log as a pair first, before anything else opens the image: docs/durability.md says how, after a failed flush";
+    // delete it, and the original then mounts without an error. So after a failed flush the
+    // user recovers from a copy, and does not mount the original again.
+    let advice = "if a flush failed, stop here: copy the image and its log as a pair, and recover from the copy, not the original: docs/durability.md says how, after a failed flush";
     match socket {
         Some(socket) => format!(
             "the log is kept at {log}; {} is left in place; {advice}",

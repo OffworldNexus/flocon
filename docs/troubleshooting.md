@@ -156,7 +156,9 @@ are swapped. It is left as it is. Give a path where there is nothing, such as `/
 ### `Transport endpoint is not connected`
 
 The Flocon process that served this mount was killed, or crashed. Every program that uses the mount point gets this
-error. Remove the dead mount, then mount again:
+error. If the messages of the mount, or the system log, show a failed flush before the process died, stop here: copy the image and
+its `-wal` as a pair, and recover from the copy, as [after a failed flush](durability.md#after-a-failed-flush-with-another-program-reading-the-image)
+says. Otherwise remove the dead mount, then mount again:
 
 ```bash
 fusermount3 -u MOUNT_POINT
@@ -173,13 +175,16 @@ keep the image safe. Free some space on that disk. Deleting files still works, u
 
 A `write` may succeed all the same: the error then comes from `fsync`, or from `close`. A `close` that succeeds proves
 nothing. Data written since the last successful `fsync` may be lost, and only writing it again saves it: another
-`fsync` may succeed although the data was dropped. What an `fsync` returned success for is kept.
+`fsync` may succeed although the data was dropped. What an `fsync` returned success for is kept only if the filesystem did not
+stop on a failed flush. After one, whether it is kept is not settled, and with another program reading the image it can be lost:
+see [after a failed flush](durability.md#after-a-failed-flush-with-another-program-reading-the-image).
 
 If another program fills the disk past those 64 MiB, Flocon may stop, and prints `the filesystem stops after an error on
 IMAGE: ...` (with `--daemonize`, it is in the system log, as an error). From then on every operation, reads and deletions included, fails with
-`No space left on device`. Free space on the host. If Flocon stopped on a failed flush, first copy the image and its `-wal`
-as a pair, and close the other programs that use it, as [after a failed flush](durability.md#after-a-failed-flush-with-another-program-reading-the-image) says. Then restart Flocon: unmount and mount again, or stop
-`flocon virtiofs` and start it again.
+`No space left on device`. Free space on the host. If Flocon stopped, that was a failed flush: stop here, and do not restart it on
+the original. Copy the image and its `-wal` as a pair to a healthy disk, and recover from the copy, as
+[after a failed flush](durability.md#after-a-failed-flush-with-another-program-reading-the-image) says. Only if Flocon did not
+stop is there nothing to restart: the refused writes can be made again.
 
 ### `Input/output error`
 
@@ -194,7 +199,9 @@ If the disk of the host was full, the error is [`No space left on device`](#no-s
 2. Close every other program that uses the image, then unmount with `fusermount3 -u MOUNT_POINT`, or stop `flocon virtiofs`.
 3. Look at the health of the disk of the host.
 4. Recover from the copy, not from the original, and [check the copy](#check-reports-problems). `check` writes nothing to an
-   image, and a clean `check` does not prove that the data is there.
+   image, and a clean `check` does not prove that the data is there. Do not mount or open the original again until the files
+   have been read back from the copy, as [after a failed flush](durability.md#after-a-failed-flush-with-another-program-reading-the-image)
+   says.
 
 ### `fusermount3: failed to unmount MOUNT_POINT: Device or resource busy`
 
@@ -211,14 +218,18 @@ serving the image. Close the program, then run `flocon umount MOUNT_POINT` again
 `flocon umount` unmounted, but the image is not complete: its log, `IMAGE-wal`, holds changes that are not in the image
 yet. Do not copy the image without that log. The reason is in the messages of the mount, with `--log-file` or in the
 system log, as `stop failed`. Most often it is `a reader still uses it`: a program read the image while Flocon stopped.
-First copy the image and its log as a pair, as [after a failed flush](durability.md#after-a-failed-flush-with-another-program-reading-the-image)
-says. Then close the programs that read the image, mount it again, and run `flocon umount`: the stop folds the log into the image.
+If a flush failed, stop here: copy the image and its log as a pair, and recover from the copy, as
+[after a failed flush](durability.md#after-a-failed-flush-with-another-program-reading-the-image) says. Do not mount the original
+again. Otherwise, close the programs that read the image, mount it again, and run `flocon umount`: the stop folds the log into
+the image.
 
 ### `no process serves IMAGE, so MOUNT_POINT is not a mount of it`
 
 The Flocon process that served the image was killed, or crashed, so its mount is dead. `flocon umount` does not remove it:
-do that with `fusermount3 -u MOUNT_POINT`. Then, if `IMAGE-wal` exists, mount the image again and run `flocon umount`:
-that folds the log into the image.
+do that with `fusermount3 -u MOUNT_POINT`. If the messages of the mount, or the system log, show a failed flush before the process
+died, stop here: copy the image and its `-wal` as a pair, and recover from the copy, as
+[after a failed flush](durability.md#after-a-failed-flush-with-another-program-reading-the-image) says. Otherwise, if `IMAGE-wal`
+exists, mount the image again and run `flocon umount`: that folds the log into the image.
 
 ### `MOUNT_POINT is also mounted at OTHER`
 
