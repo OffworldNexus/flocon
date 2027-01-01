@@ -1200,3 +1200,88 @@ fn an_answer_given_before_its_call_is_still_interrupted() {
     drop(machine);
     stop(&mut serving);
 }
+
+/// Waits until the server has read the kick of a queue. The kick is polled, not read: a
+/// read would take the kick from the server.
+fn wait_until_kick_is_read(kick: &EventFd) {
+    let start = Instant::now();
+    loop {
+        let mut pending = libc::pollfd {
+            fd: kick.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pending` is one pollfd, and the kick is open while `kick` lives. A zero
+        // timeout makes the call return at once.
+        let ready = unsafe { libc::poll(&mut pending, 1, 0) };
+        assert!(
+            ready >= 0,
+            "poll failed: {}",
+            std::io::Error::last_os_error()
+        );
+        if ready == 0 {
+            return;
+        }
+        assert!(
+            start.elapsed() < PATIENCE,
+            "the server did not read the kick"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A driver sets its available index more than the queue size ahead of the next request.
+/// No request can be taken from such a queue. The queue loop must not spin on it: its
+/// thread stays idle, the server says little, and the next machine is served. Before the
+/// fix the loop took nothing, found notifications on, and went on, so the machine's leave
+/// could not join the thread and no next machine was served.
+#[test]
+fn a_wrong_available_index_leaves_the_queue_idle_and_the_next_machine_is_served() {
+    let scratch = scratch();
+    let image = image_in(scratch.path());
+    let socket = scratch.path().join("flocon.sock");
+    let mut serving = Serving(spawn(&image, &socket));
+    let stderr = serving.0.stderr.take().unwrap();
+    let lines =
+        std::thread::spawn(move || BufReader::new(stderr).lines().map_while(Result::ok).count());
+    wait_until_serving(&mut serving, &socket);
+    {
+        let memory = guest_memory(scratch.path());
+        let mut machine = Frontend::connect(&socket, 2).unwrap();
+        let kick = EventFd::new(EFD_NONBLOCK).unwrap();
+        let call = EventFd::new(EFD_NONBLOCK).unwrap();
+        start_queue(&mut machine, &memory, &kick, &call);
+        // One more than the queue size ahead of the next request: nothing can be taken.
+        memory
+            .write_all_at(&(QUEUE_SIZE + 1).to_le_bytes(), AVAIL + 2)
+            .unwrap();
+        machine.set_vring_enable(QUEUE, true).unwrap();
+        kick.write(1).unwrap();
+        wait_until_kick_is_read(&kick);
+    }
+    // The machine has left. The next one is served, and its request is answered.
+    drop(assert_serves(&socket));
+    let memory = guest_memory(scratch.path());
+    put_request(&memory);
+    let mut machine = Frontend::connect(&socket, 2).unwrap();
+    let kick = EventFd::new(EFD_NONBLOCK).unwrap();
+    let call = EventFd::new(EFD_NONBLOCK).unwrap();
+    start_queue(&mut machine, &memory, &kick, &call);
+    machine.set_vring_enable(QUEUE, true).unwrap();
+    kick.write(1).unwrap();
+    let start = Instant::now();
+    while answered(&memory) == 0 {
+        assert!(
+            start.elapsed() < PATIENCE,
+            "the next machine's request was not answered"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(machine);
+    stop(&mut serving);
+    let said = lines.join().unwrap();
+    assert!(
+        said <= 20,
+        "the server said {said} lines while a queue held a wrong index"
+    );
+}
