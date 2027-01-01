@@ -549,7 +549,7 @@ fn run_steps(
             path,
             wanted,
             format!(
-                "the image already has a row of table {table} that references nothing. This upgrade does not repair it: `flocon check` of the version that reads format {found} lists it, and it must be mended there"
+                "the image already has a row of table {table} that references nothing. This upgrade does not repair it, and no Flocon command does: `flocon check` of the version that reads format {found} lists the row, and the remedy is to copy the files to a new image"
             ),
         ));
     }

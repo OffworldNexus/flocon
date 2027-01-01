@@ -260,8 +260,11 @@ A damaged image that a failing disk or a badly made copy does not explain is a b
 
 ## `upgrade` stops
 
-`flocon upgrade` makes its change in one transaction: until the commit, the image is as it was. Each message below says
-which case it is. Its reason is the part after the colon.
+This version of Flocon prints none of the messages below. It has no step for any format, so its `flocon upgrade` never changes
+an image: it only reports that an image is already in format 5, and refuses the other formats. Those messages are under
+[The image is refused](#the-image-is-refused), and in [upgrade](reference.md#upgrade). Each message below needs a step, so
+it appears only in a later version that has one: a step runs in one transaction, and these messages come from that
+transaction, or from the directory sync after its commit. The reason is the part after the colon.
 
 ### `IMAGE: the upgrade to format N failed, and the image is unchanged: ...`
 
@@ -270,14 +273,16 @@ image is not one the change can keep. Fix the reason, if you can, then run `floc
 
 ### `IMAGE: the upgrade to format N failed, and the image is unchanged: the image already has a row of table T that references nothing`
 
-The image was damaged before the upgrade. The upgrade does not repair it, and it stays refused until the row is gone. Run
-`flocon check` with the version that reads format N: it prints the table and the row.
+The image was damaged before the upgrade. The upgrade does not repair it, and no Flocon command does. `flocon check` with the
+version that reads format N prints the table and the row, and it stays refused as it is. The remedy is to copy the files
+to a new image with that version.
 
 ### `IMAGE was not upgraded: the step from format N ended the transaction, so what it committed may stay (...)`
 
 A step of the upgrade committed or rolled back by itself. That is a fault of the version that runs the step, not of the
 image: a step must not do it. What the step committed may be in the image, but the format is still N, so the image is not
-upgraded. Do not use the image until `flocon check` of the version that reads format N reports it clean. Report the fault.
+upgraded. `flocon check` of the version that reads format N shows whether the image is consistent, not whether what the step
+committed is right. Do not use the image until that is settled, and report the fault.
 
 ### `IMAGE: the commit of the upgrade to format N failed (...): the image is upgraded only if the commit reached the disk. Run flocon upgrade 'IMAGE' again: ...`
 

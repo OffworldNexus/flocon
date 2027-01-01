@@ -883,6 +883,10 @@ fn an_image_that_already_has_a_dangling_row_is_refused_before_the_steps() {
         "{message}"
     );
     assert!(message.contains("flocon check"), "{message}");
+    assert!(
+        message.contains("copy the files to a new image"),
+        "{message}"
+    );
     assert!(!table_exists(&image.path, "upgraded"));
     assert_eq!(bytes(&image.path), before);
 }

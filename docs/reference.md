@@ -1,6 +1,6 @@
 # Reference
 
-`flocon` has five commands. `flocon --help` lists them, and `flocon <command> --help` gives a short summary of that command's
+`flocon` has six commands. `flocon --help` lists them, and `flocon <command> --help` gives a short summary of that command's
 options.
 
 ## Global options
@@ -216,19 +216,23 @@ may still need it. The image must not be mounted or served: `upgrade` refuses an
 
 What it does depends on the format of the image:
 
-- **Format 5, the current one:** the command says that the image is already in format 5, and changes nothing. No change of
-  format exists yet, so no image is upgraded by this version.
+- **Format 5, the current one:** the command says that the image is already in format 5, and changes no format. No change
+  of format exists yet, so no image is upgraded by this version. If a crash left a log beside the image, the command folds
+  it into the image when it closes the image, as `mount` does.
 - **Format 4 or earlier:** refused. This version does not upgrade such an image: use the version that made it.
 - **A later format:** refused. The image is for a newer version of Flocon.
 
-An upgrade is one transaction. The image is either as it was, or fully upgraded, and the commit is the moment it is upgraded.
-A process that is killed, or a power cut, before the commit leaves the image as it was. After the commit, a power cut may
-still undo the upgrade, or lose the recent changes in the image's log, if the directory of the image could not be synced:
-the command then says so, and you run it again. See [troubleshooting](troubleshooting.md#upgrade-stops).
+This version has no step, so it never upgrades an image. Where a version has a step for an image's format, its upgrade is
+one transaction: the image is either as it was, or fully upgraded, and the commit is the moment it is upgraded. A process
+that is killed, or a power cut, before the commit leaves the image as it was. After the commit, a power cut may still undo
+the upgrade, or lose the recent changes in the image's log, if the directory of the image could not be synced: the command
+then says so, and you run it again. See [troubleshooting](troubleshooting.md#upgrade-stops).
 
-A row that references nothing is refused before any change is made. The check of the version that reads the image, `flocon
-check`, lists that row; this command does not repair it. A change the steps make to the triggers of the blocks, or a row
-that references nothing after them, is refused too, and the image stays as it was.
+In such a version, a row that references nothing is refused before any change is made. The check of the version that reads
+the image, `flocon check`, lists that row. No Flocon command repairs it: copy the files to a new image. After the steps, the
+upgrade is refused, and the image stays as it was, if a step leaves one of the six triggers of the blocks missing, or
+leaves a row that references nothing. Only the names of the triggers are checked: a step that rewrites the body of a
+trigger is not refused for it.
 
 The command reports what it did as a message, `upgraded IMAGE from format N to format M` when it upgrades an image, and
 `already in format N` when there is nothing to do: see [where messages go](#where-messages-go). It exits with `0` in both
