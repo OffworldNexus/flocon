@@ -17,6 +17,7 @@
 //! that involve one of them use the writer's connection instead.
 
 mod acl;
+mod blocks;
 pub mod check;
 mod data;
 mod dir;

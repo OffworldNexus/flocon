@@ -61,6 +61,30 @@ of them before it writes.
 In the background, a thread copies the log back to the main file, and another erases deleted files and gives free space
 back to the host.
 
+### Planning a write
+
+A write that changes the blocks of a file is planned before any row changes, under the writer's lock. The plan reads the
+blocks that the write overlaps, and cuts the write into blocks of at most 1 MiB, placing each one over those blocks in
+turn. What is left of each block it overlaps is then the plan's: the first piece of a block keeps the block's row, so the
+row is trimmed to its new range, a row that no piece of it is left in is deleted, and the other pieces are inserted as
+new blocks. Nothing is inserted, trimmed or deleted until the whole plan is made. The plan also says how much room the
+write needs: the bytes it stores, and the bytes of the rows it cuts, which are rewritten. The room is reserved before the
+write starts, so a write that cannot be stored is refused before it changes anything. A row that a write covers whole is
+deleted, and needs no room. A cut of a range holds the rows it covers whole as ids only, so a truncation of many blocks
+keeps no block of them in memory: only the rows that reach out of the range are read into the plan.
+
+A write over bytes that rows already hold in full is the exception: it is planned in place, and writes those bytes where
+they lie. A row whose data is longer than its range is not written in place, because its extra bytes are not the file's;
+they are dropped when the row is trimmed.
+
+When the plan is applied, the bytes it stores are read first, while the rows are still as they were, and then the rows
+are deleted, trimmed and inserted, in that order. A trimmed row keeps the bytes it holds in its new range: a row shorter
+than its range stays short, and its missing bytes read as zeros, as they did before.
+
+Where two blocks of a damaged file overlap, which the triggers refuse but an image written without them may hold, a read
+shows the bytes of the block that starts later. A null block shows nothing, and a short block shows only the bytes it
+holds, so the bytes under them stay visible.
+
 ## Reading
 
 Reads run in parallel on connections of their own. These only see committed data, so Flocon keeps the list of the files
