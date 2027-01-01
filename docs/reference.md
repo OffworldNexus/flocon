@@ -192,8 +192,8 @@ an empty `-wal` file and a `-shm` file, write-protected ones if the image is wri
 writable again, do the same for these two files. `mount` and `virtiofs` refuse to start while one of them is
 write-protected, and name it.
 
-`check` also passes an image that is in rollback-journal mode, which `mount`, `virtiofs` and `upgrade` refuse: see
-[backups](durability.md#backups).
+`check` also refuses an image that is in rollback-journal mode, as `mount`, `virtiofs` and `upgrade` do: it prints that as a
+problem, and exits with `1`. See [backups](durability.md#backups).
 
 The image must not be mounted or served: `check` refuses an image that is in use. An image of another format is refused, and
 `check` changes nothing in it: see [upgrade](#upgrade). It prints one line per problem on

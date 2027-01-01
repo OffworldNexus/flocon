@@ -427,10 +427,30 @@ fn resolve(path: &Path) -> Result<PathBuf> {
     path.canonicalize().map_err(|e| cannot_open(path, e))
 }
 
-/// The path as one word for a shell: in single quotes, where a quote of its own is
-/// closed, escaped and opened again.
-fn shell_quote(path: &Path) -> String {
-    format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"))
+/// The path as one word for a command that a message suggests: in single quotes,
+/// where a quote of its own is closed, escaped and opened again, so that the command
+/// runs as it is written. A path that is not UTF-8 cannot be written so: a lossy copy
+/// of it names another file, which a command would create or change. Then there is no
+/// word, and the message names the command without the image.
+fn quoted_path(path: &Path) -> Option<String> {
+    path.to_str()
+        .map(|path| format!("'{}'", path.replace('\'', r"'\''")))
+}
+
+/// The refusal of an image that is not in WAL mode: `open`, `check` and `upgrade` give
+/// this same message. For a path that is not UTF-8 the command is named without the
+/// path, as `upgrade` names its command (see `quoted_path`).
+fn not_wal(path: &Path, mode: &str) -> String {
+    let fix = match quoted_path(path) {
+        Some(image) => format!("Run `sqlite3 {image} 'pragma journal_mode = wal'`"),
+        None => "Run `sqlite3` on the image with `pragma journal_mode = wal`".to_string(),
+    };
+    format!(
+        "{} is not in WAL mode (its journal_mode is {mode}). Flocon opens only images in WAL mode: `flocon mkfs` \
+         makes them, but a copy made by `vacuum into`, or by any other SQLite tool, may not be. {fix}, then try again: \
+         docs/durability.md says how.",
+        path.display()
+    )
 }
 
 /// Refuses an image that is not in WAL mode. `fsync` flushes only the log, so what
@@ -444,13 +464,7 @@ fn shell_quote(path: &Path) -> String {
 fn require_wal(path: &Path, conn: &Connection) -> Result<()> {
     let mode: String = conn.query_row("pragma journal_mode", [], |r| r.get(0))?;
     if mode != "wal" {
-        return Err(Error::Image(format!(
-            "{} is not in WAL mode (its journal_mode is {mode}). Flocon opens only images in WAL mode: `flocon mkfs` \
-             makes them, but a copy made by `vacuum into`, or by any other SQLite tool, may not be. Run \
-             `sqlite3 {} 'pragma journal_mode = wal'`, then try again: docs/durability.md says how.",
-            path.display(),
-            shell_quote(path)
-        )));
+        return Err(Error::Image(not_wal(path, &mode)));
     }
     Ok(())
 }

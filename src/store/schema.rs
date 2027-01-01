@@ -439,13 +439,12 @@ fn mismatch(path: &Path, found: i64, wanted: i64) -> String {
     }
 }
 
-/// The command that upgrades `path`, for a message: the path in single quotes, with
-/// each quote of the path closed, escaped and reopened, so that the command runs as
-/// it is written. A path that is not UTF-8 cannot be written in a message as it is,
-/// so the command is named without one.
+/// The command that upgrades `path`, for a message: the path is named as
+/// `quoted_path` gives it, so that the command runs as it is written. A path that is
+/// not UTF-8 cannot be written in a message, so the command is named without one.
 fn upgrade_command(path: &Path) -> String {
-    match path.to_str() {
-        Some(path) => format!("`flocon upgrade '{}'`", path.replace('\'', r"'\''")),
+    match super::quoted_path(path) {
+        Some(image) => format!("`flocon upgrade {image}`"),
         None => "`flocon upgrade`".to_string(),
     }
 }

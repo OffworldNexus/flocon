@@ -120,9 +120,8 @@ copies while no Flocon process uses the image (see [backups](durability.md#backu
 
 The image is in rollback-journal mode. `flocon mkfs` makes images in WAL mode, but a copy made by `vacuum into`, or by any other
 SQLite tool, may not be. Make it a log image, while no Flocon process uses it: run the `sqlite3` command the message gives, which
-sets `pragma journal_mode = wal`. The data is kept; then try again. `mount`, `virtiofs` and `upgrade` give this refusal alike. The
-[backups](durability.md#backups) section says why. `check` reads such an image without this refusal, so a clean check does
-not mean it can be mounted.
+sets `pragma journal_mode = wal`. The data is kept; then try again. `mount`, `virtiofs` and `upgrade` give this refusal alike, and
+`check` gives the same message as a problem, and exits with `1`. The [backups](durability.md#backups) section says why.
 
 A copy made with the instructions of 0.2.0 is image format 2, which this version does not read. Use 0.2.0 for it, as that
 section says.
@@ -274,8 +273,9 @@ A damaged image that a failing disk or a badly made copy does not explain is a b
 This version of Flocon prints none of the messages below. It has no step for any format, so its `flocon upgrade` never
 changes an image's format: it only reports that an image is already in format 5, and refuses the other formats. If a crash
 left a log beside a format 5 image, it folds the log into the image as `mount` does: apart from that fold, it changes no file
-or attribute. The messages that this version does print are under [The image is refused](#the-image-is-refused), and in
-[upgrade](reference.md#upgrade).
+or attribute. A format 5 image that is not in WAL mode is refused before anything else, with the message of [The image is
+refused](#the-image-is-refused), and it stays as it was: `mount` refuses it too. The messages that this version does print
+are under that section, and in [upgrade](reference.md#upgrade).
 
 Each message below needs a step, so it appears only in a later version that has one. A step runs in one transaction, and
 these messages come from that transaction, or from the directory sync after its commit. The reason is the part after the
