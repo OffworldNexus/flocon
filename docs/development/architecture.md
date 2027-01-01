@@ -289,8 +289,11 @@ reason than a stop sets it too. Nobody is left waiting for a stage that is gone.
 
 So closing a connection must not do this, and that is not left to the code that handles failures. Every connection is
 opened with `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`, which forbids both the copy and the deletion. Only the last step of a clean
-stop lifts it, on the last connection, once the image is flushed and no failure is recorded. The next start does not know
-what SQLite had noted, and copies the whole log again.
+stop lifts it, on the last connection, once the image is flushed and no failure is recorded. The next start copies the whole log
+again when no other program has the image open: then the index that the connections share is rebuilt from the log. With
+another program attached, the index keeps what SQLite noted, and the start does not copy what was already noted. Today's code
+has neither `NO_CKPT_ON_CLOSE` nor this rule, and the loss that follows is measured in
+[after a failed flush](../durability.md#after-a-failed-flush-with-another-program-reading-the-image).
 
 ### Why nothing can wait for ever
 
@@ -452,7 +455,10 @@ What it decides:
 - **Reads of a file that is being written.** The column "Design" above does not include them: its reads were all of
   committed files. They go to the writer, so they cost one handoff, and they share one thread with the changes.
 - **A failure while another program reads the image.** If that program closes the image last, after Flocon is gone, its own
-  SQLite may delete the log in the way described above. Flocon cannot forbid it. Today's code has the same gap.
+  SQLite may delete the log in the way described above. Flocon cannot forbid it. Today's code has the same gap, and it is
+  reproduced: `a_reader_that_closes_last_after_a_failed_image_sync_takes_a_confirmed_commit` and
+  `a_restart_beside_a_reader_after_a_failed_image_sync_loses_a_confirmed_commit` in `src/store/mod.rs`. What a user does
+  about it is in [durability](../durability.md#after-a-failed-flush-with-another-program-reading-the-image).
 - **One set of queues for data and names.** The prototype had a second one for names. Here a change of names waits in the
   queue of its directory. The second set comes back only if the benchmark shows that it is needed.
 - **Virtual machines:** the cost of a handoff was measured on a local mount only. Today a queue's thread runs one request

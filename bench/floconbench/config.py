@@ -33,3 +33,5 @@ FREE_SPACE = {"smoke": 4, "standard": 30, "full": 90}
 # Stacked images (`bench/run stack`): the most layers one overlay is asked for, and the free space its run may need.
 STACK_MAX_LAYERS = 10000
 STACK_FREE_GIB = 20  # the images, the directories, the big file and the copies: a floor, not yet measured at 10,000
+# `bench/run slow-disk`: one disk file per scenario, removed after it. At 50 MB/s, a minute writes 3 GB at most.
+SLOW_DISK_FREE_GIB = 8

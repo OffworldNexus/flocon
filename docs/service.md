@@ -34,7 +34,10 @@ sudo systemctl enable --now flocon-mount@data.service
 
 The service is ready once the filesystem is mounted, so a unit that depends on it starts after the mount. `enable --now`
 returns at that point. A start that takes longer than the default 90 seconds is waited for, up to ten minutes
-(`TimeoutStartSec` in the units). At boot the image is mounted again, and at a shutdown the unit stops it.
+(`TimeoutStartSec` in the units). At boot the image is mounted again, and at a shutdown the unit stops it. If the last stop
+failed on a failed flush, that boot mounts the original: stop it before the unit starts, or disable the unit, and recover from
+a copy of the image and its log, as [after a failed flush](durability.md#after-a-failed-flush-with-another-program-reading-the-image)
+says.
 
 ## Set up a server for virtual machines
 
@@ -124,8 +127,12 @@ What is left after a failed stop depends on the cause:
 
 - **The log cannot be folded into the image.** A reader still holds the image, or a full disk stops the store. The mount
   is then gone: the stop unmounts first, and only then fails to complete the image. The changes are in the `-wal` file
-  beside the image, and the message names it: do not copy the image without that file. When the reader has ended, or the
-  disk has room again, start the unit, which reads the log, and then stop it cleanly, which folds the log into the image:
+  beside the image, and the message names it: do not copy the image without that file. If a flush failed, stop here: copy the
+  image and that file as a pair, and recover from the copy, as [after a failed flush](durability.md#after-a-failed-flush-with-another-program-reading-the-image)
+  says. Do not start the unit on the original. A reader that closes last can delete the log after a failed flush.
+
+  Otherwise, when the reader has ended, or the disk has room again, start the unit, which reads the log, and then stop it
+  cleanly, which folds the log into the image:
 
   ```bash
   sudo systemctl reset-failed flocon-mount@data.service
@@ -134,7 +141,9 @@ What is left after a failed stop depends on the cause:
   ```
 
 - **A server for virtual machines** leaves its socket in place, as [the reference](reference.md#virtiofs) says, and the
-  next start replaces it. Clear the failure and start it again:
+  next start replaces it. If a flush failed, stop here: do not start the unit on the original, but recover from a copy of the
+  image and its log, as [after a failed flush](durability.md#after-a-failed-flush-with-another-program-reading-the-image)
+  says. Otherwise clear the failure and start it again:
 
   ```bash
   sudo systemctl reset-failed flocon-virtiofs@vm.service

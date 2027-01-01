@@ -1345,6 +1345,210 @@ mod tests {
         });
     }
 
+    /// Copies the log into the image as the checkpointer does, and records a failure
+    /// as the checkpointer does. Returns busy, the pages of the log and the pages copied.
+    fn checkpoint(store: &Store) -> Result<(i64, i64, i64)> {
+        let r = {
+            let w = store.writer()?;
+            w.conn
+                .query_row("pragma wal_checkpoint(passive)", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .map_err(Error::from)
+        };
+        store.watch(r)
+    }
+
+    /// The data of `a`, which the tests below confirm. Its blocks are written only by
+    /// the first transaction, so a later one does not rewrite the pages that hold them.
+    static DATA: [u8; 64 << 10] = [0xab; 64 << 10];
+
+    /// Whether the image holds `a` with its data, read through `store`.
+    fn holds_data_of_a(store: &Store) -> bool {
+        let Some(a) = store.lookup(ROOT, b"a").unwrap() else {
+            return false;
+        };
+        let mut got = Vec::new();
+        store.read_file(a.ino, 0, DATA.len(), &mut got).is_ok() && got == DATA
+    }
+
+    /// Where the two tests below start. `a` with its data is confirmed by `sync`. A
+    /// reader holds a snapshot that has `a` but not `b`, and `b` is confirmed too. The
+    /// copy that the reader allows then puts `a`'s pages into the image without syncing
+    /// the image: SQLite counts them copied. Returns the image as the disk holds it
+    /// before that copy, which is what a failed sync of the image leaves, and the
+    /// reader, still open.
+    fn partly_copied_image() -> (
+        tempfile::TempDir,
+        PathBuf,
+        Arc<Store>,
+        rusqlite::Connection,
+        Vec<u8>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image");
+        create(&path, 0o755, 0, 0).unwrap();
+        // `create` synced the image, so this is what the disk holds.
+        let on_disk = std::fs::read(&path).unwrap();
+        let store = Store::open(&path, Options::default()).unwrap();
+        let new = New {
+            mode: libc::S_IFREG | 0o644,
+            ..New::default()
+        };
+        let a = store.create(ROOT, b"a", &new).unwrap();
+        store.write_file(a.ino, 0, &DATA, false).unwrap();
+        store.sync().unwrap();
+        let reader = rusqlite::Connection::open(&path).unwrap();
+        reader
+            .execute_batch("begin; select count(*) from inode")
+            .unwrap();
+        store.create(ROOT, b"b", &new).unwrap();
+        store.sync().unwrap();
+        let (_, log, copied) = checkpoint(&store).unwrap();
+        assert!(
+            0 < copied && copied < log,
+            "the reader should hold back the copy: {copied} of {log} pages were copied"
+        );
+        reader.execute_batch("commit").unwrap();
+        assert!(
+            holds_data_of_a(&store),
+            "the data of a is there before the failure"
+        );
+        (dir, path, store, reader, on_disk)
+    }
+
+    /// The control for the two tests below: the same reader, attached as the last one,
+    /// and the copy then succeeds. Every commit that was confirmed is in the image
+    /// once the stop has folded the log, so nothing is lost.
+    #[test]
+    fn a_reader_that_closes_last_keeps_a_confirmed_commit_when_the_image_sync_succeeds() {
+        let (_dir, path, store, reader, _on_disk) = partly_copied_image();
+        let last = rusqlite::Connection::open(&path).unwrap();
+        drop(reader);
+        checkpoint(&store).unwrap();
+        store.close().unwrap();
+        drop(store);
+        drop(last);
+        let reopened = Store::open(&path, Options::default()).unwrap();
+        assert!(
+            holds_data_of_a(&reopened),
+            "the confirmed data of a is lost"
+        );
+    }
+
+    /// What docs/durability.md tells a user to do after a failed flush: copy the image
+    /// and its log as a pair first. The copy still has the confirmed data, and a start
+    /// and a clean stop of the copy bring it into the image.
+    #[test]
+    fn a_copy_of_the_image_and_its_log_after_a_failed_image_sync_keeps_a_confirmed_commit() {
+        let (_dir, path, store, reader, on_disk) = partly_copied_image();
+        drop(reader);
+        let image = store.path.clone();
+        let restore = image.clone();
+        lock(&vfs::FAIL_NEXT_IMAGE_SYNC).push((
+            image,
+            Box::new(move || std::fs::write(&restore, &on_disk).unwrap()),
+        ));
+        assert!(
+            checkpoint(&store).is_err(),
+            "the sync of the image must fail"
+        );
+        assert!(store.close().is_err(), "a stop after a failure must fail");
+        // Before the process lets go of the image. Dropping the store closes its last
+        // connections: in this simulation the last one copies the log and deletes it,
+        // which the kernel may or may not allow (docs/durability.md says so).
+        let copies = tempfile::tempdir().unwrap();
+        let copy = copies.path().join("image");
+        std::fs::copy(&path, &copy).unwrap();
+        std::fs::copy(
+            format!("{}-wal", path.display()),
+            format!("{}-wal", copy.display()),
+        )
+        .unwrap();
+        drop(store);
+        let copied = Store::open(&copy, Options::default()).unwrap();
+        assert!(holds_data_of_a(&copied), "the copy does not read the log");
+        copied.close().unwrap();
+        drop(copied);
+        let reopened = Store::open(&copy, Options::default()).unwrap();
+        assert!(
+            holds_data_of_a(&reopened),
+            "the clean stop of the copy lost the data"
+        );
+    }
+
+    /// Risk named in docs/durability.md, not a guarantee. After a failed sync of the
+    /// image, a program that reads it and opened it after the failure closes last. It
+    /// copies what the log still holds, and its sync succeeds, since the failure was
+    /// not reported to it. The log is then deleted while the pages of `a` are only in
+    /// it, though `a` was confirmed. This test pins that risk so the doc stays true.
+    /// When Flocon can prevent it, change this test and the doc together.
+    #[test]
+    fn a_reader_that_closes_last_after_a_failed_image_sync_takes_a_confirmed_commit() {
+        let (_dir, path, store, reader, on_disk) = partly_copied_image();
+        drop(reader);
+        let image = store.path.clone();
+        let restore = image.clone();
+        lock(&vfs::FAIL_NEXT_IMAGE_SYNC).push((
+            image,
+            Box::new(move || std::fs::write(&restore, &on_disk).unwrap()),
+        ));
+        assert!(
+            checkpoint(&store).is_err(),
+            "the sync of the image must fail"
+        );
+        assert!(store.close().is_err(), "a stop after a failure must fail");
+        let last = rusqlite::Connection::open(&path).unwrap();
+        drop(store);
+        drop(last);
+        let reopened = Store::open(&path, Options::default()).unwrap();
+        assert!(
+            !holds_data_of_a(&reopened),
+            "the confirmed data of a survived: the risk of docs/durability.md is gone, so change that doc and this test"
+        );
+    }
+
+    /// Risk named in docs/durability.md, not a guarantee. After the same failed sync,
+    /// Flocon starts again while the reader is still attached. The index that the two
+    /// share still says that the copy was made, so the new start copies only what is
+    /// after it, and its sync succeeds. The next change then starts the log over, and
+    /// the frames of `a` are gone from the log and never reached the image. This test
+    /// pins that risk; see the test above.
+    #[test]
+    fn a_restart_beside_a_reader_after_a_failed_image_sync_loses_a_confirmed_commit() {
+        let (_dir, path, store, reader, on_disk) = partly_copied_image();
+        let image = store.path.clone();
+        let restore = image.clone();
+        lock(&vfs::FAIL_NEXT_IMAGE_SYNC).push((
+            image,
+            Box::new(move || std::fs::write(&restore, &on_disk).unwrap()),
+        ));
+        assert!(
+            checkpoint(&store).is_err(),
+            "the sync of the image must fail"
+        );
+        assert!(store.close().is_err(), "a stop after a failure must fail");
+        drop(store);
+        let store = Store::open(&path, Options::default()).unwrap();
+        let new = New {
+            mode: libc::S_IFREG | 0o644,
+            ..New::default()
+        };
+        store.create(ROOT, b"c", &new).unwrap();
+        store.sync().unwrap();
+        checkpoint(&store).unwrap();
+        store.create(ROOT, b"d", &new).unwrap();
+        store.sync().unwrap();
+        store.close().unwrap();
+        drop(store);
+        drop(reader);
+        let reopened = Store::open(&path, Options::default()).unwrap();
+        assert!(
+            !holds_data_of_a(&reopened),
+            "the confirmed data of a survived a restart: the risk of docs/durability.md is gone, so change that doc and this test"
+        );
+    }
+
     /// Two reads wait for the only connection, and the store then stops through a
     /// failed sync, which wakes nobody. The connection comes back: each waiter must
     /// be refused. A waiter that is refused takes no connection, so it must wake the
