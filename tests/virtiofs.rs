@@ -976,11 +976,32 @@ const BUFFER: u64 = 0x3000;
 /// Where the machine maps its guest memory. Any address will do, as the vring addresses use it.
 const MAPPED_AT: u64 = 0x7000_0000;
 
-/// A machine that resets while it writes. It puts one request in its queue, kicks the
-/// server, and stops the queue at once, as QEMU does on a reset (`GET_VRING_BASE`). Whether
-/// the server has taken the request by then is up to the scheduler. The machine leaves.
-fn machine_stops_its_queue_with_a_request_pending(socket: &Path, memory: &fs::File) {
-    let mut machine = Frontend::connect(socket, 2).unwrap();
+/// The guest memory of the machine, which the server maps: a file. The queue is set up
+/// in it as a machine sets it up, and `put_request` writes the request.
+fn guest_memory(scratch: &Path) -> fs::File {
+    let memory = tempfile::tempfile_in(scratch).unwrap();
+    memory.set_len(GUEST_MEMORY).unwrap();
+    memory
+}
+
+/// One request in the queue, as the guest writes it: one descriptor of 16 bytes, and one
+/// entry in the available ring. The server answers it, whatever it says of it.
+fn put_request(memory: &fs::File) {
+    memory.write_all_at(&BUFFER.to_le_bytes(), DESC).unwrap();
+    memory.write_all_at(&16u32.to_le_bytes(), DESC + 8).unwrap();
+    memory.write_all_at(&1u16.to_le_bytes(), AVAIL + 2).unwrap();
+}
+
+/// The index of the used ring: how many requests the server has answered.
+fn answered(memory: &fs::File) -> u16 {
+    let mut idx = [0u8; 2];
+    memory.read_exact_at(&mut idx, USED + 2).unwrap();
+    u16::from_le_bytes(idx)
+}
+
+/// A machine sets its connection up as QEMU does, with the guest memory, and starts the
+/// queue. `kick` and `call` are the machine's eventfds for the queue.
+fn start_queue(machine: &mut Frontend, memory: &fs::File, kick: &EventFd, call: &EventFd) {
     machine.set_owner().unwrap();
     let features = machine.get_features().unwrap();
     machine.set_features(features).unwrap();
@@ -995,10 +1016,12 @@ fn machine_stops_its_queue_with_a_request_pending(socket: &Path, memory: &fs::Fi
         mmap_handle: memory.as_raw_fd(),
     };
     machine.set_mem_table(&[region]).unwrap();
-    // One descriptor of 16 bytes at BUFFER, and one entry in the available ring: the request.
-    memory.write_all_at(&BUFFER.to_le_bytes(), DESC).unwrap();
-    memory.write_all_at(&16u32.to_le_bytes(), DESC + 8).unwrap();
-    memory.write_all_at(&1u16.to_le_bytes(), AVAIL + 2).unwrap();
+    start_vring(machine, kick, call);
+}
+
+/// Starts the queue on a connection that is set up already: as QEMU does on a reset, or
+/// at a start. The queue's next request is at 0, where a stop left it.
+fn start_vring(machine: &mut Frontend, kick: &EventFd, call: &EventFd) {
     let config = VringConfigData {
         queue_max_size: QUEUE_SIZE,
         queue_size: QUEUE_SIZE,
@@ -1008,14 +1031,23 @@ fn machine_stops_its_queue_with_a_request_pending(socket: &Path, memory: &fs::Fi
         avail_ring_addr: MAPPED_AT + AVAIL,
         log_addr: None,
     };
-    let kick = EventFd::new(EFD_NONBLOCK).unwrap();
-    let call = EventFd::new(EFD_NONBLOCK).unwrap();
     machine.set_vring_num(QUEUE, QUEUE_SIZE).unwrap();
     machine.set_vring_base(QUEUE, 0).unwrap();
     machine.set_vring_addr(QUEUE, &config).unwrap();
-    machine.set_vring_call(QUEUE, &call).unwrap();
-    machine.set_vring_kick(QUEUE, &kick).unwrap();
+    machine.set_vring_call(QUEUE, call).unwrap();
+    machine.set_vring_kick(QUEUE, kick).unwrap();
     machine.set_vring_enable(QUEUE, true).unwrap();
+}
+
+/// A machine that resets while it writes. It puts one request in its queue, kicks the
+/// server, and stops the queue at once, as QEMU does on a reset (`GET_VRING_BASE`). Whether
+/// the server has taken the request by then is up to the scheduler. The machine leaves.
+fn machine_stops_its_queue_with_a_request_pending(socket: &Path, memory: &fs::File) {
+    let mut machine = Frontend::connect(socket, 2).unwrap();
+    put_request(memory);
+    let kick = EventFd::new(EFD_NONBLOCK).unwrap();
+    let call = EventFd::new(EFD_NONBLOCK).unwrap();
+    start_queue(&mut machine, memory, &kick, &call);
     kick.write(1).unwrap();
     machine.get_vring_base(QUEUE).unwrap();
 }
@@ -1066,4 +1098,97 @@ fn a_machine_that_stops_its_queue_with_a_request_pending_does_not_stall_the_serv
         not_ready <= MACHINES,
         "the server said {not_ready} times that a queue is not ready, for {MACHINES} machines"
     );
+}
+
+/// A machine stops its queue with a request in it that nothing has taken, and starts it
+/// again on the same connection, as after a reset. The guest sends no kick: the request
+/// came while the queue was stopped, and nothing kicks for it again. The server must
+/// answer it all the same, or the guest's filesystem waits for it for ever.
+#[test]
+fn a_request_left_in_a_stopped_queue_is_answered_when_the_queue_starts_again() {
+    let scratch = scratch();
+    let image = image_in(scratch.path());
+    let socket = scratch.path().join("flocon.sock");
+    let mut serving = Serving(spawn(&image, &socket));
+    wait_until_serving(&mut serving, &socket);
+    let memory = guest_memory(scratch.path());
+    put_request(&memory);
+    let mut machine = Frontend::connect(&socket, 2).unwrap();
+    let kick = EventFd::new(EFD_NONBLOCK).unwrap();
+    let call = EventFd::new(EFD_NONBLOCK).unwrap();
+    start_queue(&mut machine, &memory, &kick, &call);
+    // Stopped before anything kicked: the request is not taken.
+    machine.get_vring_base(QUEUE).unwrap();
+    assert_eq!(answered(&memory), 0, "a stopped queue answered its request");
+    start_vring(&mut machine, &kick, &call);
+    let start = Instant::now();
+    while answered(&memory) == 0 {
+        assert!(
+            start.elapsed() < PATIENCE,
+            "the request was not answered after its queue started again"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(machine);
+    stop(&mut serving);
+}
+
+/// The machine gives its kick before its call. The server answers the request while there
+/// is no call, and the call comes after the answer. The answer's interrupt must still reach
+/// the machine: the machine's call is signalled when it is given.
+#[test]
+fn an_answer_given_before_its_call_is_still_interrupted() {
+    let scratch = scratch();
+    let image = image_in(scratch.path());
+    let socket = scratch.path().join("flocon.sock");
+    let mut serving = Serving(spawn(&image, &socket));
+    wait_until_serving(&mut serving, &socket);
+    let memory = guest_memory(scratch.path());
+    put_request(&memory);
+    let mut machine = Frontend::connect(&socket, 2).unwrap();
+    machine.set_owner().unwrap();
+    let features = machine.get_features().unwrap();
+    machine.set_features(features).unwrap();
+    machine
+        .set_protocol_features(VhostUserProtocolFeatures::MQ)
+        .unwrap();
+    let region = VhostUserMemoryRegionInfo {
+        guest_phys_addr: 0,
+        memory_size: GUEST_MEMORY,
+        userspace_addr: MAPPED_AT,
+        mmap_offset: 0,
+        mmap_handle: memory.as_raw_fd(),
+    };
+    machine.set_mem_table(&[region]).unwrap();
+    let config = VringConfigData {
+        queue_max_size: QUEUE_SIZE,
+        queue_size: QUEUE_SIZE,
+        flags: 0,
+        desc_table_addr: MAPPED_AT + DESC,
+        used_ring_addr: MAPPED_AT + USED,
+        avail_ring_addr: MAPPED_AT + AVAIL,
+        log_addr: None,
+    };
+    let kick = EventFd::new(EFD_NONBLOCK).unwrap();
+    let call = EventFd::new(EFD_NONBLOCK).unwrap();
+    machine.set_vring_num(QUEUE, QUEUE_SIZE).unwrap();
+    machine.set_vring_base(QUEUE, 0).unwrap();
+    machine.set_vring_addr(QUEUE, &config).unwrap();
+    machine.set_vring_kick(QUEUE, &kick).unwrap();
+    machine.set_vring_enable(QUEUE, true).unwrap();
+    kick.write(1).unwrap();
+    let start = Instant::now();
+    while answered(&memory) == 0 {
+        assert!(start.elapsed() < PATIENCE, "the request was not answered");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    machine.set_vring_call(QUEUE, &call).unwrap();
+    // A request with a reply: the server has handled the call before it answers.
+    machine.get_features().unwrap();
+    assert!(
+        call.read().is_ok(),
+        "the answer given before the call was not interrupted"
+    );
+    drop(machine);
+    stop(&mut serving);
 }
