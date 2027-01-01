@@ -185,15 +185,21 @@ impl Inode {
     }
 
     /// Writes the row back, and hides it from the readers until the commit.
+    ///
+    /// The mode is its own statement, and it names the mode only of a row whose mode
+    /// differs. A statement that sets `mode` rewrites the index `idx_inode_mode` even
+    /// when the value is the same, and most saves keep the mode: an upper bound of 15%
+    /// fewer storage bytes per write-and-flush operation (#124). Comparing with the
+    /// stored value, rather than tracking which paths changed the mode, means a change
+    /// cannot be lost: whatever a path left in `self.mode` is what ends up stored.
     pub(super) fn save(&self, tx: &Tx<'_>) -> Result<()> {
         tx.touch(self.ino);
         tx.conn
             .prepare_cached(
-                "update inode set mode = ?, uid = ?, gid = ?, size = ?, \
+                "update inode set uid = ?, gid = ?, size = ?, \
                  atime = ?, mtime = ?, ctime = ? where id = ?",
             )?
             .execute(params![
-                self.mode,
                 self.uid,
                 self.gid,
                 self.size as i64,
@@ -202,6 +208,9 @@ impl Inode {
                 self.ctime,
                 self.ino as i64,
             ])?;
+        tx.conn
+            .prepare_cached("update inode set mode = ? where id = ? and mode <> ?")?
+            .execute(params![self.mode, self.ino as i64, self.mode])?;
         Ok(())
     }
 

@@ -2519,3 +2519,178 @@ fn a_row_past_the_largest_file_reads_seeks_and_truncates() {
     assert_eq!(buf, b"01", "a truncation did not keep the bytes before it");
     store.close().unwrap();
 }
+
+/// Installs a trigger that refuses every write of `mode`. SQLite fires an `update of
+/// mode` trigger once for each row whose statement names the column, so a save that
+/// names the mode refuses here even when the mode is the one it had. The index on the
+/// mode is rewritten by the same statements, which is what the store must avoid.
+fn refuse_mode_writes(image: &Image) {
+    let conn = rusqlite::Connection::open(&image.path).unwrap();
+    conn.execute_batch(
+        "create trigger refuse_mode_write after update of mode on inode \
+         begin select raise(abort, 'mode written'); end",
+    )
+    .unwrap();
+}
+
+fn allow_mode_writes(image: &Image) {
+    let conn = rusqlite::Connection::open(&image.path).unwrap();
+    conn.execute_batch("drop trigger refuse_mode_write")
+        .unwrap();
+}
+
+/// A write that leaves the mode as it is does not write it, and a change of the mode
+/// still does: the trigger of `refuse_mode_writes` refuses the chmod, and only lets it
+/// through once it is removed.
+#[test]
+fn a_write_that_keeps_the_mode_does_not_write_it() {
+    let image = image();
+    let store = open(&image);
+    let ino = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
+    close(&image, &store);
+    refuse_mode_writes(&image);
+    // The witness: a statement that names the column is refused, even when the value is
+    // the one it has. Without this, the store's writes below would pass for nothing.
+    {
+        let conn = rusqlite::Connection::open(&image.path).unwrap();
+        for sql in [
+            "update inode set mode = mode where id = ?1",
+            "update inode set mode = 384 where id = ?1",
+        ] {
+            let refused = conn.execute(sql, params![ino as i64]).unwrap_err();
+            assert!(
+                refused.to_string().contains("mode written"),
+                "{sql}: {refused}"
+            );
+        }
+    }
+    let store = open(&image);
+    store.write_file(ino, 0, b"hello", false).unwrap();
+    store
+        .setattr(
+            ino,
+            &Changes {
+                mtime: Some(5),
+                ..Changes::default()
+            },
+        )
+        .unwrap();
+    store
+        .setattr(
+            ino,
+            &Changes {
+                mode: Some(0o644),
+                ..Changes::default()
+            },
+        )
+        .unwrap();
+    close(&image, &store);
+    allow_mode_writes(&image);
+    let store = open(&image);
+    store
+        .setattr(
+            ino,
+            &Changes {
+                mode: Some(0o600),
+                ..Changes::default()
+            },
+        )
+        .unwrap();
+    close(&image, &store);
+    let store = open(&image);
+    assert_eq!(store.getattr(ino).unwrap().mode & 0o7777, 0o600);
+    close(&image, &store);
+}
+
+/// Every path that changes a mode persists it, though a save no longer writes a mode
+/// that did not change: a chmod, the setuid and setgid bits that a write or a chown
+/// clears, and the mode an ACL sets. Read back after a reopen, so only what was
+/// committed counts.
+#[test]
+fn every_change_of_mode_persists() {
+    let image = image();
+    let store = open(&image);
+    let chmod = store.create(ROOT, b"chmod", &file(0o644)).unwrap().ino;
+    let written = store.create(ROOT, b"written", &file(0o6755)).unwrap().ino;
+    let kept = store.create(ROOT, b"kept", &file(0o4755)).unwrap().ino;
+    let owned = store.create(ROOT, b"owned", &file(0o4755)).unwrap().ino;
+    let acl = store.create(ROOT, b"acl", &file(0o600)).unwrap().ino;
+    let dir = store
+        .create(
+            ROOT,
+            b"dir",
+            &New {
+                mode: libc::S_IFDIR | 0o2775,
+                ..New::default()
+            },
+        )
+        .unwrap()
+        .ino;
+    let sub = store
+        .create(
+            dir,
+            b"sub",
+            &New {
+                mode: libc::S_IFDIR | 0o755,
+                ..New::default()
+            },
+        )
+        .unwrap()
+        .ino;
+    store
+        .setattr(
+            chmod,
+            &Changes {
+                mode: Some(0o640),
+                ..Changes::default()
+            },
+        )
+        .unwrap();
+    store.write_file(written, 0, b"x", true).unwrap();
+    store.write_file(kept, 0, b"x", false).unwrap();
+    store
+        .setattr(
+            owned,
+            &Changes {
+                uid: Some(1000),
+                ..Changes::default()
+            },
+        )
+        .unwrap();
+    // A minimal access ACL: owner rw, group r, other none. It is the mode, and nothing is stored.
+    let entry = |tag: u16, perm: u16| {
+        let mut e = tag.to_le_bytes().to_vec();
+        e.extend(perm.to_le_bytes());
+        e.extend(u32::MAX.to_le_bytes());
+        e
+    };
+    let mut blob = 2u32.to_le_bytes().to_vec();
+    for e in [entry(0x01, 6), entry(0x04, 4), entry(0x20, 0)] {
+        blob.extend(e);
+    }
+    store
+        .setxattr(
+            acl,
+            b"system.posix_acl_access",
+            &blob,
+            store::SetMode::Any,
+            false,
+        )
+        .unwrap();
+    close(&image, &store);
+
+    let store = open(&image);
+    let mode = |ino| store.getattr(ino).unwrap().mode & 0o7777;
+    assert_eq!(mode(chmod), 0o640, "a chmod did not persist");
+    assert_eq!(
+        mode(written),
+        0o755,
+        "a write did not clear setuid and setgid"
+    );
+    assert_eq!(mode(kept), 0o4755, "a write that keeps setuid lost it");
+    assert_eq!(mode(owned), 0o755, "a chown did not clear setuid");
+    assert_eq!(store.getattr(owned).unwrap().uid, 1000);
+    assert_eq!(mode(acl), 0o640, "an ACL did not persist its mode");
+    assert_eq!(mode(sub), 0o2755, "a directory did not inherit setgid");
+    close(&image, &store);
+}
