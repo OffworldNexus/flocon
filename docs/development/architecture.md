@@ -34,7 +34,8 @@ flowchart TB
 What a program sees of it:
 
 - **A change is accepted as fast as the disk can finish it,** not faster. So there is no burst, and no freeze after it.
-- **Only changes wait, and only in admission.** Reads, lookups and `fsync` never stand in that queue.
+- **Only changes wait, and only in admission.** Reads, lookups and `fsync` never stand in that queue. They can be held up
+  only when so many changes wait that Flocon [cannot receive more requests](#what-bounds-each-queue).
 - **Each file gets its turn.** A file written heavily does not delay one written lightly.
 - **Nobody has to choose a setting.** The disk decides how much may be on its way to it.
 
@@ -122,7 +123,12 @@ this for both front ends, so Flocon still parses nothing itself. Two parts are o
   received, which costs the second wake-up. Ours is about 100 lines. `FUSE_SYNCFS` is unaffected: it is asked for in
   `Fuse::init`, and the library passes it on.
 - **Moving a request between threads.** The library's future is not marked as safe to move, as it holds pointers into the
-  request. It needs one small `unsafe`, whose reason is that the request owns or keeps alive all it points to.
+  request. Parts of it are marked, by an `unsafe impl Send` whose comment says that one thread runs it all
+  (`async_io.rs`). That is not true here, so our own `unsafe` has to justify both. Its comment must show that:
+    - one thread at a time runs the request, under the request's own lock;
+    - a local request owns the buffer it was received in, which nobody reuses before the reply;
+    - a machine's request keeps the snapshot of the machine's memory it was taken from;
+    - nothing in the future belongs to a thread. This is read again each time the library is updated.
 
 The feature adds 13 crates to the build, `tokio` and `tokio-uring` among them. Flocon starts no runtime of theirs.
 
@@ -138,11 +144,19 @@ answered. A read then goes one of two ways:
    case.
 2. **The file is in the list:** the writer runs the read on its own connection, ahead of the changes that wait.
 
-- **A read may find another file on its way,** such as a lookup that finds a file just created. It looks at the list again
-  when it ends, and goes to the writer if the file is there. Today's code does the same (`view_with`).
-- **Derived values** (the number of subdirectories, the order of a listing) belong to a commit. The writer publishes them
-  with a number that it raises before the commit and again after it. A read that saw the number change goes to the
-  writer. Today the lock on these values is held during the whole commit, and every read waits for it. That ends.
+**A commit may come in during a read.** This is harmless for a read of one file. It is not when the read:
+
+- **finds another file on its way,** as a lookup does. Say a write to that file is answered, and the lookup then reads its
+  old size. If the writer commits before the lookup ends, the file is no longer in the list. The list alone would let
+  the old size through, and the kernel would remember it for ever.
+- **uses a derived value** (the number of subdirectories, the order of a listing), which belongs to one commit.
+
+So the writer also publishes a number, which it raises when a commit begins and again when it has ended and the list is
+empty. Such a read notes the number when it first looks at the list, before it reads anything. Its result is good only if,
+at its end, **the file it found is not in the list, the number has not moved, and no commit was under way at the start.**
+Otherwise the writer runs the read again. This is today's rule (`view_with`), with one gain: today every read waits while a
+commit runs, as the lock on these values is held all along. That ends.
+
 - **Reads cannot shut out the changes.** Between two changes, the writer answers the reads that were waiting when it
   looked, and no more. After a commit the list is empty and the readers take over again.
 - **`statfs`** asks the writer, like a read of a changed file, so that the free space is right to the last change.
@@ -193,6 +207,10 @@ deletion never holds the writer for longer than a piece, and the space still com
 step a deletion becomes one more queue with its turn. Its list survives a crash: a file without a name is found again when
 the image opens.
 
+"When nobody does" is not the same as "when admission is closed". **While admission is closed, the writer changes nothing
+of its own accord:** it erases nothing and gives no page back. Otherwise a large deletion would use the pause at full
+speed, the log would never be wholly copied, and it could not start over until the deletion ends.
+
 ### What bounds each queue
 
 | Queue | Bound | When it is full |
@@ -200,7 +218,7 @@ the image opens.
 | Requests of a local mount, not answered yet | 256 MiB, each counted at its size | Flocon stops receiving, and the kernel keeps the rest |
 | Requests of a machine, not answered yet | Its ring: 1,024 per queue. They stay in its memory | The machine waits |
 | Changes in admission, reads that wait for a reader, `fsync` that wait | They are among the requests above | |
-| Changes made and not yet in the image, which is the log | 256 MiB, today's limit, until #5; then the room | Admission closes |
+| Changes made and not yet in the image, which is the log | 256 MiB, today's limit, until #5; then the room. No bound while [another program reads the image](#when-something-still-reads-the-old-log) | Admission closes |
 | Deleted files to erase | One number per file | They stay in the image, as orphans |
 
 ## Durability
@@ -221,13 +239,24 @@ asks.
 SQLite reuses the log from its start only when all of it is in the image, and nobody reads it. Under steady writes that
 never happens by itself. So once the log is over 256 MiB, and what is left to copy fits in two bites:
 
-1. Durability closes admission. Changes keep arriving, and wait there. The writer finishes what it has, and commits.
+1. Durability closes admission. Changes keep arriving, and wait there. The writer finishes what it has, and commits. From
+   then on it writes nothing, its own work included.
 2. Durability copies the rest, flushes the image, and lets the log start over.
-3. It opens admission again **after two bites and 0.2 s at most, done or not,** and goes on copying. If a read still uses
-   the old log, it tries again later, after ten times the time that this try took.
+3. It opens admission again **after two bites and 0.2 s at most, done or not,** and goes on copying.
 
 The writer is never held: it has nothing to do for a moment, and still answers reads. There is no other way to stop
-changes in the whole design.
+changes in the whole design. Two things pass a closed admission, because they must end: the requests of
+[a queue that stops](#a-queue-of-a-virtual-machine), and those that wait when the whole image stops. If they write, this
+try may fail, and there is a next one.
+
+### When something still reads the old log
+
+Durability sees it: no change comes in, the copy has ended, and part of the log is still not copied or cannot be reused.
+Flocon's own reads are short, so it tries for up to 0.2 s. After that it is another program, which may read for hours.
+
+**Then admission opens, and the log grows,** as today. It is never kept closed for a reader. Durability tries again later,
+after ten times the time that this try took. This holds in every step, also for the limit of 256 MiB that #172 has.
+Today each commit over the limit first waits 10 s for such a reader, with the writer lock held. That wait goes.
 
 ## Guarantees
 
@@ -238,9 +267,9 @@ None is weaker than today. In all cases the image is as it was at one moment: no
 | **`fsync` returns** | Every change answered before the call is on the disk, in the log or in the image | The writer commits, and the commit has a number. Durability answers a number only after a flush that began after that commit, or once the image holds it and is flushed |
 | **Flocon is killed** | All that `fsync` confirmed, and nearly always all but the last second | A transaction is still committed after one second. A change that waits in admission was never answered |
 | **The host loses power** | All that `fsync` confirmed; the rest up to some earlier moment | The log starts over only when the image holds all of it and is flushed. Until then the next start replays it, over an image half copied or not |
-| **The disk is full** | New data is refused with `ENOSPC` while 64 MiB are left. Deleting still works | One place decides: the writer, when the turn of a change comes. It counts the free space, minus what the image will still grow by. Erasing is not checked |
+| **The disk is full** | New data is refused with `ENOSPC` while 64 MiB are left. Deleting still works | One place decides: the writer, when the turn of a change comes. It counts the free space, minus what the image will still grow by. Erasing is not checked, and only waits while admission is closed |
 | **Another program fills those 64 MiB** | The commit fails, and Flocon stops with `ENOSPC`. Nothing confirmed is lost | The changes of that commit were already answered, so it is too late to refuse one. This is the rule for every commit, whoever caused it. It settles #111 |
-| **A flush or a copy fails** | Everything that waits gets the error, and so does every later request. No later `fsync` succeeds | The kernel forgets what it could not write, so a second try would lie. The failure is recorded **before** anyone is answered |
+| **A flush or a copy fails** | Everything that waits gets the error, and so does every later request. No later `fsync` succeeds | The kernel forgets what it could not write, so a second try would lie. The failure is recorded **before** anyone is answered. The log is kept, and the next start copies all of it again |
 | **A clean stop** | All changes answered are in the image, which is one file again. If a reader of the image prevents it, the log is flushed and kept, and the stop fails and says so | See below |
 
 `fsync` covers what was *answered*. The kernel already waits for the answers to a file's writes before it sends the
@@ -252,10 +281,22 @@ There is one switch, with the first error in it. Any stage can set it, and it is
 waiting operation is answered with that error, and the writer commits nothing more. A stage that ends for any other
 reason than a stop sets it too. Nobody is left waiting for a stage that is gone.
 
+**After a failure, nothing may delete the log.** It can hold the only good copy of data that `fsync` confirmed:
+
+- SQLite notes how much of the log it has copied. For a copy of part of the log, it does so without flushing the image.
+- If the image's flush then fails, those pages are lost, but SQLite still counts them as copied.
+- The last connection that closes copies what SQLite thinks is missing, which may be nothing, and **deletes the log.**
+
+So closing a connection must not do this, and that is not left to the code that handles failures. Every connection is
+opened with `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`, which forbids both the copy and the deletion. Only the last step of a clean
+stop lifts it, on the last connection, once the image is flushed and no failure is recorded. The next start does not know
+what SQLite had noted, and copies the whole log again.
+
 ### Why nothing can wait for ever
 
 | Who | May wait for | Never waits for |
 | --- | --- | --- |
+| A change in admission | Room; or the opening of admission, which waits for the disk and never for a reader | Another program |
 | A thread that receives | A place, when 256 MiB of requests wait; the disk, for one read, if another thread is left to receive | The writer, room |
 | A reader | The disk, for one read | The writer |
 | The writer | The disk, when the kernel makes it wait to write the log | Room, a flush, durability, a front end |
@@ -273,8 +314,12 @@ answer may land in it. The rule of #147 stays: **the stop returns only once ever
 answered.**
 
 - Requests are finished, not dropped: a machine that was only paused expects its answers.
-- Those of this queue that wait in admission go ahead at once, without waiting for room. Those of other queues keep their
-  place. So a stop lasts as long as the requests it has, not as long as everybody's.
+- Those of this queue that wait in admission go ahead at once, without waiting for room, **and also when admission is
+  closed.** Those of other queues keep their place. So a stop lasts as long as the requests it has, not as long as
+  everybody's, and never depends on another program that reads the image.
+- After the stop nothing is written to the ring: no answer, and no `avail_event` either, the field that asks the machine
+  for a signal. The thread of the queue checks that the queue runs and writes this field in one step, under the lock of the
+  queue, as today. The requests it had not taken stay in the ring, and it looks at them when the queue starts again.
 - Any thread can answer, so the stop does not depend on the queue's own thread.
 - When the machine is killed, the server stops the queues itself, before it forgets which files the machine used.
 - If the disk hangs, the stop hangs with it. Giving up would let an answer land in the memory of the next boot.
@@ -287,6 +332,10 @@ mount still in use is detached, and served until its last file is closed, as tod
 The library's own loop can also end a connection that open files keep up, through `/sys/fs/fuse`. Flocon does not need it:
 it waits until the connection has ended, or its process exits, which ends it.
 
+**A second signal forces the stop,** as today: the image is closed while programs still use its files. Admission refuses
+what comes later, what was accepted goes into the image as below, and the process exits. The programs get errors from then
+on, and lose what the kernel had not sent yet.
+
 ### The image
 
 After the front ends, the stages stop in the order of the flow. Each one empties its queue and then tells the next:
@@ -296,8 +345,15 @@ After the front ends, the stages stop in the order of the flow. Each one empties
 3. **Durability** copies the whole log, flushes the image, empties the log, and answers the last `fsync`.
 4. **The readers** end. The last connection removes the log, and then only the lock on the image is released.
 
-With the room bounded, the log is short, so the stop is short too: this is the answer to #148. `flocon virtiofs` may be
-told to stop while its machine still writes. That is step 1: the machine gets errors, as today, and the stop ends.
+If one of these steps fails, or the image is still read by another program after two tries of 10 s, as today, the stop
+does not go on to step 4. No connection copies or removes the log, which stays beside the image.
+
+How long it takes: the log is short with the room bounded, so the stop is short too in the usual case, which answers #148.
+It has two more parts. The changes that wait are all let through: up to 256 MiB for a local mount, and the full rings of a
+machine. And if another program has read the image, all that the log gathered meanwhile must be copied.
+
+`flocon virtiofs` may be told to stop while its machine still writes. That is step 1: the machine gets errors, as today,
+and the stop ends.
 
 ## Composed images
 
@@ -321,8 +377,8 @@ run unchanged against every step.
 | --- | --- | --- | --- |
 | **[#169](https://forge.offworld.nexus/OffworldNexus/flocon/issues/169)** The freeze as a benchmark | Nothing | Today's Flocon | It shows the freeze. Its figures are the "before" of each step |
 | **[#170](https://forge.offworld.nexus/OffworldNexus/flocon/issues/170)** Front ends submit operations | The operation, and its reply by whoever completes it. Three places to submit to, each with its threads: reads, changes, syncs. Behind them, **today's engine with its locks**. First virtio-fs, then the local mount; in between, the local mount waits on the same operations | Same engine, same freeze. A slow request no longer stops the ones behind it | A slow `fsync` and 16 waiting writes: a read and a lookup still return. A queue that stops returns after its last answer, and its memory does not change |
-| **[#171](https://forge.offworld.nexus/OffworldNexus/flocon/issues/171)** One writer | The thread of the changes takes the connection. The writer lock and the janitor go. Reads of uncommitted changes, `statfs`, the commits and the erasing move into its queue. `flocon-wal` still copies the log, and the writer still restarts it at its limit | No writer lock. Same freeze, when the log reaches its limit | A large deletion beside a writer, in `bench/`. The model test, with reads of uncommitted files |
-| **[#172](https://forge.offworld.nexus/OffworldNexus/flocon/issues/172)** One durability | The thread of the syncs takes the log: flush, copy in bites, restart. `flocon-wal` and the lock `synced` go. The short closing of admission arrives, **and with it a limit:** at 256 MiB admission stays closed until all is copied | The freeze is still there, in one visible place | A failed flush, of the log and of the image, fails the next `fsync`. A full disk at a commit stops the store with `ENOSPC` |
+| **[#171](https://forge.offworld.nexus/OffworldNexus/flocon/issues/171)** One writer | The thread of the changes takes the connection. The writer lock and the janitor go. Reads of uncommitted changes, `statfs`, the commits and the erasing move into its queue. `flocon-wal` still copies the log, and the writer still restarts it at its limit | No writer lock. Same freeze, when the log reaches its limit | A large deletion beside a writer, in `bench/`. The model test, with reads of uncommitted files. A write is answered and its commit falls inside a lookup of the file: the lookup gives the new size |
+| **[#172](https://forge.offworld.nexus/OffworldNexus/flocon/issues/172)** One durability | The thread of the syncs takes the log: flush, copy in bites, restart. `flocon-wal` and the lock `synced` go. The short closing of admission arrives, **and with it a limit:** at 256 MiB admission stays closed until all is copied, unless a reader holds the copy back: then it opens and the log grows, as today | The freeze is still there, in one visible place | A failed flush, of the log and of the image, fails the next `fsync`. **The flush of the image fails after a copy of part of the log, then Flocon stops:** the log is still there, and the next start has all that was confirmed. Another program reads the image while the log passes its limit: writes go on, and a queue that stops returns. The log passes its limit during a large deletion: it starts over before the deletion ends. A full disk at a commit stops the store with `ENOSPC` |
 | **[#5](https://forge.offworld.nexus/OffworldNexus/flocon/issues/5)** Bounded admission | The room arrives, sized by the disk. One queue becomes one per file, with turns. The limit of #172 goes | The target | The benchmark of #169: no wait over a second, steady from the first second |
 
 The steps that touch the log or the recovery (#171, #172, #5) also run the conformance tests, `bench/run durability` and
@@ -332,15 +388,16 @@ The steps that touch the log or the recovery (#171, #172, #5) also run the confo
 
 - **#172 cannot remove the freeze alone.** Its issue asks that the restart of the log does not hold writers while it copies
   everything. Without bounded admission there are only two ways: close admission at a limit, or let the log fill the
-  disk. This design keeps the limit until #5, and that step is the one that removes the freeze.
+  disk. This design keeps the limit until #5, and that step is the one that removes the freeze. What #172 does give is the
+  other half of its request: the restart never waits for a reader.
 - **An `fsync` can wait for a flush of the image.** One thread does both, and a flush cannot be interrupted. It lasts as
   long as one bite takes to reach the disk, about 0.1 s on a slow one. Today the two can overlap, though on the same disk.
   #172 measures it. If it is worse than today, the thread keeps deciding, and hands the flush itself to a helper.
 - **Cutting a very large file, or punching a large hole, still holds the writer,** as it holds the lock today: up to 2.9 s
   per GiB for a file written in blocks of 4 KiB. Working in pieces would let a crash leave the file half cut, unless the
   image could say so, and that is the owner's data model. Erasing has no such problem, as nobody sees the file any more.
-- **The log is not bounded while another program reads the image.** The other choice is to make every change wait until
-  that program ends.
+- **The log is not bounded while another program reads the image,** as today. The other choice is to make every change
+  wait until that program ends.
 - **Past a limit, waiting writes also delay reads.** The kernel hands the requests over in one line, and a read behind
   them is not seen until one of them is done. For a local mount, the limit is 256 MiB of waiting requests. For a
   machine, it is the 1,024 places of the queue.
@@ -387,9 +444,15 @@ What it decides:
 ## Not proven
 
 - **Tiny writes mixed with file creation.** In the prototype of #5 they ran at 18 to 38% of today's speed on a slow disk,
-  and waited 1.0 to 1.6 s. The likely cause is that a round started with the first byte and stayed small, so the same
-  pages were copied again and again. In this design a round starts when its half is full, or after 0.1 s. Whether that is
-  enough must be shown before #5 is merged.
+  and waited 1.0 to 1.6 s. The rounds probably stayed small, so the same pages were copied again and again. The code of the
+  prototype shows two causes. A round started with the first byte as soon as someone waited, and each bite set the half to
+  half of that bite, which undid its growth. In this design a round starts when its half is full, or after 0.1 s, and a
+  bite limits what changes may add meanwhile without touching the size of the half. Whether that is enough must be shown
+  before #5 is merged.
+- **Reads of a file that is being written.** The column "Design" above does not include them: its reads were all of
+  committed files. They go to the writer, so they cost one handoff, and they share one thread with the changes.
+- **A failure while another program reads the image.** If that program closes the image last, after Flocon is gone, its own
+  SQLite may delete the log in the way described above. Flocon cannot forbid it. Today's code has the same gap.
 - **One set of queues for data and names.** The prototype had a second one for names. Here a change of names waits in the
   queue of its directory. The second set comes back only if the benchmark shows that it is needed.
 - **Virtual machines:** the cost of a handoff was measured on a local mount only. Today a queue's thread runs one request
