@@ -26,7 +26,7 @@ your machine, or give it to a virtual machine as its root.
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/brand/speed-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset=".github/brand/speed-light.svg">
-  <img src=".github/brand/speed-light.svg" alt="Speed compared with regular virtiofs, in a virtual machine. Installing Debian packages: 1.7× faster. Compiling code: same speed. Unpacking a Debian system: 1.4× faster. Writing large files: 3× slower. Small random writes in big files: 13× slower. Deleting many files: 1.5× slower." width="960">
+  <img src=".github/brand/speed-light.svg" alt="Speed compared with regular virtiofs, in a virtual machine. Installing Debian packages: 2× faster. Compiling code: Same speed. Unpacking a Debian system: 1.5× faster. Writing large files: Same speed. Small random writes in big files: 2× slower. Deleting many files: 1.6× slower. Early benchmarks: take with a grain of salt." width="960">
 </picture>
 
 These are early benchmarks: take them with a grain of salt. The [performance page](https://offworldnexus.github.io/flocon/performance/)

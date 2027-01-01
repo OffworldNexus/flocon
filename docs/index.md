@@ -5,8 +5,8 @@
 Flocon ("snowflake" in French) stores a complete Linux filesystem in a single SQLite database. Mount it on your machine
 through FUSE, or give it to a virtual machine through virtio-fs.
 
-![Speed compared with regular virtiofs, in a virtual machine. Installing Debian packages: 1.7× faster. Compiling code: same speed. Unpacking a Debian system: 1.4× faster. Writing large files: 3× slower. Small random writes in big files: 13× slower. Deleting many files: 1.5× slower.](brand/speed-light.svg#only-light)
-![Speed compared with regular virtiofs, in a virtual machine. Installing Debian packages: 1.7× faster. Compiling code: same speed. Unpacking a Debian system: 1.4× faster. Writing large files: 3× slower. Small random writes in big files: 13× slower. Deleting many files: 1.5× slower.](brand/speed-dark.svg#only-dark)
+![Speed compared with regular virtiofs, in a virtual machine. Installing Debian packages: 2× faster. Compiling code: Same speed. Unpacking a Debian system: 1.5× faster. Writing large files: Same speed. Small random writes in big files: 2× slower. Deleting many files: 1.6× slower. Early benchmarks: take with a grain of salt.](brand/speed-light.svg#only-light)
+![Speed compared with regular virtiofs, in a virtual machine. Installing Debian packages: 2× faster. Compiling code: Same speed. Unpacking a Debian system: 1.5× faster. Writing large files: Same speed. Small random writes in big files: 2× slower. Deleting many files: 1.6× slower. Early benchmarks: take with a grain of salt.](brand/speed-dark.svg#only-dark)
 
 Early benchmarks: take them with a grain of salt. [Performance](performance.md) has the numbers and the reasons.
 

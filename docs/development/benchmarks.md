@@ -207,7 +207,7 @@ when the machine, the kernel or the limits differ.
 
 The order of the backends rotates at each repeat, so that a machine that slows
 down does not always punish the same one. The report shows the load average: do
-not trust a session taken on a busy machine.
+not trust a session whose load average was high.
 
 ## The full-OS test
 
