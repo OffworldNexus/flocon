@@ -2,13 +2,18 @@
 """Where the time and the disk writes of the write workloads go (issue #124).
 
 Reads results files of `bench/run bench --workloads large-writes,small-writes`, and prints per
-backend: the medians of the figures, then what each step costs. The cost of a small write is per
-4 KiB operation; the cost of the large write is per GiB written. Its columns are:
+backend: the medians of the figures, then what each step costs.
+
+A step of the random writes is costed per 4 KiB operation. The large write is costed over the
+whole file (1 GiB in the standard profile): its CPU and context switches are per GiB, and its
+bytes are per byte written. Columns:
 
 - CPU: of the storage process, while the step ran;
 - context switches: each one is a wait or a hand-over between threads;
 - bytes to the storage layer: what the process asked the kernel to write;
-- bytes the disk wrote: the sectors of the whole device, from /proc/diskstats.
+- bytes read from the storage layer: what it fetched because its own cache did not have them;
+- bytes the disk wrote: sectors of the partition that holds the scratch directory, from
+  /proc/diskstats, so other work on that partition counts too.
 
     uv run --no-project python bench/write-cost.py bench/results/NAME/results.json
 
@@ -58,25 +63,31 @@ def spread(values: list[float]) -> str:
 
 
 def number(values: list[float], digits: int = 1) -> str:
-    return f"{statistics.median(values):,.{digits}f}" if values else "-"
+    present = [v for v in values if v == v]  # NaN is a figure that the results do not have
+    return f"{statistics.median(present):,.{digits}f}" if present else "-"
 
 
 def step_costs(run: dict[str, Any], step: str, profile: str) -> dict[str, float] | None:
-    """The cost of one step of one run, per operation (small) or per GiB (large)."""
+    """The cost of one step of one run: per 4 KiB operation, or for the large write per GiB of
+    CPU and context switches and per byte written for the bytes."""
     phase = ((run.get("storage") or {}).get("phases") or {}).get(step)
     if phase is None:
         return None
+    nan = float("nan")
+    switches = phase.get("ctx_voluntary", 0) + phase.get("ctx_involuntary", 0)
+    # A counter that an older sampler did not take is missing, not zero.
+    read = phase["read_bytes"] if "read_bytes" in phase else nan
     if step == LARGE_STEP:
-        units = LARGE_BYTES.get(profile, GIB) / GIB
-        per_byte = LARGE_BYTES.get(profile, GIB)
-        disk_per_byte = phase.get("disk_sectors_written", 0) * 512 / per_byte
+        size = LARGE_BYTES.get(profile, GIB)
+        units = size / GIB  # CPU and switches per GiB, the bytes per byte written
         return {
             "seconds": phase["seconds"],
-            "cpu": phase.get("cpu_seconds", float("nan")) / units,
-            "ctx": (phase.get("ctx_voluntary", 0) + phase.get("ctx_involuntary", 0)) / units,
-            "storage": phase.get("write_bytes", 0) / per_byte,
-            "disk": phase.get("disk_sectors_written", 0) * 512 / per_byte,
-            "amplification": disk_per_byte,
+            "cpu": phase.get("cpu_seconds", nan) / units,
+            "ctx": switches / units,
+            "storage": phase.get("write_bytes", 0) / size,
+            "read": read / size,
+            "disk": phase.get("disk_sectors_written", 0) * 512 / size,
+            "per_byte": phase.get("disk_sectors_written", 0) * 512 / size,
         }
     ops = metric(run, SMALL_STEPS[step])
     if not ops:
@@ -84,11 +95,12 @@ def step_costs(run: dict[str, Any], step: str, profile: str) -> dict[str, float]
     disk = phase.get("disk_sectors_written", 0) * 512 / ops
     return {
         "seconds": phase["seconds"],
-        "cpu": phase.get("cpu_seconds", float("nan")) * 1e6 / ops,
-        "ctx": (phase.get("ctx_voluntary", 0) + phase.get("ctx_involuntary", 0)) / ops,
+        "cpu": phase.get("cpu_seconds", nan) * 1e6 / ops,
+        "ctx": switches / ops,
         "storage": phase.get("write_bytes", 0) / ops,
+        "read": read / ops,
         "disk": disk,
-        "amplification": disk / SMALL_BYTES,
+        "per_byte": disk / SMALL_BYTES,
     }
 
 
@@ -115,15 +127,15 @@ def main(paths: list[Path]) -> None:
 
     print("\n## Cost of each step: median of the runs\n")
     print(
-        "Per 4 KiB operation for the random writes; per GiB for the large write (its CPU, context "
-        "switches and bytes are per GiB). Disk bytes per byte is what the disk wrote for each byte "
-        "the guest wrote.\n"
+        "Random writes: per 4 KiB operation. Large write: CPU (s) and context switches per GiB; "
+        "bytes are per byte written. The last column is disk bytes per byte the guest wrote.\n"
     )
     print(
-        "| Backend | Step | Seconds | CPU (µs/op; s/GiB) | Context switches | Bytes to storage layer "
-        "| Bytes the disk wrote | Disk bytes per byte written |"
+        "| Backend | Step | Seconds | CPU (µs/op; s/GiB) | Context switches (per op; per GiB) "
+        "| Bytes to storage layer (per op; per byte) | Bytes read from storage (per op; per byte) "
+        "| Bytes the disk wrote (per op; per byte) | Disk bytes per byte written |"
     )
-    print("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+    print("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     without = 0
     for backend in backends:
         for step in (LARGE_STEP, *SMALL_STEPS):
@@ -144,8 +156,8 @@ def main(paths: list[Path]) -> None:
 
             print(
                 f"| {backend} | {step} | {column('seconds', 2)} | {column('cpu', 2)} "
-                f"| {column('ctx', 3)} | {column('storage', 1)} | {column('disk', 1)} "
-                f"| {column('amplification', 2)} |"
+                f"| {column('ctx', 3)} | {column('storage', 1)} | {column('read', 1)} "
+                f"| {column('disk', 1)} | {column('per_byte', 2)} |"
             )
     if without:
         print(f"\n{without} step run(s) have no step counters: the results predate `phases`.")

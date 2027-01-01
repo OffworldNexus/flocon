@@ -193,12 +193,15 @@ it.
 
 **Where a write goes.** Each step of `large-writes` and `small-writes` is a named
 phase of the storage process. Its results have, under `storage.phases`, the seconds,
-the CPU of the process, and the deltas of its counters: `wchar` (bytes it asked to
-write), `write_bytes` (bytes that reached the storage layer), `syscw`, the voluntary and
-involuntary context switches (each one a wait or a hand-over between threads), and
-`disk_sectors_written` (sectors the whole device wrote, from `/proc/diskstats`, so other
-work on the same device counts too). `bench/write-cost.py` prints these per operation,
-or per GiB for the large write:
+the CPU of the process, the start and end of the step on the monotonic clock (`begin_ns`,
+`end_ns`), and the deltas of its counters: `wchar` and `rchar` (bytes it asked to write
+and read), `write_bytes` and `read_bytes` (bytes that reached or left the storage layer,
+so a read of `read_bytes` is a miss of the process's cache), `syscw` and `syscr`, the
+voluntary and involuntary context switches (each one a wait or a hand-over between
+threads), and `disk_sectors_written` (sectors the partition that holds the scratch
+directory wrote, from `/proc/diskstats`, so other work on that partition counts too).
+`bench/write-cost.py` prints these per 4 KiB operation, and for the large write per byte
+written (its CPU and switches per GiB):
 
 ```bash
 uv run --no-project python bench/write-cost.py bench/results/NAME/results.json

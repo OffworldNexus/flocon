@@ -79,6 +79,10 @@ class Sampler(threading.Thread):
             begin, end = self.marks[name], self.marks[f"{step}:end"]
             found[step] = {
                 "seconds": end["time"] - begin["time"],
+                # The same clock as the kernel's scheduler events (CLOCK_MONOTONIC, in ns): they
+                # place each wait of a thread in its step.
+                "begin_ns": round(begin["time"] * 1e9),
+                "end_ns": round(end["time"] * 1e9),
                 "cpu_seconds": end["cpu"] - begin["cpu"],
                 **{key: end[key] - begin[key] for key in ACCOUNTED if key in begin and key in end},
             }
@@ -118,13 +122,17 @@ class Sampler(threading.Thread):
         }
 
 
-# Counters of the storage process, and of the device its files are on: what a write costs
-# below the system calls. `write_bytes` is what reaches the storage layer, `wchar` what the
-# process asked to write. Their deltas are the cost of a workload, per byte or per operation.
+# Counters of the storage process, and of the partition its files are on: what a write costs
+# below the system calls. `write_bytes` is what reaches the storage layer, `read_bytes` what
+# it fetched from it (a miss of its cache), `wchar` and `rchar` what it asked for. Their deltas
+# are the cost of a workload, per byte or per operation.
 ACCOUNTED = (
     "wchar",
     "write_bytes",
     "syscw",
+    "rchar",
+    "read_bytes",
+    "syscr",
     "ctx_voluntary",
     "ctx_involuntary",
     "disk_sectors_written",
@@ -135,7 +143,10 @@ def accounts(pid: int | None) -> dict[str, int]:
     """The counters of `ACCOUNTED` at this moment. Disk sectors are 512 bytes each."""
     if pid is None:
         return {}
-    found = read_fields(Path(f"/proc/{pid}/io"), ("wchar", "write_bytes", "syscw"))
+    found = read_fields(
+        Path(f"/proc/{pid}/io"),
+        ("wchar", "write_bytes", "syscw", "rchar", "read_bytes", "syscr"),
+    )
     for thread in Path(f"/proc/{pid}/task").glob("*"):
         status = read_fields(
             thread / "status", ("voluntary_ctxt_switches", "nonvoluntary_ctxt_switches")
@@ -153,8 +164,8 @@ def accounts(pid: int | None) -> dict[str, int]:
 
 
 def disk_sectors_written(path: Path) -> int | None:
-    """Sectors written to the device that holds `path`, from /proc/diskstats (the whole
-    device, partitions included)."""
+    """Sectors written to the partition that holds `path`, from /proc/diskstats. It is the
+    partition, not the whole disk: the device of the file system is what `st_dev` names."""
     try:
         device = os.stat(path).st_dev
     except OSError:

@@ -39,6 +39,16 @@ class Phases(unittest.TestCase):
         self.assertEqual(found["randwrite"]["wchar"], 8_000)
         self.assertEqual(found["randwrite"]["write_bytes"], 16_000)
 
+    def test_a_step_says_when_it_ran_and_what_it_read_from_storage(self) -> None:
+        sampler = Sampler(None)
+        begin = {**mark(10.0, 0.0, 0, 0), "read_bytes": 4096}
+        end = {**mark(11.5, 0.0, 0, 0), "read_bytes": 4096 * 3}
+        sampler.marks = {"qd1:begin": begin, "qd1:end": end}
+        found = sampler.phases()["qd1"]
+        self.assertEqual(found["begin_ns"], 10_000_000_000)
+        self.assertEqual(found["end_ns"], 11_500_000_000)
+        self.assertEqual(found["read_bytes"], 8192)
+
     def test_a_step_without_its_end_mark_is_left_out(self) -> None:
         sampler = Sampler(None)
         sampler.marks = {"fdatasync:begin": mark(1.0, 0.0, 0, 0)}
