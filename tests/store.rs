@@ -916,6 +916,33 @@ fn an_image_set_to_rollback_mode_by_sql_is_refused() {
     }
 }
 
+/// The refusal of an image in rollback mode names no file in its command when the
+/// path is not UTF-8: a lossy copy of the path names another file, which `sqlite3`
+/// would create empty.
+#[test]
+fn a_refusal_for_a_path_that_is_not_utf8_names_no_file_in_its_command() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let path = dir.path().join(std::ffi::OsStr::from_bytes(b"image-\xff"));
+    store::create(&path, 0o755, 0, 0).unwrap();
+    let mode: String = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row("pragma journal_mode = delete", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+    match Store::open(&path, Options::default()) {
+        Err(Error::Image(message)) => {
+            assert!(message.contains("not in WAL mode"), "{message}");
+            assert!(
+                !message.contains("sqlite3 '"),
+                "the command names a file: {message}"
+            );
+            assert!(message.contains("`sqlite3`"), "{message}");
+        }
+        other => panic!("an image in rollback mode was opened: {:?}", other.err()),
+    }
+}
+
 /// A format number that this version does not read is refused, and the message says
 /// which number the image has.
 #[test]

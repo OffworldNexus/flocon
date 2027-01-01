@@ -425,10 +425,25 @@ fn resolve(path: &Path) -> Result<PathBuf> {
     path.canonicalize().map_err(|e| cannot_open(path, e))
 }
 
-/// The path as one word for a shell: in single quotes, where a quote of its own is
-/// closed, escaped and opened again.
-fn shell_quote(path: &Path) -> String {
-    format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"))
+/// The refusal of an image that is not in WAL mode. `open` and `check` give this same
+/// message. The command names the image in single quotes, where a quote of its own is
+/// closed, escaped and opened again. A path that is not UTF-8 cannot be written in a
+/// message as it is, and a lossy copy of it names another file, which `sqlite3` would
+/// create empty: so the command is named without the path, as `upgrade_command` does.
+fn not_wal(path: &Path, mode: &str) -> String {
+    let fix = match path.to_str() {
+        Some(path) => format!(
+            "Run `sqlite3 '{}' 'pragma journal_mode = wal'`",
+            path.replace('\'', r"'\''")
+        ),
+        None => "Run `sqlite3` on the image with `pragma journal_mode = wal`".to_string(),
+    };
+    format!(
+        "{} is not in WAL mode (its journal_mode is {mode}). Flocon opens only images in WAL mode: `flocon mkfs` \
+         makes them, but a copy made by `vacuum into`, or by any other SQLite tool, may not be. {fix}, then open it \
+         again: docs/durability.md says how.",
+        path.display()
+    )
 }
 
 impl Store {
@@ -448,13 +463,7 @@ impl Store {
         // in rollback mode; the docs say how to make one a log image.
         let mode: String = conn.query_row("pragma journal_mode", [], |r| r.get(0))?;
         if mode != "wal" {
-            return Err(Error::Image(format!(
-                "{} is not in WAL mode (its journal_mode is {mode}). Flocon opens only images in WAL mode: `flocon mkfs` \
-                 makes them, but a copy made by `vacuum into`, or by any other SQLite tool, may not be. Run \
-                 `sqlite3 {} 'pragma journal_mode = wal'`, then open it again: docs/durability.md says how.",
-                path.display(),
-                shell_quote(path)
-            )));
+            return Err(Error::Image(not_wal(path, &mode)));
         }
         let wal_pages = Arc::new(AtomicI32::new(0));
         let counter = wal_pages.clone();
