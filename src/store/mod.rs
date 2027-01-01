@@ -48,7 +48,7 @@ pub use dir::{DirItem, New, RenameMode};
 use error::cannot_open;
 pub use error::{Error, Result, refuse};
 pub use inode::{Changes, Inode, now};
-pub use schema::create;
+pub use schema::{STEPS, Step, Upgrade, create, upgrade};
 pub use xattr::SetMode;
 
 use dir::Entry;
@@ -279,6 +279,8 @@ struct Signals {
 /// Both front ends share it, from any number of threads.
 pub struct Store {
     path: PathBuf,
+    /// The format the image must have, for every connection that is opened later.
+    format: i64,
     writer: Mutex<Writer>,
     readers: Mutex<Vec<Connection>>,
     reader_back: Condvar,
@@ -428,11 +430,19 @@ fn resolve(path: &Path) -> Result<PathBuf> {
 impl Store {
     /// Opens an image, for this process only.
     pub fn open(path: &Path, options: Options) -> Result<Arc<Store>> {
+        Self::open_with(path, options, STEPS)
+    }
+
+    /// Opens an image as the version whose format history is `steps`: the steps
+    /// that [`upgrade`] takes. [`Store::open`] is the version that is built, and
+    /// refuses an image of any other format.
+    pub fn open_with(path: &Path, options: Options, steps: &[Step]) -> Result<Arc<Store>> {
         let path = &resolve(path)?;
         let image = take(path, true)?;
+        let format = schema::format_of(steps);
         let cache = options.cache_mib.max(4) * 1024;
         let readers = options.readers.max(1);
-        let mut conn = schema::open(path, cache / 2)?;
+        let mut conn = schema::open(path, cache / 2, format)?;
         let wal_pages = Arc::new(AtomicI32::new(0));
         let counter = wal_pages.clone();
         conn.wal_hook(Some(move |_: &mut rusqlite::hooks::Wal, pages| {
@@ -468,7 +478,7 @@ impl Store {
             })?
             .collect::<rusqlite::Result<_>>()?;
         let pool = (0..readers)
-            .map(|_| schema::open(path, cache / 2 / readers))
+            .map(|_| schema::open(path, cache / 2 / readers, format))
             .collect::<Result<Vec<_>>>()?;
         let mut wal_path = path.as_os_str().to_owned();
         wal_path.push("-wal");
@@ -492,6 +502,7 @@ impl Store {
 
         let store = Arc::new(Store {
             path: path.to_owned(),
+            format,
             writer: Mutex::new(Writer {
                 conn,
                 since: None,
@@ -1076,7 +1087,7 @@ impl Store {
     /// Background thread: copies the log back to the image.
     fn checkpointer(&self) {
         let run = || -> Result<()> {
-            let conn = schema::open(&self.path, 1024)?;
+            let conn = schema::open(&self.path, 1024, self.format)?;
             loop {
                 {
                     let mut s = lock(&self.signals);

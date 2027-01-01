@@ -121,9 +121,9 @@ copies while no Flocon process uses the image (see [backups](durability.md#backu
 The file is something else: check the path. An empty file or another SQLite database gets this message too, and so can a
 damaged image. A full or failing disk may also end here: rule that out before you give up on the file.
 
-### `IMAGE has format 4, this version of Flocon reads format 5`
+### `IMAGE has format 4, older than format 5, the oldest that this version of Flocon upgrades: it cannot upgrade it`
 
-The image was made by a version of Flocon with another format. The numbers tell which. Use the version that made the
+The image was made by a version of Flocon with an older format. The numbers tell which. Use the version that made the
 image.
 
 ### `IMAGE was made by Flocon 0.1, whose format is no longer supported: ...`

@@ -7,17 +7,23 @@ use std::path::Path;
 use rusqlite::Connection;
 
 use super::error::Result;
-use super::{Ino, ROOT, resolve, schema, take};
+use super::{Ino, ROOT, STEPS, Step, resolve, schema, take};
 
 /// Lists what is wrong with an image, in sentences. Nothing is written to the
 /// image or to its `-wal`, which is read as it is. SQLite may create an empty
 /// `-wal` and a `-shm` index beside an image that has none: neither holds data.
 pub fn check(path: &Path) -> Result<Vec<String>> {
+    check_with(path, STEPS)
+}
+
+/// As [`check`], for an image read as the version whose format history is `steps`.
+/// An image of another format is refused before anything is read from it.
+pub fn check_with(path: &Path, steps: &[Step]) -> Result<Vec<String>> {
     // Resolved first: the `-wal` that SQLite reads is the one beside the file a link leads to.
     let path = &resolve(path)?;
     // Declared first to be released last, after the connection.
     let _image = take(path, false)?;
-    let conn = schema::open_read_only(path, 16 << 10)?;
+    let conn = schema::open_read_only(path, 16 << 10, schema::format_of(steps))?;
     let mut problems = Vec::new();
     let mut integrity = conn.prepare("pragma integrity_check")?;
     for line in integrity.query_map([], |r| r.get::<_, String>(0))? {

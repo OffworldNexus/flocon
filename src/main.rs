@@ -74,6 +74,8 @@ enum Command {
     },
     /// Verify that an image is consistent
     Check { image: PathBuf },
+    /// Upgrade an image to the current format, in one transaction. Images older than format 5 cannot be upgraded
+    Upgrade { image: PathBuf },
 }
 
 #[derive(Args)]
@@ -361,6 +363,24 @@ fn check(image: &Path) -> AnyResult<()> {
     }
 }
 
+/// Changes the format of an image that is older than the current one, and of format
+/// 5 or later. Mounting it refuses the image until then, so that it never changes
+/// under someone who still uses an older version.
+fn upgrade(image: &Path) -> AnyResult<()> {
+    let upgrade = store::upgrade(image, store::STEPS)?;
+    if upgrade.from == upgrade.to {
+        info!("{} is already in format {}", image.display(), upgrade.to);
+    } else {
+        info!(
+            "upgraded {} from format {} to format {}",
+            image.display(),
+            upgrade.from,
+            upgrade.to
+        );
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     // SAFETY: first thing in `main`: the process has one thread, see `Notify::take`.
     let notify = unsafe { Notify::take() };
@@ -407,6 +427,7 @@ fn main() -> ExitCode {
             tuning,
         } => virtiofs(image, socket, tuning, notify),
         Command::Check { image } => check(image),
+        Command::Upgrade { image } => upgrade(image),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
