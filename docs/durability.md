@@ -72,7 +72,8 @@ If another program fills the host's disk past those 64 MiB, the commit of the op
 `fsync` that found it returns `ENOSPC`, and so do the later requests to Flocon, such as the lookup of a name, until it is
 started again. The kernel may still answer some calls from its cache. The commit that fails can be the one of an `fsync`,
 or one that Flocon makes in the background. Free space on the host, then start Flocon again. Nothing that an `fsync`
-returned for successfully is lost.
+returned for successfully is lost, unless another program reads the image: see
+[after a failed flush](#after-a-failed-flush-with-another-program-reading-the-image).
 
 The copy of the log into the image can fail for the same reason: it needs room in the image, and a full disk has none. The
 copy runs at a clean stop, and in the background once the log holds 64 MiB. A copy that fails for space keeps the log beside
@@ -92,6 +93,43 @@ any of them fails.
 After an `fsync` returned an error, the data written since the last successful `fsync` may be lost. Write it again. Calling
 `fsync` on the file again, or on a new open of it, may return success: the kernel has already dropped what it could not
 write.
+
+### After a failed flush, with another program reading the image
+
+A flush that fails stops Flocon, as above. What an earlier `fsync` confirmed is still in the log beside the image, but it
+may not be in the image yet: the copy of the log into the image can run ahead of the image's own sync. The kernel then drops
+the pages it could not write, and the copy that SQLite recorded as done is not on the disk. A program that reads the image
+while Flocon runs can then lose confirmed data, without any error:
+
+- **It closes last.** Its SQLite copies what the log still holds into the image, syncs it, and deletes the log. Its sync
+  succeeds: on Linux the kernel reports a failed write once, to the files that were open when it failed, and this program
+  opened the image later. The data that never reached the disk reads back as zeros, while the names and sizes stay.
+- **Flocon starts again while it is still attached.** The index that the two share still says that the copy was made. The
+  new start copies only what came after it, and the next change starts the log over. The data that never reached the image
+  is gone from the log too.
+
+Both are reproduced in `src/store/mod.rs`: `a_reader_that_closes_last_after_a_failed_image_sync_takes_a_confirmed_commit`
+and `a_restart_beside_a_reader_after_a_failed_image_sync_loses_a_confirmed_commit`. The disk is simulated: a failed sync of
+the image puts back the image as it was before the copy. `a_reader_that_closes_last_keeps_a_confirmed_commit_when_the_image_sync_succeeds`
+is the control: the same reader loses nothing when the sync works. These tests pin the risk so that this page stays true;
+they are not a guarantee. Flocon does not prevent either case today, and the design in
+[architecture](development/architecture.md) does not yet cover it.
+
+The same simulation shows a third case that is not settled. When no other program has the image open, the last connection of
+Flocon to close does what the reader does: it copies the log and deletes it. Whether its sync reports the failure depends on
+which connection the kernel reported it to, and the tests cannot show that, so this is open. Do not rely on either way.
+
+What to do after a failed flush:
+
+1. As soon as the flush fails, and before the process that ran Flocon exits, copy the image and its `-wal` as a pair to
+   another place, and keep the originals. Through a symbolic link, the `-wal` is beside the file the link leads to. The copy
+   keeps the log, and with it the confirmed data.
+2. Until that copy is made, do not open the image with another program. Close any that has it open before Flocon starts
+   again.
+3. Free the space or repair the disk, then start Flocon on the original, and stop it cleanly (see [backups](#backups)). The
+   clean stop copies the whole log into the image and removes it.
+4. Check the image with `flocon check`. If data is missing or reads as zeros, start Flocon on the copy of step 1, with nothing
+   else attached, and stop it cleanly. The log in the copy brings the data back.
 
 ## Backups
 
