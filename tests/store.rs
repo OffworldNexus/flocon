@@ -2297,3 +2297,129 @@ fn a_damaged_file_is_replaced_by_a_rename_over_it() {
     assert_eq!(store.getattr(g).unwrap().size, 50);
     close(&image, &store);
 }
+
+/// Damage that the triggers refuse: two rows of one file that overlap, as an image from a builder
+/// that checked nothing may hold. The triggers are saved, dropped for the insert, and put back. A
+/// read shows the row that starts later where the two overlap, and a write over those bytes reads
+/// back from byte 0, before and after a reopen.
+#[test]
+fn a_write_over_overlapping_damaged_rows_reads_back_from_byte_0() {
+    let image = image();
+    let store = open(&image);
+    let ino = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
+    store.close().unwrap();
+    {
+        let conn = rusqlite::Connection::open(&image.path).unwrap();
+        let triggers: Vec<String> = conn
+            .prepare(
+                "select sql from sqlite_master where type = 'trigger' and name like 'block_range_%'",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            triggers.len(),
+            2,
+            "the triggers that keep blocks apart are not all there"
+        );
+        conn.execute_batch("drop trigger block_range_insert; drop trigger block_range_update;")
+            .unwrap();
+        for (first, data) in [(0i64, &b"0123456789"[..]), (5, &b"abcdefghij"[..])] {
+            conn.execute(
+                "insert into block (inode_id, first_byte, last_byte, data) values (?, ?, ?, ?)",
+                params![ino as i64, first, first + 9, data],
+            )
+            .unwrap();
+        }
+        conn.execute("update inode set size = 15 where id = ?", [ino as i64])
+            .unwrap();
+        for sql in &triggers {
+            conn.execute_batch(sql).unwrap();
+        }
+    }
+    let store = open(&image);
+    let mut buf = Vec::new();
+    store.read_file(ino, 0, 15, &mut buf).unwrap();
+    assert_eq!(
+        buf, b"01234abcdefghij",
+        "the later row does not show where two overlap"
+    );
+    store.write_file(ino, 6, b"XYZ", false).unwrap();
+    buf.clear();
+    store.read_file(ino, 0, 15, &mut buf).unwrap();
+    assert_eq!(
+        buf, b"01234aXYZefghij",
+        "a write over overlapping rows did not read back"
+    );
+    store.close().unwrap();
+
+    let store = open(&image);
+    buf.clear();
+    store.read_file(ino, 0, 15, &mut buf).unwrap();
+    assert_eq!(
+        buf, b"01234aXYZefghij",
+        "the write did not survive a reopen"
+    );
+    store.close().unwrap();
+}
+
+/// A stored row whose range reaches past the largest file is not damage: the triggers accept it,
+/// and a read, a seek and a truncation of the file work on it.
+#[test]
+fn a_row_past_the_largest_file_reads_seeks_and_truncates() {
+    let image = image();
+    let store = open(&image);
+    let ino = store.create(ROOT, b"f", &file(0o644)).unwrap().ino;
+    store.close().unwrap();
+    let first = store::MAX_SIZE - 5;
+    {
+        let conn = rusqlite::Connection::open(&image.path).unwrap();
+        conn.execute(
+            "insert into block (inode_id, first_byte, last_byte, data) values (?, ?, ?, ?)",
+            params![
+                ino as i64,
+                first as i64,
+                (store::MAX_SIZE + 4) as i64,
+                &b"0123456789"[..]
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "update inode set size = ? where id = ?",
+            params![(store::MAX_SIZE + 5) as i64, ino as i64],
+        )
+        .unwrap();
+    }
+    let store = open(&image);
+    let mut buf = Vec::new();
+    store.read_file(ino, first, 10, &mut buf).unwrap();
+    assert_eq!(
+        buf, b"0123456789",
+        "the row past the largest file does not read"
+    );
+    buf.clear();
+    store
+        .read_file(ino, store::MAX_SIZE - 1, 3, &mut buf)
+        .unwrap();
+    assert_eq!(buf, b"456", "a read that starts inside the row is wrong");
+    assert_eq!(
+        store.seek(ino, first, store::Seek::Data).unwrap(),
+        first,
+        "the row past the largest file is not data"
+    );
+    store
+        .setattr(
+            ino,
+            &Changes {
+                size: Some(store::MAX_SIZE - 3),
+                ..Changes::default()
+            },
+        )
+        .unwrap();
+    buf.clear();
+    store.read_file(ino, first, 2, &mut buf).unwrap();
+    assert_eq!(buf, b"01", "a truncation did not keep the bytes before it");
+    store.close().unwrap();
+}

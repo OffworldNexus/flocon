@@ -1,11 +1,12 @@
 //! Inodes: everything about a file except its name and its data.
 
+use std::cell::RefCell;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::error::{Error, Result, refuse};
-use super::{Counts, Ino, MAX_SIZE, ROOT, Store, Tx, acl, data, xattr};
+use super::{Counts, Ino, ROOT, Store, Tx, acl, data, xattr};
 
 /// Times are nanoseconds since 1970.
 pub fn now() -> i64 {
@@ -314,9 +315,15 @@ impl Store {
     pub fn setattr(&self, ino: Ino, c: &Changes) -> Result<Inode> {
         // A truncation cuts the block that holds the new end, and rewrites what is left
         // of it: that needs room, as a write does. The blocks it removes whole need none.
+        let plan = RefCell::new(None);
         self.mutate_with(
             |conn| match c.size {
-                Some(size) => data::cut_bytes(conn, ino, size, MAX_SIZE),
+                Some(size) => {
+                    let made = data::plan_resize(conn, ino, size)?;
+                    let reserve = made.reserve();
+                    *plan.borrow_mut() = Some(made);
+                    Ok(reserve)
+                }
                 None => Ok(0),
             },
             |tx: &Tx<'_>| {
@@ -330,7 +337,10 @@ impl Store {
                         return refuse(libc::EINVAL);
                     }
                     inode.ensure_not_damaged()?;
-                    data::resize(tx.conn, &mut inode, size)?;
+                    let Some(made) = plan.take() else {
+                        return refuse(libc::EIO);
+                    };
+                    data::resize(tx.conn, &mut inode, made, size)?;
                     Inode::ensure_allocated_after(tx.conn, ino)?;
                     inode.mtime = now;
                 }

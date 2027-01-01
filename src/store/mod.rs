@@ -17,11 +17,8 @@
 //! that involve one of them use the writer's connection instead.
 
 mod acl;
-pub mod check;
-// The planning of writes as virtual blocks. Built for the tests only until the write path
-// uses it (#141, S2): until then nothing in the binary would call it.
-#[cfg(test)]
 mod blocks;
+pub mod check;
 mod data;
 mod dir;
 mod error;
