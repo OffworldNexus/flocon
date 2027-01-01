@@ -175,12 +175,15 @@ fn stopped(clean: bool) -> AnyResult<()> {
 /// that were not folded into it. The socket, if any, is named too.
 fn kept(store: &Store, socket: Option<&Path>) -> String {
     let log = store.log_path().display().to_string();
+    // A failed flush can leave confirmed data only in the log: a reader that closes last can
+    // delete it. So the copy comes first, before the image is opened by anything else.
+    let advice = "if a flush failed, copy the image and its log as a pair first, before anything else opens the image: docs/durability.md says how, after a failed flush";
     match socket {
         Some(socket) => format!(
-            "the log is kept at {log}; {} is left in place",
+            "the log is kept at {log}; {} is left in place; {advice}",
             socket.display()
         ),
-        None => format!("the log is kept at {log}"),
+        None => format!("the log is kept at {log}; {advice}"),
     }
 }
 

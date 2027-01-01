@@ -124,8 +124,10 @@ What is left after a failed stop depends on the cause:
 
 - **The log cannot be folded into the image.** A reader still holds the image, or a full disk stops the store. The mount
   is then gone: the stop unmounts first, and only then fails to complete the image. The changes are in the `-wal` file
-  beside the image, and the message names it: do not copy the image without that file. When the reader has ended, or the
-  disk has room again, start the unit, which reads the log, and then stop it cleanly, which folds the log into the image:
+  beside the image, and the message names it: do not copy the image without that file. If a flush failed, copy the image and
+  that file as a pair first, before the reader ends: a reader that closes last can delete the log after a failed flush, see
+  [after a failed flush](durability.md#after-a-failed-flush-with-another-program-reading-the-image). When the reader has ended,
+  or the disk has room again, start the unit, which reads the log, and then stop it cleanly, which folds the log into the image:
 
   ```bash
   sudo systemctl reset-failed flocon-mount@data.service

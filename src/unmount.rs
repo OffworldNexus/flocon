@@ -111,12 +111,12 @@ pub fn unmount(mount_point: &Path) -> Result<(), String> {
         // A clean stop removes the log, so an empty one that is still there is not a clean stop:
         // another program has the image open, or the stop failed before it logged anything.
         Ok(meta) if meta.len() == 0 => Err(format!(
-            "the log {} is empty, and it is still there: another program has the image open, or the stop failed before it logged anything. The image may be whole, but this command cannot tell: close the other programs that open the image, read the messages of the mount, then mount the image again and run flocon umount. Do not copy {} while its log is there",
+            "the log {} is empty, and it is still there: another program has the image open, or the stop failed before it logged anything. The image may be whole, but this command cannot tell. If a flush failed, copy the image and its log as a pair first, and keep both: docs/durability.md says how, after a failed flush. Then close the other programs that open the image, read the messages of the mount, mount the image again and run flocon umount. Do not copy {} without its log while the log is there",
             log.display(),
             image.display()
         )),
         Ok(_) => Err(format!(
-            "the stop failed: Flocon stopped without folding its log into {}, so the log {} keeps the recent changes: do not copy {} without its log. The reason is in the messages of the mount (--log-file, or the system log). Mount the image again and run flocon umount to fold the log",
+            "the stop failed: Flocon stopped without folding its log into {}, so the log {} keeps the recent changes: do not copy {} without its log. If a flush failed, copy the image and its log as a pair first, and keep both: docs/durability.md says how, after a failed flush. The reason is in the messages of the mount (--log-file, or the system log). Then close the other programs that open the image, mount the image again and run flocon umount to fold the log",
             image.display(),
             log.display(),
             image.display()

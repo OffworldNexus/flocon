@@ -121,12 +121,14 @@ Otherwise it exits with `1`, and prints why:
 - A program still uses the mount. The mount stays, and Flocon keeps serving it. Close the program, and run the command
   again.
 - The stop failed. Flocon left the image without folding its log into it. The message names the log, `IMAGE-wal`, which
-  keeps the recent changes, and says not to copy the image without it. Mount the image again, and run `flocon umount`
-  once more.
+  keeps the recent changes, and says not to copy the image without it. If a flush failed, copy the image and its log as a
+  pair first, as [after a failed flush](durability.md#after-a-failed-flush-with-another-program-reading-the-image) says.
+  Then close the other programs that read the image, mount it again, and run `flocon umount` once more.
 - The log is empty, and still there. A clean stop removes the log, so this is not one. Either another program still has the
   image open, or the stop failed before it logged anything, and the command cannot tell which. The message names the log.
-  Close the other programs, and read the messages of the mount. Then mount the image again, and run `flocon umount` once
-  more. Do not copy the image while its log is there.
+  If a flush failed, copy the image and its log as a pair first, as [after a failed flush](durability.md#after-a-failed-flush-with-another-program-reading-the-image)
+  says. Then close the other programs, read the messages of the mount, mount the image again, and run `flocon umount` once
+  more. Do not copy the image without its log while the log is there.
 - No Flocon process serves the image: its process was killed, and left the mount behind. The command does not remove
   such a mount. Remove it with `fusermount3 -u MOUNT_POINT`, then mount the image again, and run `flocon umount`.
 

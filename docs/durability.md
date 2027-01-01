@@ -15,8 +15,9 @@ one version and the data of another. There is nothing to repair.
 
 ## What happens on errors
 
-If the disk of the host fails, Flocon stops: every operation returns an I/O error from then on. The image keeps its last
-consistent state.
+If the disk of the host fails, Flocon stops: every operation returns an I/O error from then on. The image should keep its last
+consistent state. After a failed flush that is not settled, and with another program reading the image it can lose confirmed
+data or be damaged: see [after a failed flush](#after-a-failed-flush-with-another-program-reading-the-image).
 
 ### When the disk of the host is full
 
@@ -71,8 +72,9 @@ still passes `flocon check`.
 If another program fills the host's disk past those 64 MiB, the commit of the open writes fails. Flocon then stops: the
 `fsync` that found it returns `ENOSPC`, and so do the later requests to Flocon, such as the lookup of a name, until it is
 started again. The kernel may still answer some calls from its cache. The commit that fails can be the one of an `fsync`,
-or one that Flocon makes in the background. Free space on the host, then start Flocon again. Nothing that an `fsync`
-returned for successfully is lost, unless another program reads the image: see
+or one that Flocon makes in the background. Free space on the host, then start Flocon again. Whether anything that an `fsync`
+returned for successfully is lost is not settled after such a stop. With another program reading the image it can be lost,
+and with none the tests do not rule it out either: see
 [after a failed flush](#after-a-failed-flush-with-another-program-reading-the-image).
 
 The copy of the log into the image can fail for the same reason: it needs room in the image, and a full disk has none. The
@@ -103,7 +105,9 @@ while Flocon runs can then lose confirmed data, without any error:
 
 - **It closes last.** Its SQLite copies what the log still holds into the image, syncs it, and deletes the log. Its sync
   succeeds: on Linux the kernel reports a failed write once, to the files that were open when it failed, and this program
-  opened the image later. The data that never reached the disk reads back as zeros, while the names and sizes stay.
+  opened the image later. What the image holds afterwards is not settled. In one run the data that never reached the disk
+  read back as zeros, with the name and size kept. Other results are not ruled out: data or whole files missing, or an image
+  that does not open.
 - **Flocon starts again while it is still attached.** The index that the two share still says that the copy was made. The
   new start copies only what came after it, and the next change starts the log over. The data that never reached the image
   is gone from the log too.
@@ -115,21 +119,24 @@ is the control: the same reader loses nothing when the sync works. These tests p
 they are not a guarantee. Flocon does not prevent either case today, and the design in
 [architecture](development/architecture.md) does not yet cover it.
 
-The same simulation shows a third case that is not settled. When no other program has the image open, the last connection of
-Flocon to close does what the reader does: it copies the log and deletes it. Whether its sync reports the failure depends on
-which connection the kernel reported it to, and the tests cannot show that, so this is open. Do not rely on either way.
+A third case is not settled. With no other program attached, the last connection of Flocon to close may do what the reader
+does: copy the log and delete it, after a failed flush. Whether its sync reports the failure depends on which connection the
+kernel reported it to. The tests cannot show that, so a failed flush may lose confirmed data even then.
 
-What to do after a failed flush:
+What to do after a failed flush. A flush that fails during a clean stop (`stop failed` in the messages) makes the process
+exit at once, so do step 1 then, before anything else:
 
-1. As soon as the flush fails, and before the process that ran Flocon exits, copy the image and its `-wal` as a pair to
-   another place, and keep the originals. Through a symbolic link, the `-wal` is beside the file the link leads to. The copy
-   keeps the log, and with it the confirmed data.
-2. Until that copy is made, do not open the image with another program. Close any that has it open before Flocon starts
-   again.
-3. Free the space or repair the disk, then start Flocon on the original, and stop it cleanly (see [backups](#backups)). The
-   clean stop copies the whole log into the image and removes it.
-4. Check the image with `flocon check`. If data is missing or reads as zeros, start Flocon on the copy of step 1, with nothing
-   else attached, and stop it cleanly. The log in the copy brings the data back.
+1. Copy the image and its `-wal` as a pair to another place, and keep the originals. Do it as soon as the flush fails: the
+   kernel may still hold the pages it could not write, and the process will not be there for long. Through a symbolic link,
+   the `-wal` is beside the file the link leads to. The copy keeps the log, and with it the confirmed data.
+2. Close every other program that reads the image, and do not open the image with one until step 1 is done.
+3. Free the space or repair the disk. If the original's log is still beside it, and no other program had the image open
+   since the failure, start Flocon on the original and stop it cleanly (see [backups](#backups)): the clean stop copies the
+   whole log into the image and removes it. Otherwise go to step 4. Do not rely on this alone: see the cases above.
+4. Recover from the copy of step 1, whenever the original's log is gone, or another program had the image open. Start Flocon on
+   the copy, with nothing else attached, and stop it cleanly. Then check the copy with `flocon check`. `check` does not compare
+   contents, and reads of the original can come from the kernel's cache while the pages never reached the disk, so a clean
+   `check` does not prove that the data is there: read the files you need from the copy.
 
 ## Backups
 
@@ -147,7 +154,7 @@ which ends in `-wal`. Through a symbolic link, it is beside the file the link le
 clean stop there is only the image. A stop that cannot copy the whole log into the image, because a reader still uses the log for about 20 seconds (a read of
 the store, or another program that reads the image), fails with an error. The store then refuses every change, and the
 log, with its commits flushed, stays beside the image: nothing is lost. `flocon umount` fails too, and says why: it names that log, and the image must not
-be copied without it. Mount the image again, then run `flocon umount` once more: the stop folds the log into the image.
+be copied without it. If a flush failed, copy the image and its log as a pair first, as [after a failed flush](#after-a-failed-flush-with-another-program-reading-the-image) says. Then close the other programs that read the image, mount it again, and run `flocon umount` once more: the stop folds the log into the image.
 
 An image with a second hard link, under another name, is refused: each name would keep its own `-wal`. See
 [the image is refused](troubleshooting.md#the-image-is-refused).
