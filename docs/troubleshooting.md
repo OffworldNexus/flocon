@@ -116,12 +116,15 @@ copies while no Flocon process uses the image (see [backups](durability.md#backu
    `rsync --link-dest` makes, shares the image, and removing a name there deletes that file from the backup. Leave those
    names as they are.
 
-### `IMAGE is not in WAL mode (its journal_mode is delete): a copy made with vacuum into is not. ...`
+### `IMAGE is not in WAL mode (its journal_mode is delete). Flocon opens only images in WAL mode: ...`
 
-The copy is a good image, but `vacuum into` wrote it in rollback-journal mode, and Flocon opens only log images. Make it one,
-while no Flocon process uses it: `sqlite3 IMAGE 'pragma journal_mode = wal'`. The copy keeps its data; then open it again. The
-[backups](durability.md#backups) section says why. `check` reads such a copy without this refusal, so a clean check does not mean
-it can be mounted.
+The image is in rollback-journal mode. `flocon mkfs` makes images in WAL mode, but a copy made by `vacuum into`, or by any other
+SQLite tool, may not be. Make it a log image, while no Flocon process uses it: run the `sqlite3` command the message gives, which
+sets `pragma journal_mode = wal`. The data is kept; then open the image again. The [backups](durability.md#backups) section says
+why. `check` reads such an image without this refusal, so a clean check does not mean it can be mounted.
+
+A copy made with the instructions of 0.2.0 is image format 2, which this version does not read. Use 0.2.0 for it, as that
+section says.
 
 ### `IMAGE is not a Flocon image`
 

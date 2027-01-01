@@ -425,6 +425,12 @@ fn resolve(path: &Path) -> Result<PathBuf> {
     path.canonicalize().map_err(|e| cannot_open(path, e))
 }
 
+/// The path as one word for a shell: in single quotes, where a quote of its own is
+/// closed, escaped and opened again.
+fn shell_quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"))
+}
+
 impl Store {
     /// Opens an image, for this process only.
     pub fn open(path: &Path, options: Options) -> Result<Arc<Store>> {
@@ -433,17 +439,21 @@ impl Store {
         let cache = options.cache_mib.max(4) * 1024;
         let readers = options.readers.max(1);
         let mut conn = schema::open(path, cache / 2)?;
-        // The store commits and flushes the log, and the flush of `fsync` is the
-        // durability point only in WAL mode. `vacuum into` writes its copy in
-        // rollback mode, whatever the image was, and a writer waits for every reader
-        // of such an image; the docs say how to make the copy a log image.
+        // `fsync` flushes only the log, so what it confirms is durable only in WAL mode.
+        // In rollback mode SQLite makes a commit durable itself, but at
+        // `synchronous = normal` it does not sync the directory after it removes the
+        // journal: after a power cut the journal can come back and roll back a commit
+        // that `fsync` confirmed. A writer also waits for every reader of such an
+        // image. Images outside `mkfs`, such as a copy made by `vacuum into`, can be
+        // in rollback mode; the docs say how to make one a log image.
         let mode: String = conn.query_row("pragma journal_mode", [], |r| r.get(0))?;
         if mode != "wal" {
             return Err(Error::Image(format!(
-                "{} is not in WAL mode (its journal_mode is {mode}): a copy made with `vacuum into` is not. \
-                 Run `sqlite3 '{}' 'pragma journal_mode = wal'`, then open it again: docs/durability.md says how.",
+                "{} is not in WAL mode (its journal_mode is {mode}). Flocon opens only images in WAL mode: `flocon mkfs` \
+                 makes them, but a copy made by `vacuum into`, or by any other SQLite tool, may not be. Run \
+                 `sqlite3 {} 'pragma journal_mode = wal'`, then open it again: docs/durability.md says how.",
                 path.display(),
-                path.display()
+                shell_quote(path)
             )));
         }
         let wal_pages = Arc::new(AtomicI32::new(0));

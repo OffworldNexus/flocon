@@ -121,9 +121,19 @@ sqlite3 disk.flocon "vacuum into 'backup.flocon'"
 sqlite3 backup.flocon "pragma journal_mode = wal"
 ```
 
-`vacuum into` writes its copy in rollback-journal mode, whatever the image was. Flocon refuses such a copy, and its message names
-the second command. Run that command before the copy is mounted; a copy made by an earlier version of these instructions needs
-it too. Then the copy is a log image, like the original, and it opens.
+`vacuum into` writes its copy in rollback-journal mode, whatever the image was, and `mount` and `virtiofs` refuse an image in
+that mode. The reason is the log: `fsync` flushes only the `-wal`, so it confirms a commit only in WAL mode. In rollback mode SQLite
+makes a commit durable itself, but at `synchronous = normal` it does not sync the directory when it removes the journal. After a
+power cut the journal can come back and roll back a commit that `fsync` had confirmed. So run the second command before the copy is
+mounted. Then the copy is a log image, like the original, and it opens.
+
+Any image not made by `flocon mkfs` can be in rollback mode, for example one that another SQLite tool wrote: the same command
+makes it a log image. `flocon check` reads an image in rollback mode without complaint, so a clean check does not mean that it
+can be mounted.
+
+A copy made with the instructions of 0.2.0 is image format 2. This version reads only format 5, so it cannot read such a copy.
+0.2.0 reads it, but sets WAL only when it creates an image: run the second command on the copy before mounting it with 0.2.0.
+To use the data in this version, make a new image and copy the files into it.
 
 !!! warning "Not on a network share"
 
