@@ -24,13 +24,13 @@ of each other, otherwise the median ratio. The ratio has one decimal below 2 tim
 
 The bars of the picture show these medians. The runs varied: large writes ranged from 133 to
 143 MiB/s on Flocon and from 108 to 150 MiB/s on virtiofsd, so that row is within the noise.
-Installing and unpacking packages are the clearest gaps. Read the ratios as rough, and the ranges as the measure of their
-noise.
+The largest gaps are the small random writes, 2 times slower, and the deletes, 1.6 times slower. The largest gain is
+installing packages, 2 times faster. Read the ratios as rough, and the ranges as the measure of their noise.
 
 | | This session |
 | --- | --- |
 | Session | 1 January 2027 |
-| Code | Flocon 0.2.0, release build of commit `355c6b1` (the head of `develop`); virtiofsd 1.13.2 |
+| Code | Flocon 0.2.0, release build of commit `355c6b1` (the head of `develop` when it was measured); virtiofsd 1.13.2 |
 | Machine | Intel Xeon Platinum 8168, 2.70 GHz, 8 CPUs, 16 GiB; a virtual machine with KVM, Debian 13 |
 | Virtual machine | KVM, 2 CPUs, 1280 MiB; QEMU, the daemon and the page cache: 2 CPUs and 3 GiB |
 | Runs | 5 per backend and workload; all 40 runs passed their data checks |
@@ -40,7 +40,7 @@ noise.
 
 All the measurements of Flocon in a virtual machine, from the session of 1 January 2027: five runs of every workload.
 Each row gives the median, then the lowest and the highest run. For speeds, higher is better; for times, lower is
-better.
+better. "Empty caches" means the page cache was dropped before the run; "warm" means it was not.
 
 ### PostgreSQL
 
@@ -176,7 +176,7 @@ median of five runs. The anonymous memory is the process's own; the figures do n
 
 ## Durability and a whole system
 
-[Durability](durability.md) covers what a crash may and may not lose. The suite checks it in two ways.
+[Durability](durability.md) covers what a crash may and may not lose. On commit `355c6b1`, the suite checks it in two ways.
 
 `bench/run durability` counts the host syncs that one guest `fsync` causes. For Flocon it is 1.00: a guest sync reaches
 the host disk once, and the suite counts that as durable.
@@ -212,7 +212,8 @@ one file. Both ran in this session, five runs per workload. Each cell gives the 
 
 The host runs cannot empty the caches of names and attributes, so cold metadata figures are left out. On the host, Flocon
 is a FUSE process of its own, and the host file system is part of the kernel: the table compares them as they ran, and
-is not a tuning guide.
+is not a tuning guide. Flocon's own `--cache` pages are not emptied on the host, so the cold `grep` and the single random
+reads are not cold-disk wins.
 
 ## Stacked images
 
@@ -221,16 +222,17 @@ Stacks of Flocon images, one image per package, mounted together with overlayfs,
 
 ## Where it is slow
 
-- **Many small files and metadata.** Creating small files runs at about 1,640 a second and
-  deleting them at about 2,550. Links run at about 3,850 a second, unlinks at
-  about 1,850 and renames at about 2,620. `rm -rf` of the Linux source
-  slice took 8.42 s. Deleting many files is 1.6 times slower than on virtiofs.
+- **Many small files and metadata.** Deleting small files runs at about 2,550 a second, 1.6 times
+  slower than on virtiofs. `rm -rf` of the Linux source slice took 8.42 s, against 5.18 s on
+  virtiofs. Links run at about 3,850 a second, unlinks at about 1,850 and
+  renames at about 2,620.
+- **Sequential reads.** Reads in 1 MiB blocks ran at 271 MiB/s, against 427 MiB/s on virtiofs.
 - **Small random writes in big files.** One at a time, 4 KiB writes ran at about 3,640 a
   second, 2 times slower than on virtiofs. Writes of 32 at a time ran at about 6,250 a second.
 - **Databases that sync often.** One sync of the PostgreSQL log took 2,760 µs. SQLite
   with the rollback journal made about 168 commits a second, against about
   477 with the WAL journal.
-- **Memory.** The workloads peaked at a few tens of MiB of the process's own memory; the table above has each one.
+- **Memory.** The process's own memory peaked between 10.3 MiB (metadata) and 89.9 MiB (PostgreSQL); the table above has each one.
 
 Two more are known, and were not measured here:
 
@@ -248,10 +250,16 @@ repository:
 bench/run image
 cargo build --release
 export FLOCON_BIN=$PWD/target/release/flocon
-bench/run durability --backends flocon,virtiofsd-auto,blk-raw
-bench/run bench --backends flocon,virtiofsd-auto,blk-raw --profile standard --repeat 5
-bench/run bench --backends host-flocon,host-native --profile standard --repeat 5
+bench/run bench --backends flocon,virtiofsd-auto --workloads packages,source-tree,fio,small-files --profile standard --repeat 5
+bench/run bench --backends flocon --workloads postgres,sqlite,appends,metadata,big-copy,truncate --profile standard --repeat 5
+bench/run bench --backends host-flocon,host-native --workloads packages,source-tree,fio,small-files,metadata,big-copy --profile standard --repeat 5
+bench/run durability --backends flocon
+bench/run os-test --backend flocon
 bench/run stack --layers 10,100,500,1000 --cpus 8 --memory 12g --pids-limit 100000
+bench/run stack --layers 10000 --repeat 1 --cpus 8 --memory 12g --pids-limit 100000
 ```
+
+The first two commands give the figures of [Flocon on its own](#flocon-on-its-own) and the virtiofs table; the third gives
+the host table.
 
 [VM tests and benchmarks](development/benchmarks.md) explains the workloads, and how to compare two sessions.

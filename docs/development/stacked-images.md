@@ -46,7 +46,7 @@ The same stacks were also built from plain directories, with no Flocon, to tell 
 | | |
 | --- | --- |
 | Date | 1 January 2027 |
-| Flocon | 0.2.0, release build of commit `355c6b1` (the head of `develop`), which is also the commit of the suite |
+| Flocon | 0.2.0, release build of commit `355c6b1` (the head of `develop` when it was measured), which is also the commit of the suite |
 | Machine | A DigitalOcean `c-8` virtual machine: Intel Xeon Platinum 8168 at 2.70 GHz, 8 vCPUs, 16 GiB |
 | System | Debian 13, Linux 6.12.122, ext4 on the virtual disk |
 | Container | 8 CPUs, 12 GiB of memory, at most 100,000 processes and threads |
@@ -107,7 +107,7 @@ after the mounts.
 | 10 | 33 MiB | 53 MiB | 20 MiB | 33 MiB |
 | 100 | 40 MiB | 248 MiB | 162 MiB | 41 MiB |
 | 500 | 74 MiB | 1.1 GiB | 805 MiB | 82 MiB |
-| 1,000 | 119 MiB | 2.1 GiB | 1.6 GiB | 138 MiB |
+| 1,000 | 119 MiB | 2.1 GiB | 1.5 GiB | 138 MiB |
 | 5,379 (stopped by memory) | 827 MiB | 11.3 GiB | 8.3 GiB | not run |
 
 That is about 2.1 MiB per image. Each process takes about 1.6 MiB of its own (proportional set size) and runs 8 threads:
