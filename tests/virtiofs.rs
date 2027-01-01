@@ -1291,3 +1291,89 @@ fn a_wrong_available_index_leaves_the_queue_idle_and_the_next_machine_is_served(
         "the server said {said} lines while a queue held a wrong index"
     );
 }
+
+/// A driver's available ring starts in the last bytes of the guest memory: its index is
+/// readable, and the entry of the first request is past the end. The library checks only
+/// the start of a ring, so it takes this queue as it is. Nothing can be taken from it, and
+/// the queue loop must not spin on it: its thread stays idle, the server says little, and
+/// the next machine is served. Before the fix the index said that a request was pending, so
+/// notifications stayed on and the loop went on, with a message for every try.
+#[test]
+fn an_available_ring_past_the_end_of_memory_leaves_the_queue_idle_and_the_next_machine_is_served() {
+    // The index is the last two bytes of the memory, and the first entry starts after them.
+    const AVAIL_PAST_END: u64 = GUEST_MEMORY - 4;
+    let scratch = scratch();
+    let image = image_in(scratch.path());
+    let socket = scratch.path().join("flocon.sock");
+    let mut serving = Serving(spawn(&image, &socket));
+    let stderr = serving.0.stderr.take().unwrap();
+    let lines =
+        std::thread::spawn(move || BufReader::new(stderr).lines().map_while(Result::ok).count());
+    wait_until_serving(&mut serving, &socket);
+    {
+        let memory = guest_memory(scratch.path());
+        // The driver has offered one request, whose entry cannot be read.
+        memory
+            .write_all_at(&1u16.to_le_bytes(), AVAIL_PAST_END + 2)
+            .unwrap();
+        let mut machine = Frontend::connect(&socket, 2).unwrap();
+        machine.set_owner().unwrap();
+        let features = machine.get_features().unwrap();
+        machine.set_features(features).unwrap();
+        machine
+            .set_protocol_features(VhostUserProtocolFeatures::MQ)
+            .unwrap();
+        let region = VhostUserMemoryRegionInfo {
+            guest_phys_addr: 0,
+            memory_size: GUEST_MEMORY,
+            userspace_addr: MAPPED_AT,
+            mmap_offset: 0,
+            mmap_handle: memory.as_raw_fd(),
+        };
+        machine.set_mem_table(&[region]).unwrap();
+        let config = VringConfigData {
+            queue_max_size: QUEUE_SIZE,
+            queue_size: QUEUE_SIZE,
+            flags: 0,
+            desc_table_addr: MAPPED_AT + DESC,
+            used_ring_addr: MAPPED_AT + USED,
+            avail_ring_addr: MAPPED_AT + AVAIL_PAST_END,
+            log_addr: None,
+        };
+        let kick = EventFd::new(EFD_NONBLOCK).unwrap();
+        let call = EventFd::new(EFD_NONBLOCK).unwrap();
+        machine.set_vring_num(QUEUE, QUEUE_SIZE).unwrap();
+        machine.set_vring_base(QUEUE, 0).unwrap();
+        machine.set_vring_addr(QUEUE, &config).unwrap();
+        machine.set_vring_call(QUEUE, &call).unwrap();
+        machine.set_vring_kick(QUEUE, &kick).unwrap();
+        machine.set_vring_enable(QUEUE, true).unwrap();
+        kick.write(1).unwrap();
+        wait_until_kick_is_read(&kick);
+    }
+    // The machine has left. The next one is served, and its request is answered.
+    drop(assert_serves(&socket));
+    let memory = guest_memory(scratch.path());
+    put_request(&memory);
+    let mut machine = Frontend::connect(&socket, 2).unwrap();
+    let kick = EventFd::new(EFD_NONBLOCK).unwrap();
+    let call = EventFd::new(EFD_NONBLOCK).unwrap();
+    start_queue(&mut machine, &memory, &kick, &call);
+    machine.set_vring_enable(QUEUE, true).unwrap();
+    kick.write(1).unwrap();
+    let start = Instant::now();
+    while answered(&memory) == 0 {
+        assert!(
+            start.elapsed() < PATIENCE,
+            "the next machine's request was not answered"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(machine);
+    stop(&mut serving);
+    let said = lines.join().unwrap();
+    assert!(
+        said <= 20,
+        "the server said {said} lines while a queue held an available ring past the end of memory"
+    );
+}
