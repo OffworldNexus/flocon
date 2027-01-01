@@ -1031,3 +1031,28 @@ fn check_refuses_an_image_of_another_format_and_leaves_it() {
     assert!(message.contains("flocon upgrade"), "{message}");
     assert_eq!(bytes(&image.path), before);
 }
+
+/// An image in rollback-journal mode is one that `mount` refuses, so `upgrade` must
+/// refuse it too, also when it is already in the current format: it must not say the
+/// image is ready. The image is left as it was.
+#[test]
+fn an_image_outside_wal_mode_is_refused_and_not_reported_ready() {
+    let image = populated();
+    let mode: String = rusqlite::Connection::open(&image.path)
+        .unwrap()
+        .query_row("pragma journal_mode = delete", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+    let before = bytes(&image.path);
+    assert!(Store::open(&image.path, Options::default()).is_err());
+    let cases: [&[Step]; 2] = [&[], &[probe as Step]];
+    for steps in cases {
+        let Err(Error::Image(message)) = store::upgrade(&image.path, steps) else {
+            panic!("the upgrade reported an image that the mount refuses as ready")
+        };
+        assert!(message.contains("not in WAL mode"), "{message}");
+        assert_eq!(format_on_disk(&image.path), 5);
+        assert!(!table_exists(&image.path, "upgraded"));
+        assert_eq!(bytes(&image.path), before);
+    }
+}

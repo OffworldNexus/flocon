@@ -476,6 +476,9 @@ pub fn upgrade(path: &Path, steps: &[Step]) -> Result<Upgrade> {
         return Err(Error::Image(mismatch(path, found, wanted)));
     }
     check_triggers(path, &conn)?;
+    // Before anything else is accepted or changed: an image the mount refuses must not
+    // be reported as ready, even when it is already in the current format.
+    super::require_wal(path, &conn)?;
     accept(&conn)?;
     if found == wanted {
         return Ok(Upgrade {

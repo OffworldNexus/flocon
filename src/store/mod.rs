@@ -427,6 +427,34 @@ fn resolve(path: &Path) -> Result<PathBuf> {
     path.canonicalize().map_err(|e| cannot_open(path, e))
 }
 
+/// The path as one word for a shell: in single quotes, where a quote of its own is
+/// closed, escaped and opened again.
+fn shell_quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"))
+}
+
+/// Refuses an image that is not in WAL mode. `fsync` flushes only the log, so what
+/// it confirms is durable only in WAL mode. In rollback mode SQLite makes a commit
+/// durable itself, but at `synchronous = normal` it does not sync the directory after
+/// it removes the journal: after a power cut the journal can come back and roll back
+/// a commit that `fsync` confirmed. A writer also waits for every reader of such an
+/// image. Images outside `mkfs`, such as a copy made by `vacuum into`, can be in
+/// rollback mode; the docs say how to make one a log image. `upgrade` refuses them
+/// too, so that it never says an image is ready when the mount would refuse it.
+fn require_wal(path: &Path, conn: &Connection) -> Result<()> {
+    let mode: String = conn.query_row("pragma journal_mode", [], |r| r.get(0))?;
+    if mode != "wal" {
+        return Err(Error::Image(format!(
+            "{} is not in WAL mode (its journal_mode is {mode}). Flocon opens only images in WAL mode: `flocon mkfs` \
+             makes them, but a copy made by `vacuum into`, or by any other SQLite tool, may not be. Run \
+             `sqlite3 {} 'pragma journal_mode = wal'`, then try again: docs/durability.md says how.",
+            path.display(),
+            shell_quote(path)
+        )));
+    }
+    Ok(())
+}
+
 impl Store {
     /// Opens an image, for this process only.
     pub fn open(path: &Path, options: Options) -> Result<Arc<Store>> {
@@ -443,6 +471,7 @@ impl Store {
         let cache = options.cache_mib.max(4) * 1024;
         let readers = options.readers.max(1);
         let mut conn = schema::open(path, cache / 2, format)?;
+        require_wal(path, &conn)?;
         let wal_pages = Arc::new(AtomicI32::new(0));
         let counter = wal_pages.clone();
         conn.wal_hook(Some(move |_: &mut rusqlite::hooks::Wal, pages| {

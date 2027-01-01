@@ -192,6 +192,9 @@ an empty `-wal` file and a `-shm` file, write-protected ones if the image is wri
 writable again, do the same for these two files. `mount` and `virtiofs` refuse to start while one of them is
 write-protected, and name it.
 
+`check` also passes an image that is in rollback-journal mode, which `mount`, `virtiofs` and `upgrade` refuse: see
+[backups](durability.md#backups).
+
 The image must not be mounted or served: `check` refuses an image that is in use. An image of another format is refused, and
 `check` changes nothing in it: see [upgrade](#upgrade). It prints one line per problem on
 standard output. With no problem, it prints nothing and exits with `0`. If it finds problems, it exits with `1`, and
@@ -212,13 +215,16 @@ flocon upgrade <IMAGE>
 
 Brings an image to the current format. It is the only command that changes the format of an existing image: `mount`, `virtiofs` and
 `check` refuse an image of another format, and change nothing in it, so that an image never changes under a version that
-may still need it. The image must not be mounted or served: `upgrade` refuses an image in use, as `check` does.
+may still need it. The image must not be mounted or served: `upgrade` refuses an image in use, as `check` does. It refuses an
+image in rollback-journal mode too, as `mount` does, before it reports anything: the message gives the `sqlite3` command
+that makes it a log image, and [backups](durability.md#backups) says why. So an image that `upgrade` reports as ready is one
+that `mount` accepts.
 
 What it does depends on the format of the image:
 
 - **Format 5, the current one:** the command says that the image is already in format 5, and changes no format. No change
   of format exists yet, so no image is upgraded by this version. If a crash left a log beside the image, the command folds
-  it into the image when it closes the image, as `mount` does.
+  it into the image when it closes the image, as `mount` does; apart from that fold, it changes no file or attribute.
 - **Format 4 or earlier:** refused. This version does not upgrade such an image: use the version that made it.
 - **A later format:** refused. The image is for a newer version of Flocon.
 

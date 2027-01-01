@@ -38,9 +38,9 @@
   and is refused too.
 - **`flocon upgrade IMAGE`:** brings an image of format 5 or later to the current format, in one transaction, and says
   what it did. No change of format exists yet, so an image of format 5 is already current: the command says so, and folds a
-  leftover log into the image, as `mount` does, and changes no other file or attribute.
-  Mount, `virtiofs` and `check` refuse an image of another format, and change nothing in it. See
-  [upgrade](docs/reference.md#upgrade).
+  leftover log into the image, as `mount` does, and changes no other file or attribute. It refuses an image in
+  rollback-journal mode, as `mount` does, so that a ready image is one that `mount` accepts. Mount, `virtiofs` and `check`
+  refuse an image of another format, and change nothing in it. See [upgrade](docs/reference.md#upgrade).
 - **Logging:** messages go to standard error in a terminal, to the journal (or to syslog where there is no journal) with
   their priority under systemd and with `--daemonize`, and to the file of the global `--log-file PATH` option in any
   mode. `flocon mount --daemonize` now refuses to start when there is no journal and no syslog, unless `--log-file` is given:
@@ -54,6 +54,15 @@
   the journal. See [services](docs/service.md).
 - **Readiness:** `flocon mount` and `flocon virtiofs` tell systemd when they are ready, through `NOTIFY_SOCKET`, once the
   filesystem is mounted or the socket listens. They send nothing when the start fails.
+- **Performance figures:** the speed picture, the [performance](docs/performance.md) page and the
+  [stacked images](docs/development/stacked-images.md) page are measured again on this version, in one session on one
+  machine, with the commit of each figure on its page. These are early benchmarks: take them with a grain of salt.
+- **Backups made with `vacuum into` need one more command:** that copy is in rollback-journal mode, and Flocon refuses to open an
+  image in that mode. There a commit that `fsync` confirmed can be rolled back after a power cut: at `synchronous = normal`
+  SQLite does not sync the directory when it removes the journal. Run `sqlite3 COPY 'pragma journal_mode = wal'` on the copy
+  before mounting it, as the [backups](docs/durability.md#backups) section says. A copy made with the 0.2.0 instructions is image
+  format 2, which this version does not read: 0.2.0 reads it, and you run the command with 0.2.0 before mounting it there. Any
+  other image in rollback mode, such as one another SQLite tool wrote, is refused the same way.
 
 ## 0.2.0 (2026-12-28)
 
