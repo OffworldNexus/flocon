@@ -48,6 +48,9 @@
   the journal. See [services](docs/service.md).
 - **Readiness:** `flocon mount` and `flocon virtiofs` tell systemd when they are ready, through `NOTIFY_SOCKET`, once the
   filesystem is mounted or the socket listens. They send nothing when the start fails.
+- **Performance figures:** the speed picture, the [performance](docs/performance.md) page and the
+  [stacked images](docs/development/stacked-images.md) page are measured again on this version, in one session on one
+  machine, with the commit of each figure on its page. These are early benchmarks: take them with a grain of salt.
 
 ## 0.2.0 (2026-12-28)
 

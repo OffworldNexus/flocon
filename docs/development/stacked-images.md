@@ -7,24 +7,25 @@ baseline any design has to beat.
 
 !!! warning "Early figures"
 
-    One run on one machine. Take them with a grain of salt: read the orders of magnitude, not the digits.
+    One machine, a few repeats. Take them with a grain of salt: read the orders of magnitude, not the digits.
 
 ## In short
 
--   A stack of 10 images is usable in under 0.1 s, one of 1,000 in 8 s, and one of 10,000 in 106 s. Most of that time
-    goes into mounting the images one after the other.
--   The first lookup of a name gets slower as the stack gets deeper: 0.18 ms on average with 10 images, 31 ms with
-    1,000, 358 ms with 10,000.
--   Every image has its own Flocon process. With 10,000 images the stack takes about 18 GiB of memory.
--   Changing one byte of a 1 GiB file copies the whole GiB.
+-   A stack of 10 images is usable in 0.10 s, one of 100 in 0.98 s, and one of 1,000 in 9.9 s. Most of that time goes into
+    mounting the images one after the other.
+-   The first lookup of a name gets slower as the stack gets deeper: 0.20 ms on average with 10 images, 30 ms with
+    1,000, and 190 ms with 5,379.
+-   Every image has its own Flocon process. With 1,000 images the stack takes about 2.1 GiB of memory.
+-   Mounting stopped at 5,379 images, when the memory of the container reached 90% of its limit. So a stack of 10,000 did
+    not mount here: that is the limit of this machine.
+-   Changing one byte of a 1 GiB file copies the whole GiB: the first write took 3.2 s.
 -   Overlayfs has no clone of its own. The one measured here is a copy of the writable layer: for 32.7 MiB of changes,
-    it took 122 ms and as much disk again. A way that copies nothing is described below, and was not measured.
+    it took 114 ms and as much disk again. A way that copies nothing is described below, and was not measured.
 
 ## What was measured
 
 Each image stands for a package. It holds a number of small files of its own (20 files of 3,000 bytes, both as
 medians), two files in `usr/bin`, which every image adds to, and one library whose name comes back every 64 images.
-10,000 images hold 326,000 files and 3.4 GiB of data, and take 4.1 GiB of disk.
 
 Each image is mounted by its own Flocon process. The mounts are stacked read-only with overlayfs. One overlay takes 500
 layers at most, so a bigger stack is cut into overlays of 500, under one more overlay: two levels.
@@ -32,23 +33,23 @@ layers at most, so a bigger stack is cut into overlays of 500, under one more ov
 Before each mount, the page cache of the image files is dropped, and every Flocon process is new: neither the data nor
 the names are cached in the stack.
 
-Up to 1,000 images each stack was measured three times, and the times of the image stacks are medians. For plain
+Stacks of 10 to 1,000 images were measured three times, and the times of the image stacks are medians. For plain
 directories, usable, `readdir`, the first `stat` and the first read come from the first repeat only, since later ones
-find more cached. The Flocon processes and the memory before the mounts also come from the first repeat. 10,000 images
-were measured once. 500, the limit of one overlay, is measured too.
+find more cached. The Flocon processes and the memory before the mounts also come from the first repeat. 500, the limit
+of one overlay, is measured too.
+
+A stack of 10,000 images was run once, on its own. Mounting stopped at 5,379 images, when the memory of the container
+reached 90% of its 12 GiB limit: that is the limit of this machine, and its figures are shown as the last row of each table.
 
 The same stacks were also built from plain directories, with no Flocon, to tell what overlayfs costs by itself.
 
 | | |
 | --- | --- |
-| Date | 29 December 2026 |
-| Flocon | 0.2.0, release build of commit `df77f67`, which is also the commit of the suite |
-| Machine | A DigitalOcean `c-16` virtual machine, rented for this run: Intel Xeon Platinum 8168, 16 vCPUs, 32 GiB |
-| System | Debian, Linux 6.12.122, ext4 on the virtual disk |
-| Container | 8 CPUs, 28 GiB of memory, at most 200,000 processes and threads |
-
-The way Flocon stores writes may change
-([issue #125](https://forge.offworld.nexus/OffworldNexus/flocon/issues/125)), so the figures hold for this commit.
+| Date | 1 January 2027 |
+| Flocon | 0.2.0, release build of commit `355c6b1` (the head of `develop` when it was measured), which is also the commit of the suite |
+| Machine | A DigitalOcean `c-8` virtual machine: Intel Xeon Platinum 8168 at 2.70 GHz, 8 vCPUs, 16 GiB |
+| System | Debian 13, Linux 6.12.122, ext4 on the virtual disk |
+| Container | 8 CPUs, 12 GiB of memory, at most 100,000 processes and threads |
 
 ## Getting a stack ready
 
@@ -57,13 +58,14 @@ The way Flocon stores writes may change
 
 | Images | Overlay levels | Mount the images | Mount the stack | First access | Usable | `readdir` of `usr/bin` |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 10 | 1 | 73 ms | 2.5 ms | 8.9 ms | **84 ms** | 2.0 ms |
-| 100 | 1 | 0.75 s | 25 ms | 79 ms | **0.85 s** | 23 ms |
-| 500 | 1 | 4.1 s | 0.13 s | 0.38 s | **4.6 s** | 0.11 s |
-| 1,000 | 2 | 7.3 s | 0.25 s | 0.75 s | **8.3 s** | 0.22 s |
-| 10,000 | 2 | 95 s | 2.7 s | 8.1 s | **106 s** | 2.3 s |
+| 10 | 1 | 92 ms | 2.2 ms | 8.9 ms | **102 ms** | 1.9 ms |
+| 100 | 1 | 0.88 s | 24 ms | 76 ms | **0.98 s** | 21 ms |
+| 500 | 1 | 4.3 s | 0.12 s | 0.37 s | **4.8 s** | 0.11 s |
+| 1,000 | 2 | 9.0 s | 0.23 s | 0.73 s | **9.9 s** | 0.21 s |
+| 5,379 (stopped by memory) | 2 | 50 s | 1.3 s | 4.1 s | **55 s** | 1.6 s |
 
-Taking the stack down is quick (32 ms at most). Unmounting the images takes 24 ms for 10 of them and 208 s for 10,000.
+Taking the stack down is quick (14 ms at most). Unmounting the images takes 27 ms for 10 of them, 4.4 s for 1,000 and
+68 s for 5,379.
 
 ## Looking up and reading files
 
@@ -71,24 +73,24 @@ Times per file, over up to 200 names of `usr/bin` picked at random. The second t
 
 | Images | First `stat` | Second `stat` | First read | Second read |
 | ---: | ---: | ---: | ---: | ---: |
-| 10 | 0.18 ms | 4 µs | 0.71 ms | 85 µs |
-| 100 | 2.4 ms | 10 µs | 0.93 ms | 105 µs |
-| 500 | 15 ms | 31 µs | 1.3 ms | 138 µs |
-| 1,000 | 31 ms | 58 µs | 1.2 ms | 184 µs |
-| 10,000 | 358 ms | 818 µs | 4.4 ms | 995 µs |
+| 10 | 0.20 ms | 4.2 µs | 0.62 ms | 76 µs |
+| 100 | 2.4 ms | 10 µs | 0.84 ms | 101 µs |
+| 500 | 15 ms | 31 µs | 1.1 ms | 133 µs |
+| 1,000 | 30 ms | 58 µs | 1.2 ms | 175 µs |
+| 5,379 | 190 ms | 429 µs | 3.5 ms | 566 µs |
 
 Overlayfs looks for a name in one layer after the other, so the first `stat` depends on how deep the file is. These are
 averages over random depths. The second `stat` also gets slower with depth. We have not checked why.
 
 With plain directories as layers, and no Flocon:
 
-| Layers | Usable | `readdir` | First `stat` | Second `stat` | First read | Second read |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 10 | 1.5 ms | 0.08 ms | 17 µs | 3.0 µs | 0.36 ms | 20 µs |
-| 100 | 3.0 ms | 0.48 ms | 70 µs | 3.5 µs | 0.41 ms | 24 µs |
-| 500 | 8.7 ms | 2.7 ms | 0.30 ms | 3.7 µs | 0.48 ms | 24 µs |
-| 1,000 | 15 ms | 5.7 ms | 0.58 ms | 4.3 µs | 0.43 ms | 27 µs |
-| 10,000 | 170 ms | 70 ms | 11 ms | 4.9 µs | 1.1 ms | 27 µs |
+| Layers | Levels | Usable | `readdir` | First `stat` | Second `stat` | First read | Second read |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 | 1 | 1.2 ms | 0.07 ms | 17 µs | 3.0 µs | 330 µs | 20 µs |
+| 100 | 1 | 2.6 ms | 0.53 ms | 68 µs | 3.3 µs | 400 µs | 23 µs |
+| 500 | 1 | 8.8 ms | 2.5 ms | 300 µs | 3.7 µs | 410 µs | 25 µs |
+| 1,000 | 2 | 15 ms | 6.0 ms | 590 µs | 4.1 µs | 400 µs | 27 µs |
+| 10,000 | 2 | 165 ms | 68 ms | 10.8 ms | 4.9 µs | 395 µs | 26 µs |
 
 The two comparisons are not on equal terms. The disk's file system still has the names of the directories in memory,
 while a stack of images starts with none. Do not read the gap as the cost of Flocon alone.
@@ -100,28 +102,28 @@ The memory of the Flocon processes is mostly inside that total, so do not add th
 it is their proportional set size, which also counts pages of files such as the program itself, and it was read right
 after the mounts.
 
-| Images | Before the mounts | With the stack, after use | Flocon processes | Directories instead, after use |
+| Images | Before the mounts | With the stack, after use | Flocon processes (proportional set size) | Directories instead, after use |
 | ---: | ---: | ---: | ---: | ---: |
-| 10 | 35 MiB | 53 MiB | 18 MiB | 35 MiB |
-| 100 | 42 MiB | 221 MiB | 134 MiB | 44 MiB |
-| 500 | 76 MiB | 944 MiB | 652 MiB | 84 MiB |
-| 1,000 | 122 MiB | 1.8 GiB | 1.3 GiB | 140 MiB |
-| 10,000 | 846 MiB | 17.7 GiB | 12.7 GiB | 1.0 GiB |
+| 10 | 33 MiB | 53 MiB | 20 MiB | 33 MiB |
+| 100 | 40 MiB | 248 MiB | 162 MiB | 41 MiB |
+| 500 | 74 MiB | 1.1 GiB | 805 MiB | 82 MiB |
+| 1,000 | 119 MiB | 2.1 GiB | 1.5 GiB | 138 MiB |
+| 5,379 (stopped by memory) | 827 MiB | 11.3 GiB | 8.3 GiB | not run |
 
-That is about 1.7 MiB per image. Each process takes about 1.3 MiB of its own (proportional set size) and runs 8 threads:
-80,000 threads for 10,000 images. A container with a low limit on threads stops long before it runs out of memory.
+That is about 2.1 MiB per image. Each process takes about 1.6 MiB of its own (proportional set size) and runs 8 threads:
+43,032 threads for 5,379 images. A container with a low limit on threads stops long before it runs out of memory.
 
 ## The writable layer
 
 A new writable layer is an empty directory and a mount. Nothing is copied. Each figure is a single measurement.
 
-| Images | Create and mount | Unmount |
-| ---: | ---: | ---: |
-| 10 | 2.0 ms | 5.8 ms |
-| 100 | 19 ms | 20 ms |
-| 500 | 85 ms | 80 ms |
-| 1,000 | 0.9 ms | 119 ms |
-| 10,000 | 6.5 ms | 8.9 ms |
+| Images | Overlay levels | Create and mount | Unmount |
+| ---: | ---: | ---: | ---: |
+| 10 | 1 | 1.8 ms | 4.6 ms |
+| 100 | 1 | 15 ms | 8.0 ms |
+| 500 | 1 | 76 ms | 27 ms |
+| 1,000 | 2 | 0.96 ms | 44 ms |
+| 5,379 | 2 | 3.1 ms | 3.2 ms |
 
 Above 500 images, the lower overlays are already mounted and only the top one is new. That is why the time drops.
 
@@ -130,14 +132,14 @@ cloned and deleted. Overlayfs copies a file to the writable layer on its first c
 
 | Step | Time | Disk |
 | --- | ---: | ---: |
-| First `stat` of the 1,000 files | 30 s | |
-| Change one byte in each: 1,000 copy-ups | 3.8 s | +32.7 MiB |
-| Clone: copy the writable layer (`cp -a --reflink=never`) | 122 ms | +32.7 MiB |
-| Mount the stack with the clone, lower overlays already mounted | 0.9 ms | |
+| First `stat` of the 1,000 files | 29.5 s | |
+| Change one byte in each: 1,000 copy-ups | 2.8 s | +32.7 MiB |
+| Clone: copy the writable layer (`cp -a --reflink=never`) | 114 ms | +32.7 MiB |
+| Mount the clone, lower overlays already mounted | 0.8 ms | |
 | Delete the clone at once: rename it aside | 0.05 ms | |
 | Then remove it (`rm -rf`) | 23 ms | -32.7 MiB |
-| Or delete the writable layer in place (`rm -rf`) | 24 ms | -32.7 MiB |
-| Unmount the writable layer | 48 ms | |
+| Or delete the writable layer in place (`rm -rf`) | 25 ms | -32.7 MiB |
+| Unmount the writable layer | 22 ms | |
 
 ## Large files
 
@@ -146,12 +148,12 @@ each file, twice.
 
 | File | First write | Disk added | Second write |
 | ---: | ---: | ---: | ---: |
-| 1 MiB | 45 ms | 1 MiB | 0.05 ms |
-| 16 MiB | 73 ms | 16 MiB | 0.05 ms |
-| 256 MiB | 0.73 s | 256 MiB | 0.05 ms |
-| 1 GiB | 3.1 s | 1 GiB | 0.05 ms |
+| 1 MiB | 5.4 ms | 1 MiB | 0.05 ms |
+| 16 MiB | 38 ms | 16 MiB | 0.04 ms |
+| 256 MiB | 0.50 s | 256 MiB | 0.04 ms |
+| 1 GiB | 3.2 s | 1 GiB | 0.05 ms |
 
-With the `metacopy=on` option, a `chmod` of the 1 GiB file took 0.4 ms and copied no data. The first write after it
+With the `metacopy=on` option, a `chmod` of the 1 GiB file took 0.2 ms and copied no data. The first write after it
 still took 2.7 s and copied the whole GiB: the option delays the copy, it does not avoid it.
 
 ## What overlayfs cannot do
@@ -184,12 +186,13 @@ it.
 
 ## What these figures do not show
 
--   This is one virtual machine with a virtual disk. 10,000 images were run once.
+-   This is one virtual machine with a virtual disk. A stack of 10,000 images was run once, and stopped at 5,379 by the
+    memory of the container.
 -   The images are made up. Real packages differ in number and size of files.
 -   The images were mounted one at a time. Mounting several at once was not tried.
 -   "Cold" is not a reboot: the disk's file system still knows where the image files are.
 -   Some of the 1,000 files looked up before the copy-ups were already cached. The earlier steps had looked up 200 of
-    the 2,000 names, so we expect about 100.
+    the names, so some of the lookups were cached already.
 -   The changes, the clone and the deletions come from one of the three repeats.
 -   The large files were read from a warm cache, as their image had just been written, and had a single layer under the
     writable one, not a deep stack.
@@ -203,8 +206,9 @@ it.
 [The benchmark suite](benchmarks.md#stacked-images) describes the command. This page comes from `bench/run image`, then:
 
 ```bash
-bin/heavy bash -c 'cargo build --release && FLOCON_BIN=$CARGO_TARGET_DIR/release/flocon bench/run stack --layers 10,100,1000,10000 --cpus 8 --memory 28g --pids-limit 200000 --out bench/results/stack'
+bin/heavy bash -c 'cargo build --release && FLOCON_BIN=$CARGO_TARGET_DIR/release/flocon bench/run stack --layers 10,100,500,1000 --cpus 8 --memory 12g --pids-limit 100000 --out bench/results/stack'
+bin/heavy bash -c 'cargo build --release && FLOCON_BIN=$CARGO_TARGET_DIR/release/flocon bench/run stack --layers 10000 --repeat 1 --cpus 8 --memory 12g --pids-limit 100000 --out bench/results/stack-10000'
 ```
 
-Use a machine with that much memory free. `--memory 28g` only limits the container: it does not protect a host that has
-less to give.
+The container needs the memory it asks for. On a machine with less memory, the 10,000 run stops earlier: the suite
+records the number of images it reached and the reason, which is a measured limit, not a failure.
