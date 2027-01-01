@@ -157,6 +157,7 @@ version. To compare 9p closely with the others, use `--kernel generic`.
 | `big-copy`    | One large file, copied with and without `copy_file_range`                            | SHA-256 of source and copies                           |
 | `appends`     | 4 KiB appended to one file, then 4 KiB with an `fdatasync` after each                | SHA-256 of both files after a cold read                |
 | `metadata`    | Create, stat, list, rename, link, unlink                                             | Modes, names, link counts                              |
+| `truncate`    | 4 KiB appended to one file, one block each, then cut in half and deleted             | Size, SHA-256 of what is kept                          |
 
 **A run that fails a check has no number.** It is listed at the top of the
 report, and the command exits with 1. `--sabotage` corrupts a file in

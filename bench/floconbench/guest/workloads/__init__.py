@@ -16,6 +16,7 @@ from . import (
     smallfiles,
     sourcetree,
     sqlite,
+    truncate,
 )  # fmt: skip
 
 WORKLOADS: dict[str, Callable[[Context], None]] = {
@@ -28,5 +29,6 @@ WORKLOADS: dict[str, Callable[[Context], None]] = {
     "big-copy": bigcopy.run,
     "appends": appends.run,
     "metadata": metadata.run,
+    "truncate": truncate.run,
     "fsync-probe": fsyncprobe.run,
 }

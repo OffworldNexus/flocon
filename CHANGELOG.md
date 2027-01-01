@@ -15,6 +15,10 @@
   stores, so it is not refused on a disk that cannot cut a block. A write over zeros, or past the blocks, is stored as before.
 - **Appends search no block:** a write at or past the end of the file adds its blocks without searching the block table.
   A read searches one block, the last that starts at or before the byte: no block overlaps another, so none is hidden.
+- **Writes planned before they change anything:** a write that changes blocks is planned under the writer's lock first, and
+  the room it needs is reserved before any row changes. A write the disk cannot hold is refused before it changes anything.
+  A truncation plans every block past its new size at once, and the benchmark's truncate workload measures that cost.
+  Speed and memory showed no regression beyond the benchmark's noise. See [how a write is planned](docs/how-it-works.md#planning-a-write).
 - **Negative allocation refused:** a file whose `allocated` is negative is damage: a write, hole or truncation of it is
   refused before it is made, even when it would make the count positive, and the store stops. Names, reads, and the
   erasure still work, so a damaged file can be removed.
