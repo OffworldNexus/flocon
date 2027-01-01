@@ -118,24 +118,33 @@ copies while no Flocon process uses the image (see [backups](durability.md#backu
 
 ### A failed sync of the image kept its log
 
-The message is `IMAGE is not opened: a failed sync of the image kept its log as IMAGE-wal.failed. ...`. `mount`, `virtiofs`
-and `check` all refuse the image this way.
+The message is `IMAGE is not opened: a failed sync of the image kept its log as IMAGE-wal.failed. ...`, or, when a copy of
+the log was interrupted, `IMAGE is not opened: a copy of its log was interrupted ... IMAGE-wal.failed.partial ...`. `mount`,
+`virtiofs` and `check` all refuse the image this way, and `umount` fails while the kept name exists, even when the `-wal` has
+gone. Each message names the file to recover from.
 
 A sync of the image failed while Flocon was running, after the log was copied into the image. The messages of that run say
-so: `the log ... is kept as IMAGE-wal.failed`, or an error from the disk. The image alone may lack confirmed changes, and the
-changes are in the kept log. Do not open the image with Flocon or with another program, and do not remove `IMAGE-wal.failed`
-or the `-wal` beside the image: the refusal goes away only when the log has been recovered, and the kept name stays as the
-copy of it. To recover:
+so: `the log ... is kept as IMAGE-wal.failed`, `cannot keep the log ...`, or an error from the disk. The image alone may lack
+confirmed changes, and the changes are in the log. Do not open the image with Flocon or with another program, and do not
+remove `IMAGE-wal.failed`, `IMAGE-wal.failed.partial` or the `-wal` beside the image: the refusal goes away only when the log
+has been recovered. To recover:
 
-1. Close every other program that reads the image. Leave the image, `IMAGE-wal.failed` and the `-wal` as they are.
-2. Copy the image and the kept log as a pair, to new names: `cp IMAGE new-a` and `cp IMAGE-wal.failed new-a-wal`. If the
-   `-wal` is still there, it is the same file as the kept name, so either copies the log.
-3. Free the room on the host, or repair the disk, as the messages of the failed run say. Then start Flocon on the copy, with
-   nothing else attached, and stop it cleanly: `flocon mount --daemonize new-a MOUNT_POINT`, then `flocon umount MOUNT_POINT`.
-   The stop folds the log into the copy, and the copy is then the image.
-4. Run `flocon check new-a`, and read the files you need back from the mounted copy. A clean check does not prove that the
-   data is there.
-5. Keep the copy and the originals until the files have been read back. Then, if you no longer need the originals, remove
+1. Close every other program that reads the image. Leave the image and all its `-wal` files as they are.
+2. Find the log, and copy it with the image as a pair. The log is `IMAGE-wal.failed` if it exists. Otherwise it is `IMAGE-wal`,
+   if that exists. `IMAGE-wal.failed.partial` is an incomplete copy, and is never the log. If neither name exists, no whole
+   copy of the log is kept, and the confirmed changes after the image's last complete copy are lost. Then the image alone is
+   all there is to recover. Copy the image and the log to new names, with the log named `-wal` after the new name:
+   `cp IMAGE new-a` and `cp IMAGE-wal.failed new-a-wal`, or `cp IMAGE-wal new-a-wal`. The copy's log must be called
+   `new-a-wal`, not `new-a-wal.failed`: that name is refused as a log.
+3. Free the room on the host, or repair the disk, as the messages of the failed run say. Then mount the copy with nothing
+   else attached: `flocon mount --daemonize new-a MOUNT_POINT`. Read the files you need back from `MOUNT_POINT`: that is the
+   real test of the data. Then run `flocon umount MOUNT_POINT`, which folds the log into the copy. Do not unmount before
+   the files have been read back: the copy is complete only after the stop.
+4. Run `flocon check new-a`. A clean check does not prove that the data is there: step 3 does.
+5. Before you put the recovered copy under the image's name, or make a new image there, move the original image away with its
+   `-wal`, `-shm`, `-wal.failed` and `-wal.failed.partial` files, if they exist. The kept name belongs only to the image that was
+   there at the failure: a new image with it is refused, and the old log must not be replayed over it.
+6. Keep the copy and the originals until the files have been read back. Then, if you no longer need the originals, remove
    them as any backup you no longer need is removed: see [backups](durability.md#backups) for the hard links to leave alone.
 
 Why this is refused rather than started: see [after a failed flush](durability.md#after-a-failed-flush).
@@ -181,8 +190,8 @@ are swapped. It is left as it is. Give a path where there is nothing, such as `/
 
 The Flocon process that served this mount was killed, or crashed. Every program that uses the mount point gets this
 error. If the messages of the mount, or the system log, show a failed flush before the process died, stop here: copy the image and
-its `-wal` as a pair, and recover from the copy, as [after a failed flush](durability.md#after-a-failed-flush)
-says. Otherwise remove the dead mount, then mount again:
+its log as a pair, and recover from the copy, as [after a failed flush](durability.md#after-a-failed-flush) says. The log is
+`IMAGE-wal.failed` if that file exists, and the `-wal` beside the image otherwise. Otherwise remove the dead mount, then mount again:
 
 ```bash
 fusermount3 -u MOUNT_POINT
@@ -206,9 +215,9 @@ see [after a failed flush](durability.md#after-a-failed-flush).
 If another program fills the disk past those 64 MiB, Flocon may stop, and prints `the filesystem stops after an error on
 IMAGE: ...` (with `--daemonize`, it is in the system log, as an error). From then on every operation, reads and deletions included, fails with
 `No space left on device`. Free space on the host. If Flocon stopped, that was a failed flush: stop here, and do not restart it on
-the original. Copy the image and its `-wal` as a pair to a healthy disk, and recover from the copy, as
-[after a failed flush](durability.md#after-a-failed-flush) says. Only if Flocon did not
-stop is there nothing to restart: the refused writes can be made again.
+the original. Copy the image and its log as a pair to a healthy disk, and recover from the copy, as
+[after a failed flush](durability.md#after-a-failed-flush) says. The log is `IMAGE-wal.failed` if that file exists, and the
+`-wal` beside the image otherwise. Only if Flocon did not stop is there nothing to restart: the refused writes can be made again.
 
 ### `Input/output error`
 
@@ -217,9 +226,9 @@ a damaged image or a failing disk. From then on every operation gets this error.
 state, but after a failed flush that is not settled: see [after a failed flush](durability.md#after-a-failed-flush).
 If the disk of the host was full, the error is [`No space left on device`](#no-space-left-on-device) instead.
 
-1. Copy the image to a healthy disk, together with its `-wal` file as a pair if there is one, and keep the originals. Do it
-   first: a failed flush can leave the only copy of confirmed data in that log. See
-   [after a failed flush](durability.md#after-a-failed-flush).
+1. Copy the image to a healthy disk, together with its log as a pair, and keep the originals. The log is `IMAGE-wal.failed` if
+   that file exists, and the `-wal` beside the image otherwise. Do it first: a failed flush can leave the only copy of
+   confirmed data in that log. See [after a failed flush](durability.md#after-a-failed-flush).
 2. Close every other program that uses the image, then unmount with `fusermount3 -u MOUNT_POINT`, or stop `flocon virtiofs`.
 3. Look at the health of the disk of the host.
 4. Recover from the copy, not from the original, and [check the copy](#check-reports-problems). `check` writes nothing to an
@@ -251,8 +260,9 @@ the image.
 
 The Flocon process that served the image was killed, or crashed, so its mount is dead. `flocon umount` does not remove it:
 do that with `fusermount3 -u MOUNT_POINT`. If the messages of the mount, or the system log, show a failed flush before the process
-died, stop here: copy the image and its `-wal` as a pair, and recover from the copy, as
-[after a failed flush](durability.md#after-a-failed-flush) says. Otherwise, if `IMAGE-wal`
+died, stop here: copy the image and its log as a pair, and recover from the copy, as
+[after a failed flush](durability.md#after-a-failed-flush) says. The log is `IMAGE-wal.failed` if that file exists, and the
+`-wal` beside the image otherwise. Otherwise, if `IMAGE-wal`
 exists, mount the image again and run `flocon umount`: that folds the log into the image.
 
 ### `MOUNT_POINT is also mounted at OTHER`
@@ -284,7 +294,8 @@ It can also fail with `database: database disk image is malformed`, which means 
 image. `mount` may then fail with the same message.
 
 Flocon has no command that repairs an image. Stop Flocon first, and keep the original untouched: `check` writes nothing
-to it, but `mount` does. Copy the image and its `-wal` file, if there is one, together to a healthy disk, and run
+to it, but `mount` does. Copy the image and its log together to a healthy disk, the log being `IMAGE-wal.failed` if that file
+exists, the `-wal` beside the image if there is one, and run
 `check` or recover files only on that copy. Then restore a [backup](durability.md#backups), or copy the files that can
 still be read from the mounted copy to a new image.
 

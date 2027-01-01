@@ -293,8 +293,9 @@ stop lifts it, on the last connection, once the image is flushed and no failure 
 again when no other program has the image open: then the index that the connections share is rebuilt from the log. With
 another program attached, the index keeps what SQLite noted, and the start does not copy what was already noted. Today's code
 has neither `NO_CKPT_ON_CLOSE` nor this rule. It keeps the log under a second name when a sync of the image fails, and refuses
-the image until that log is recovered (#180): the same log is then never deleted by a close or replayed by a start. The
-loss without it is described in [after a failed flush](../durability.md#after-a-failed-flush).
+the image until that log is recovered (#180). The kept name is never deleted by a close and never replayed by a start; the
+`-wal` name may be deleted by a close, and the kept name then holds the log alone, or the same file as the `-wal` when both
+share one. The loss without it is described in [after a failed flush](../durability.md#after-a-failed-flush).
 
 ### Why nothing can wait for ever
 

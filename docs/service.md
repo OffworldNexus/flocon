@@ -127,11 +127,12 @@ What is left after a failed stop depends on the cause:
   busy just after that, run it again. systemd does not kill the process when a stop fails.
 
 - **The log cannot be folded into the image.** A reader still holds the image, or a full disk stops the store. The mount
-  is then gone: the stop unmounts first, and only then fails to complete the image. The changes are in the `-wal` file
-  beside the image, and the message names it: do not copy the image without that file. If a flush failed, stop here: copy the
-  image and that file as a pair, and recover from the copy, as [after a failed flush](durability.md#after-a-failed-flush)
-  says. Do not start the unit on the original. A reader that closes last can delete the log after a failed flush, which is why
-  a failed sync of the image keeps the log as `IMAGE-wal.failed`, and the unit refuses the image while that name exists.
+  is then gone: the stop unmounts first, and only then fails to complete the image. The changes are in the log, and the
+  message names the file: the `-wal` beside the image, or `IMAGE-wal.failed` when a failed sync kept it. Do not copy the
+  image without that file. If a flush failed, stop here: copy the image and that file as a pair, and recover from the copy,
+  as [after a failed flush](durability.md#after-a-failed-flush) says. Do not start the unit on the original. A reader that
+  closes last can delete the `-wal` after a failed flush, which is why a failed sync of the image keeps the log as
+  `IMAGE-wal.failed`, and the unit refuses the image while that name exists.
 
   Otherwise, when the reader has ended, or the disk has room again, start the unit, which reads the log, and then stop it
   cleanly, which folds the log into the image:

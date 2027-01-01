@@ -1886,6 +1886,51 @@ fn umount_of_a_failed_stop_fails_and_names_the_log() {
     assert!(!log.exists(), "the next mount did not fold the log");
 }
 
+/// A failed sync of the image keeps its log under a second name, and a stop that leaves that name
+/// must not look complete: `flocon umount` fails and names the kept file, even though the stop
+/// folds and removes the `-wal` beside the image. Here the name is made as a hard link while the
+/// image is mounted, which is the state a failed sync leaves behind. The image then stays refused.
+#[test]
+#[ignore = "needs /dev/fuse and the right to mount: run by tests/conformance/run"]
+fn umount_does_not_call_an_image_complete_while_its_kept_log_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let mount = Mount::new(dir.path());
+    let file = create(&mount.file());
+    assert!(write_blocks(&file, 0, 16).is_empty());
+    file.sync_all().expect("fsync before the stop");
+    drop(file);
+    let image = fs::canonicalize(&mount.image).unwrap();
+    let log = log_of(&image);
+    let kept = PathBuf::from(format!("{}-wal.failed", image.display()));
+    fs::hard_link(&log, &kept).expect("the log can get a second name");
+    let pids = mount.daemons();
+    let out = flocon(&["umount", path(&mount.mnt)]);
+    report(&out);
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        !out.status.success(),
+        "umount called the image complete while its kept log exists: {said}"
+    );
+    assert!(
+        said.contains(&kept.display().to_string()),
+        "the message does not name the kept log {}: {said}",
+        kept.display()
+    );
+    wait_gone(&pids);
+    assert!(!is_mounted(&mount.mnt), "the failed umount left a mount");
+    assert!(
+        !log.exists(),
+        "the stop did not fold the log beside the image"
+    );
+    let check = flocon(&["check", path(&image)]);
+    report(&check);
+    let refused = String::from_utf8_lossy(&check.stderr).into_owned();
+    assert!(
+        !check.status.success() && refused.contains("kept its log as"),
+        "check opened the image while its kept log exists: {refused}"
+    );
+}
+
 /// A program that still has a file open keeps its mount: `flocon umount` fails, leaves the mount
 /// in place with its daemon serving it. Once the program lets go, `flocon umount` succeeds.
 #[test]
