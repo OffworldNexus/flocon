@@ -7,7 +7,7 @@ use std::path::Path;
 use rusqlite::Connection;
 
 use super::error::Result;
-use super::{Ino, ROOT, resolve, schema, take};
+use super::{Ino, ROOT, not_wal, resolve, schema, take};
 
 /// Lists what is wrong with an image, in sentences. Nothing is written to the
 /// image or to its `-wal`, which is read as it is. SQLite may create an empty
@@ -19,6 +19,13 @@ pub fn check(path: &Path) -> Result<Vec<String>> {
     let _image = take(path, false)?;
     let conn = schema::open_read_only(path, 16 << 10)?;
     let mut problems = Vec::new();
+    // `open` refuses an image in another mode, and so does `mount`: a check that passed
+    // it would say the image is sound while it cannot be mounted. Reading the mode
+    // writes nothing.
+    let mode: String = conn.query_row("pragma journal_mode", [], |r| r.get(0))?;
+    if mode != "wal" {
+        problems.push(not_wal(path, &mode));
+    }
     let mut integrity = conn.prepare("pragma integrity_check")?;
     for line in integrity.query_map([], |r| r.get::<_, String>(0))? {
         let line = line?;

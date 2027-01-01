@@ -847,6 +847,102 @@ fn opening_an_image_changes_nothing_in_it() {
     );
 }
 
+/// A copy made by `vacuum into`, the backup that docs/durability.md documents, is in
+/// rollback-journal mode. The store refuses it, and the message names the command that
+/// makes it a log image: the test runs that command as the message gives it, in a
+/// shell and in SQLite, on a path with a quote in it. Then the copy opens.
+#[test]
+fn a_copy_made_by_vacuum_into_opens_only_in_wal_mode() {
+    let image = image();
+    let store = open(&image);
+    store.create(ROOT, b"a", &file(0o644)).unwrap();
+    close(&image, &store);
+    let copy = image.path.with_file_name("it's a copy");
+    rusqlite::Connection::open(&image.path)
+        .unwrap()
+        .execute("vacuum into ?1", [copy.to_str().unwrap()])
+        .unwrap();
+    let message = match Store::open(&copy, Options::default()) {
+        Err(Error::Image(message)) => message,
+        other => panic!("a copy in rollback mode was opened: {:?}", other.err()),
+    };
+    assert!(message.contains("not in WAL mode"), "{message}");
+    // `sqlite3 QUOTED 'STATEMENT'`, as the message has it.
+    let command = message
+        .split("Run `sqlite3 ")
+        .nth(1)
+        .and_then(|rest| rest.split("`,").next())
+        .unwrap_or_else(|| panic!("no command in {message}"));
+    let (quoted, statement) = command.rsplit_once(" '").unwrap();
+    let statement = statement.trim_end_matches('\'');
+    let shown = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("printf %s {quoted}"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(shown.stdout).unwrap(),
+        copy.to_str().unwrap(),
+        "the quoted path is not the copy's path"
+    );
+    let mode: String = rusqlite::Connection::open(&copy)
+        .unwrap()
+        .query_row(statement, [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal", "the command in the message: {statement}");
+    let store = Store::open(&copy, Options::default()).unwrap();
+    let b = store.create(ROOT, b"b", &file(0o644)).unwrap().ino;
+    store.write_file(b, 0, &[7; 1000], false).unwrap();
+    store.sync().unwrap();
+    store.close().unwrap();
+    assert_eq!(check(&copy).unwrap(), Vec::<String>::new());
+}
+
+/// An image that another SQLite tool put in rollback mode is refused as well.
+#[test]
+fn an_image_set_to_rollback_mode_by_sql_is_refused() {
+    let image = image();
+    let store = open(&image);
+    store.create(ROOT, b"a", &file(0o644)).unwrap();
+    close(&image, &store);
+    let mode: String = rusqlite::Connection::open(&image.path)
+        .unwrap()
+        .query_row("pragma journal_mode = delete", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+    match Store::open(&image.path, Options::default()) {
+        Err(Error::Image(message)) => assert!(message.contains("not in WAL mode"), "{message}"),
+        other => panic!("an image in rollback mode was opened: {:?}", other.err()),
+    }
+}
+
+/// The refusal of an image in rollback mode names no file in its command when the
+/// path is not UTF-8: a lossy copy of the path names another file, which `sqlite3`
+/// would create empty.
+#[test]
+fn a_refusal_for_a_path_that_is_not_utf8_names_no_file_in_its_command() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let path = dir.path().join(std::ffi::OsStr::from_bytes(b"image-\xff"));
+    store::create(&path, 0o755, 0, 0).unwrap();
+    let mode: String = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row("pragma journal_mode = delete", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+    match Store::open(&path, Options::default()) {
+        Err(Error::Image(message)) => {
+            assert!(message.contains("not in WAL mode"), "{message}");
+            assert!(
+                !message.contains("sqlite3 '"),
+                "the command names a file: {message}"
+            );
+            assert!(message.contains("`sqlite3`"), "{message}");
+        }
+        other => panic!("an image in rollback mode was opened: {:?}", other.err()),
+    }
+}
+
 /// A format number that this version does not read is refused, and the message says
 /// which number the image has.
 #[test]
