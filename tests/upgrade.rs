@@ -102,16 +102,38 @@ fn dropping_a_trigger(conn: &Connection) -> store::Result<()> {
     Ok(())
 }
 
-/// Format 5 to 6: commits, then fails. The commit is not undone, so the error must
-/// not say that the image is unchanged.
+/// Format 5 to 6: commits, then fails. The commit is refused while the steps run,
+/// so the image is unchanged, and the error says so.
 fn commit_then_fail(conn: &Connection) -> store::Result<()> {
     conn.execute_batch("create table upgraded (what text); commit;")?;
     Err(Error::Image("refused by the test".into()))
 }
 
-/// Format 5 to 6: ends the transaction of the upgrade itself, which it must not do.
+/// Format 5 to 6: commits, which the upgrade refuses, and its error is returned.
 fn committing(conn: &Connection) -> store::Result<()> {
     conn.execute_batch("create table upgraded (what text); commit;")?;
+    Ok(())
+}
+
+/// Format 5 to 6: ignores the refused commit, and begins a transaction of its own.
+fn ignoring_a_refused_commit(conn: &Connection) -> store::Result<()> {
+    let _ = conn.execute_batch("create table upgraded (what text); commit;");
+    conn.execute_batch("begin; create table upgraded_too (what text);")?;
+    Ok(())
+}
+
+/// Format 5 to 6: rolls the transaction back, and returns without error.
+fn rolling_back(conn: &Connection) -> store::Result<()> {
+    conn.execute_batch("create table upgraded (what text); rollback;")?;
+    Ok(())
+}
+
+/// Format 5 to 6: fills the image up to its current size, then writes more than fits.
+fn filling_the_image(conn: &Connection) -> store::Result<()> {
+    conn.execute_batch("create table upgraded (what blob);")?;
+    let pages: i64 = conn.query_row("pragma page_count", [], |row| row.get(0))?;
+    conn.pragma_update(None, "max_page_count", pages)?;
+    conn.execute("insert into upgraded values (zeroblob(1048576))", [])?;
     Ok(())
 }
 
@@ -552,14 +574,62 @@ fn a_failing_second_step_keeps_the_first_one_out_too() {
 }
 
 #[test]
-fn a_step_that_ends_the_transaction_is_refused() {
+fn a_step_that_commits_is_refused_and_leaves_no_trace() {
     let image = populated();
+    let before = bytes(&image.path);
     let Err(Error::Image(message)) = store::upgrade(&image.path, &[committing as Step]) else {
         panic!("the upgrade went through")
     };
-    assert!(message.contains("ended the transaction"), "{message}");
+    assert!(message.contains("tried to commit"), "{message}");
+    assert!(message.contains("unchanged"), "{message}");
     // The format is the last change of an upgrade: it was not made.
     assert_eq!(format_on_disk(&image.path), 5);
+    assert!(!table_exists(&image.path, "upgraded"));
+    assert_eq!(bytes(&image.path), before);
+}
+
+#[test]
+fn a_step_that_ignores_a_refused_commit_is_still_refused() {
+    let image = populated();
+    let before = bytes(&image.path);
+    let Err(Error::Image(message)) =
+        store::upgrade(&image.path, &[ignoring_a_refused_commit as Step])
+    else {
+        panic!("the upgrade went through")
+    };
+    assert!(message.contains("tried to commit"), "{message}");
+    assert_eq!(format_on_disk(&image.path), 5);
+    assert!(!table_exists(&image.path, "upgraded"));
+    assert!(!table_exists(&image.path, "upgraded_too"));
+    assert_eq!(bytes(&image.path), before);
+}
+
+#[test]
+fn a_step_that_rolls_back_is_refused_as_possibly_changing_the_image() {
+    let image = populated();
+    let Err(Error::Image(message)) = store::upgrade(&image.path, &[rolling_back as Step]) else {
+        panic!("the upgrade went through")
+    };
+    assert!(message.contains("ended the transaction"), "{message}");
+    assert!(message.contains("may have changed"), "{message}");
+    assert_eq!(format_on_disk(&image.path), 5);
+    assert!(!table_exists(&image.path, "upgraded"));
+}
+
+#[test]
+fn a_step_that_fills_the_image_leaves_it_unchanged() {
+    let image = populated();
+    let before = bytes(&image.path);
+    let Err(Error::Image(message)) = store::upgrade(&image.path, &[filling_the_image as Step])
+    else {
+        panic!("the upgrade went through")
+    };
+    assert!(message.contains("unchanged"), "{message}");
+    assert!(message.contains("full"), "{message}");
+    assert!(!message.contains("ended the transaction"), "{message}");
+    assert_eq!(format_on_disk(&image.path), 5);
+    assert!(!table_exists(&image.path, "upgraded"));
+    assert_eq!(bytes(&image.path), before);
 }
 
 #[test]
@@ -849,18 +919,21 @@ fn a_path_that_is_not_utf8_is_named_without_a_quoted_path() {
     assert!(message.contains("`flocon upgrade`"), "{message}");
 }
 
-/// A step that commits and then fails has ended the transaction: its commit is not
-/// undone, so the error does not say that the image is unchanged.
+/// A step that commits and then fails: its commit is refused, so it leaves no trace,
+/// and the error says that the image is unchanged.
 #[test]
-fn a_step_that_commits_and_then_fails_is_not_called_unchanged() {
+fn a_step_that_commits_and_then_fails_leaves_no_trace() {
     let image = populated();
+    let before = bytes(&image.path);
     let Err(Error::Image(message)) = store::upgrade(&image.path, &[commit_then_fail as Step])
     else {
         panic!("the upgrade went through")
     };
-    assert!(message.contains("ended the transaction"), "{message}");
-    assert!(!message.contains("unchanged"), "{message}");
+    assert!(message.contains("unchanged"), "{message}");
+    assert!(!message.contains("ended the transaction"), "{message}");
     assert_eq!(format_on_disk(&image.path), 5);
+    assert!(!table_exists(&image.path, "upgraded"));
+    assert_eq!(bytes(&image.path), before);
 }
 
 /// A row that references nothing before the upgrade is refused before any step

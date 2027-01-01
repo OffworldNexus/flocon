@@ -81,12 +81,12 @@ write-protected`: they do not start and fail on the first write.
 
 ### `IMAGE is already in use`
 
-Another Flocon process is mounting, serving or checking this image. `pgrep -a flocon` lists them. Unmount or stop that
+Another Flocon process is mounting, serving, checking or upgrading this image. `pgrep -a flocon` lists them. Unmount or stop that
 one. There is no lock file to delete: the image is free as soon as the process is gone.
 
 ### `IMAGE has N hard links. Each name keeps its own -wal file, so opening the image under one name can miss the changes a crash left under another name, and lose them. ...`
 
-`N` is the number of names. Flocon refuses such an image, in `mount`, `virtiofs` and `check` alike. The image itself is not
+`N` is the number of names. Flocon refuses such an image, in `mount`, `virtiofs`, `check` and `upgrade` alike. The image itself is not
 damaged. Each name has its own `-wal` file beside it, and the recent changes are in the `-wal` of the name the image was
 last opened under. Opened under another name, the image does not see them.
 
@@ -262,20 +262,22 @@ A damaged image that a failing disk or a badly made copy does not explain is a b
 
 This version of Flocon prints none of the messages below. It has no step for any format, so its `flocon upgrade` never
 changes an image's format: it only reports that an image is already in format 5, and refuses the other formats. If a crash
-left a log beside the image, it folds the log in, as `mount` does. The messages that this version does print are under
+left a log beside a format 5 image, it folds the log in, as `mount` does. The messages that this version does print are under
 [The image is refused](#the-image-is-refused), and in [upgrade](reference.md#upgrade).
 
 Each message below needs a step, so it appears only in a later version that has one. A step runs in one transaction, and
 these messages come from that transaction, or from the directory sync after its commit. The reason is the part after the
-colon. In the headings, N is the format that the upgrade makes. F is the format that the image had before the upgrade: a
-failed upgrade leaves the image in F, and the version that reads format F checks it with `flocon check`. S is the format
+colon. In the headings, N is the format that the upgrade makes. F is the format that the image had before the upgrade: an
+upgrade that fails before its commit leaves the image in F, and the version that reads format F checks it with `flocon check`. S is the format
 that a step starts from, which is not F for a step after the first.
 
 ### `IMAGE: the upgrade to format N failed, and the image is unchanged: ...`
 
-The image is as it was, in format F. The reason is one of these: a step failed, or the steps would leave the image without
-the triggers of its blocks, or with a row that references nothing. Running `flocon upgrade 'IMAGE'` again gives the same
-result until the cause is gone. A step is part of the version that runs it, so if a step is at fault, report it.
+The image is as it was, in format F. The reason is one of these: a step failed; a step tried to commit, and the commit was
+refused; the steps would leave the image without the triggers of its blocks, or with a row that references nothing; or the
+database failed before the commit, on a full or failing disk, or on a damaged image. Running `flocon upgrade 'IMAGE'` again
+gives the same result until the cause is gone. A step is part of the version that runs it, so if a step is at fault,
+report it.
 
 ### `IMAGE: the upgrade to format N failed, and the image is unchanged: the image already has a row of table T that references nothing`
 
@@ -283,13 +285,13 @@ The image was damaged before the upgrade, and it is still in format F. The upgra
 command does. `flocon check` with the version that reads format F prints the table and the row. The image stays refused
 until the row is gone, and the remedy is to copy the files to a new image with that version.
 
-### `IMAGE was not upgraded: the step from format S ended the transaction, so what it committed may stay (...)`
+### `IMAGE was not upgraded: the step from format S ended the transaction itself, so the image may have changed outside the upgrade (...)`
 
-A step of the upgrade committed, or rolled back, by itself. A commit takes with it the changes of every step before it in
-that upgrade, so they may be in the image. A rollback takes them back, and nothing stays. Either way the format is still F,
-so the image is not upgraded. A step must neither commit nor roll back: that is a fault of the version that runs the step,
-not of the image. If the step committed, do not use the image until `flocon check` of the version that reads format F
-shows it consistent, and report the fault. A consistent image does not show that what the step committed is right.
+A step of the upgrade rolled the transaction back, and then returned. What it ran after that was in no transaction, so each
+statement took effect at once, and may be in the image. The format is still F, so the image is not upgraded. A step must
+neither commit nor roll back: that is a fault of the version that runs the step, not of the image. Do not use the image
+until `flocon check` of the version that reads format F shows it consistent, and report the fault. A consistent image does
+not show that what the step changed is right.
 
 ### `IMAGE: the commit of the upgrade to format N failed (...): the image is upgraded only if the commit reached the disk. Run flocon upgrade 'IMAGE' again: ...`
 
