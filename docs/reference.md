@@ -1,6 +1,6 @@
 # Reference
 
-`flocon` has four commands. `flocon --help` lists them, and `flocon <command> --help` gives a short summary of that command's
+`flocon` has five commands. `flocon --help` lists them, and `flocon <command> --help` gives a short summary of that command's
 options.
 
 ## Global options
@@ -192,7 +192,8 @@ an empty `-wal` file and a `-shm` file, write-protected ones if the image is wri
 writable again, do the same for these two files. `mount` and `virtiofs` refuse to start while one of them is
 write-protected, and name it.
 
-The image must not be mounted or served: `check` refuses an image that is in use. It prints one line per problem on
+The image must not be mounted or served: `check` refuses an image that is in use. An image of another format is refused, and
+`check` changes nothing in it: see [upgrade](#upgrade). It prints one line per problem on
 standard output. With no problem, it prints nothing and exits with `0`. If it finds problems, it exits with `1`, and
 prints `N problems in IMAGE` on standard error.
 
@@ -202,3 +203,37 @@ in use, not a Flocon image, or SQLite cannot read it.
 | Argument | Meaning |
 | --- | --- |
 | `<IMAGE>` | The image to verify. |
+
+## upgrade
+
+```bash
+flocon upgrade <IMAGE>
+```
+
+Brings an image to the current format. It is the only command that changes the format of an existing image: `mount`, `virtiofs` and
+`check` refuse an image of another format, and change nothing in it, so that an image never changes under a version that
+may still need it. The image must not be mounted or served: `upgrade` refuses an image in use, as `check` does.
+
+What it does depends on the format of the image:
+
+- **Format 5, the current one:** the command says that the image is already in format 5, and changes nothing. No change of
+  format exists yet, so no image is upgraded by this version.
+- **Format 4 or earlier:** refused. This version does not upgrade such an image: use the version that made it.
+- **A later format:** refused. The image is for a newer version of Flocon.
+
+An upgrade is one transaction. The image is either as it was, or fully upgraded, and the commit is the moment it is upgraded.
+A process that is killed, or a power cut, before the commit leaves the image as it was. After the commit, a power cut may
+still undo the upgrade, or lose the recent changes in the image's log, if the directory of the image could not be synced:
+the command then says so, and you run it again. See [troubleshooting](troubleshooting.md#upgrade-stops).
+
+A row that references nothing is refused before any change is made. The check of the version that reads the image, `flocon
+check`, lists that row; this command does not repair it. A change the steps make to the triggers of the blocks, or a row
+that references nothing after them, is refused too, and the image stays as it was.
+
+The command reports what it did as a message, `upgraded IMAGE from format N to format M` when it upgrades an image, and
+`already in format N` when there is nothing to do: see [where messages go](#where-messages-go). It exits with `0` in both
+cases, and with `1` when it refuses or fails, with the reason in its message.
+
+| Argument | Meaning |
+| --- | --- |
+| `<IMAGE>` | The image to upgrade. |

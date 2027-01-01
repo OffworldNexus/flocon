@@ -73,7 +73,8 @@ Look, but don't write: Flocon relies on rules that SQLite does not know about.
 - One Flocon process per image, so one host or one virtual machine at a time.
 - An image can hold 16 TiB of data. A sparse file can appear larger, up to 128 TiB.
 - Flocon sets no limit on the number of files: a file's number is the row ID of its inode, 64 bits.
-- Images of the previous format, such as those of Flocon 0.2.0, are refused. There is no migration.
+- Images of format 4 or earlier, such as those of Flocon 0.2.0, are refused, and this version does not upgrade them. The
+  command `flocon upgrade` brings an image of format 5 or later to the current format; no change of format exists yet.
 - Access times are those of the last explicit change, as with `noatime`.
 - `fallocate` extends a file but does not reserve space.
 - The format may change before 1.0. A version refuses the images it cannot read.

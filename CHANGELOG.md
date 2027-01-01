@@ -31,10 +31,15 @@
   (`u32::MAX`). Space still limits the files: `df` shows that as before.
 - **No limit on the number of files:** a file's number is the row ID of its inode, 64 bits, instead of 32 bits of chunk
   ids. The reuse of freed numbers is gone: SQLite gives the number after the highest one in use.
-- **Image format 5:** an image of 0.2.0 or of format 4 is refused, and there is no migration: make the image again. The
-  table `inode` has the column `allocated`, the bytes its blocks hold. The triggers of the image keep it the sum of the
-  blocks, in the same transaction as each change, and `flocon check` reports a file where it differs from the blocks. A
-  format 5 image made before these triggers existed has none, and is refused too.
+- **Image format 5:** an image of 0.2.0 or of format 4 is refused, and this version does not upgrade it: copy its files
+  with the version that made it, into a new image. The table `inode` has the column `allocated`, the bytes its blocks
+  hold. The triggers of the image keep it the sum of the blocks, in the same transaction as each change, and `flocon
+  check` reports a file where it differs from the blocks. A format 5 image made before these triggers existed has none,
+  and is refused too.
+- **`flocon upgrade IMAGE`:** brings an image of format 5 or later to the current format, in one transaction, and says
+  what it did. No change of format exists yet, so an image of format 5 is already current, and the command only says so.
+  Mount, `virtiofs` and `check` refuse an image of another format, and change nothing in it. See
+  [upgrade](docs/reference.md#upgrade).
 - **Logging:** messages go to standard error in a terminal, to the journal (or to syslog where there is no journal) with
   their priority under systemd and with `--daemonize`, and to the file of the global `--log-file PATH` option in any
   mode. `flocon mount --daemonize` now refuses to start when there is no journal and no syslog, unless `--log-file` is given:

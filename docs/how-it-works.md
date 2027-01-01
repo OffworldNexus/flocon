@@ -43,8 +43,11 @@ that still holds names is never erased, since its names would go with it, and th
 check` reports a directory that holds names and has none. `flocon check` also reports blocks that overlap, and a block
 that starts before byte 0.
 
-The image has format 5. An image of any other format, such as those of Flocon 0.2.0 or of format 4, is refused: there is no
-migration. A format 5 image made before the triggers existed has none, and is refused as well.
+The image has format 5. This version refuses an image of any other format, and changes nothing in it. An image of format 4
+or earlier, such as those of Flocon 0.2.0, cannot be upgraded by this version: use the version that made it. An image of
+a later format is for a newer version. `flocon upgrade` brings an image of format 5 or later to the current format, in one
+transaction, as [upgrade](reference.md#upgrade) says; no change of format exists yet. A format 5 image made before the
+triggers existed has none, and is refused as well.
 
 ## Writing
 

@@ -102,6 +102,13 @@ fn dropping_a_trigger(conn: &Connection) -> store::Result<()> {
     Ok(())
 }
 
+/// Format 5 to 6: commits, then fails. The commit is not undone, so the error must
+/// not say that the image is unchanged.
+fn commit_then_fail(conn: &Connection) -> store::Result<()> {
+    conn.execute_batch("create table upgraded (what text); commit;")?;
+    Err(Error::Image("refused by the test".into()))
+}
+
 /// Format 5 to 6: ends the transaction of the upgrade itself, which it must not do.
 fn committing(conn: &Connection) -> store::Result<()> {
     conn.execute_batch("create table upgraded (what text); commit;")?;
@@ -840,6 +847,44 @@ fn a_path_that_is_not_utf8_is_named_without_a_quoted_path() {
         panic!("the image was opened")
     };
     assert!(message.contains("`flocon upgrade`"), "{message}");
+}
+
+/// A step that commits and then fails has ended the transaction: its commit is not
+/// undone, so the error does not say that the image is unchanged.
+#[test]
+fn a_step_that_commits_and_then_fails_is_not_called_unchanged() {
+    let image = populated();
+    let Err(Error::Image(message)) = store::upgrade(&image.path, &[commit_then_fail as Step])
+    else {
+        panic!("the upgrade went through")
+    };
+    assert!(message.contains("ended the transaction"), "{message}");
+    assert!(!message.contains("unchanged"), "{message}");
+    assert_eq!(format_on_disk(&image.path), 5);
+}
+
+/// A row that references nothing before the upgrade is refused before any step
+/// runs, and the message names the check of the version that reads the image.
+#[test]
+fn an_image_that_already_has_a_dangling_row_is_refused_before_the_steps() {
+    let image = populated();
+    {
+        let conn = Connection::open(&image.path).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        conn.execute_batch("insert into link values (999, 998, 'dangling');")
+            .unwrap();
+    }
+    let before = bytes(&image.path);
+    let Err(Error::Image(message)) = store::upgrade(&image.path, &[probe as Step]) else {
+        panic!("the upgrade went through")
+    };
+    assert!(
+        message.contains("already has a row of table link"),
+        "{message}"
+    );
+    assert!(message.contains("flocon check"), "{message}");
+    assert!(!table_exists(&image.path, "upgraded"));
+    assert_eq!(bytes(&image.path), before);
 }
 
 /// `check` reads an image of a format it does not read as it is: the plain check

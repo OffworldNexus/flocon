@@ -121,10 +121,27 @@ copies while no Flocon process uses the image (see [backups](durability.md#backu
 The file is something else: check the path. An empty file or another SQLite database gets this message too, and so can a
 damaged image. A full or failing disk may also end here: rule that out before you give up on the file.
 
-### `IMAGE has format 4, older than format 5, the oldest that this version of Flocon upgrades: it cannot upgrade it`
+### `IMAGE has format 4, older than format 5: this version of Flocon does not read it, and cannot upgrade it. Use the version that made it`
 
-The image was made by a version of Flocon with an older format. The numbers tell which. Use the version that made the
-image.
+The image was made by a version of Flocon with an older format. The numbers tell which. This version does not upgrade
+it: use the version that made the image, and copy its files to a new image with that version.
+
+### `IMAGE has format 6, newer than the format 5 that this version of Flocon reads: use a newer version of Flocon`
+
+The image was made by a newer version of Flocon. The first number is the format of the image, the second the format of the
+version you run. Use a newer version that reads the image's format.
+
+### `` IMAGE has format 5, which this version does not read yet: upgrade it first with `flocon upgrade 'IMAGE'` ``
+
+A version of Flocon whose format is newer than the image's prints this, for an image of an earlier format that it can
+upgrade. Run `flocon upgrade` with that version, as the message says: it changes the image to the format of that version.
+This version reads format 5 and has no change of format yet, so it never prints this message. See
+[upgrade](reference.md#upgrade).
+
+### `IMAGE has no triggers for its blocks, so it was made before they existed: this version does not read it, and does not upgrade it`
+
+A format 5 image made before the triggers of its blocks existed has none, and nothing keeps its bytes right. This version
+does not read it and does not upgrade it. Copy its files with the version that made it, to a new image.
 
 ### `IMAGE was made by Flocon 0.1, whose format is no longer supported: ...`
 
@@ -240,6 +257,38 @@ still be read from the mounted copy to a new image.
 
 A damaged image that a failing disk or a badly made copy does not explain is a bug:
 [report it](https://forge.offworld.nexus/OffworldNexus/flocon/issues).
+
+## `upgrade` stops
+
+`flocon upgrade` makes its change in one transaction: until the commit, the image is as it was. Each message below says
+which case it is. Its reason is the part after the colon.
+
+### `IMAGE: the upgrade to format N failed, and the image is unchanged: ...`
+
+The change was not made, and the image is as it was. The reason is after the colon: a step of the upgrade failed, or the
+image is not one the change can keep. Fix the reason, if you can, then run `flocon upgrade 'IMAGE'` again.
+
+### `IMAGE: the upgrade to format N failed, and the image is unchanged: the image already has a row of table T that references nothing`
+
+The image was damaged before the upgrade. The upgrade does not repair it, and it stays refused until the row is gone. Run
+`flocon check` with the version that reads format N: it prints the table and the row.
+
+### `IMAGE was not upgraded: the step from format N ended the transaction, so what it committed may stay (...)`
+
+A step of the upgrade committed or rolled back by itself. That is a fault of the version that runs the step, not of the
+image: a step must not do it. What the step committed may be in the image, but the format is still N, so the image is not
+upgraded. Do not use the image until `flocon check` of the version that reads format N reports it clean. Report the fault.
+
+### `IMAGE: the commit of the upgrade to format N failed (...): the image is upgraded only if the commit reached the disk. Run flocon upgrade 'IMAGE' again: ...`
+
+The commit failed, for example on a full disk. Whether the change reached the disk is not known from here. Run `flocon
+upgrade` again: it says the format the image has, and upgrades it if the commit did not reach the disk.
+
+### `IMAGE is committed, in format N, but its directory DIR could not be synced (...)`
+
+The upgrade is committed, and the image is in format N. Until the directory is synced, a power cut may still undo the
+upgrade, or lose the recent changes in the image's log. Run `flocon upgrade 'IMAGE'` again: it says the format, and
+upgrades the image if the upgrade was undone.
 
 ## Recent files are missing from a copied image
 

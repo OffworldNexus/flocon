@@ -289,7 +289,7 @@ fn accept(conn: &Connection) -> Result<()> {
 
 /// The rules of the blocks and of `allocated` are triggers. An image without them
 /// was made before they existed, and nothing keeps its bytes right: it is not
-/// read, by `open` or by `upgrade`. There is no migration for it.
+/// read, by `open` or by `upgrade`, and this version does not upgrade it.
 fn check_triggers(path: &Path, conn: &Connection) -> Result<()> {
     let found: i64 = conn.query_row(
         &format!(
@@ -301,7 +301,7 @@ fn check_triggers(path: &Path, conn: &Connection) -> Result<()> {
     )?;
     if found != TRIGGERS.len() as i64 {
         return Err(Error::Image(format!(
-            "{} has no triggers for its blocks, so it was made before they existed: there is no migration, copy the files to a new image",
+            "{} has no triggers for its blocks, so it was made before they existed: this version does not read it, and does not upgrade it",
             path.display()
         )));
     }
@@ -430,7 +430,7 @@ fn mismatch(path: &Path, found: i64, wanted: i64) -> String {
         )
     } else {
         format!(
-            "{shown} has format {found}, older than format {OLDEST}, the oldest that this version of Flocon upgrades: it cannot upgrade it"
+            "{shown} has format {found}, older than format {OLDEST}: this version of Flocon does not read it, and cannot upgrade it. Use the version that made it"
         )
     }
 }
@@ -457,8 +457,9 @@ pub struct Upgrade {
 /// from that is not older than `OLDEST`. The image must not be in use, as for a
 /// mount. It gets the same checks as `open`, and is then either as it was, or fully
 /// upgraded: the steps and the new format number are one transaction, and the commit
-/// is the moment of the upgrade. A process killed before it keeps the old image, and
-/// its log is then rolled back the next time it is opened.
+/// is the moment of the upgrade. A process killed before the commit leaves the image
+/// as it was: the frames it wrote to the log are not committed, and SQLite ignores
+/// them when the image is next opened.
 pub fn upgrade(path: &Path, steps: &[Step]) -> Result<Upgrade> {
     let path = &resolve(path)?;
     // Held until the end, and released after the connection, which is declared
@@ -528,8 +529,9 @@ pub fn upgrade(path: &Path, steps: &[Step]) -> Result<Upgrade> {
 }
 
 /// Runs the steps that the image lacks, and commits the upgrade, in one transaction.
-/// Every failure before the commit leaves the image as it was. The commit itself may
-/// fail after the image was written, and then says that the image may be upgraded.
+/// A failure before the commit leaves the image as it was, unless a step ended the
+/// transaction itself: that is said. The commit itself may fail after the image was
+/// written, and then says that the image may be upgraded.
 fn run_steps(
     conn: &mut Connection,
     path: &Path,
@@ -540,16 +542,29 @@ fn run_steps(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| unchanged(path, wanted, e))?;
+    // A row that references nothing before any step runs is the image's own: the
+    // steps are not to blame, and this upgrade does not repair it.
+    if let Some(table) = dangling_row(&tx).map_err(|e| unchanged(path, wanted, e))? {
+        return Err(unchanged(
+            path,
+            wanted,
+            format!(
+                "the image already has a row of table {table} that references nothing. This upgrade does not repair it: `flocon check` of the version that reads format {found} lists it, and it must be mended there"
+            ),
+        ));
+    }
     for (n, step) in steps.iter().enumerate() {
-        step(&tx).map_err(|e| unchanged(path, wanted, e))?;
+        step(&tx).map_err(|e| {
+            if tx.is_autocommit() {
+                ended(path, found + n as i64, e)
+            } else {
+                unchanged(path, wanted, e)
+            }
+        })?;
         // A step that ends the transaction has committed or rolled back on its own,
         // so what it did is not undone by this upgrade: it is refused.
         if tx.is_autocommit() {
-            return Err(Error::Image(format!(
-                "{} was not upgraded: the step from format {} ended the transaction, so what it committed may stay; a step must neither commit nor roll back",
-                path.display(),
-                found + n as i64
-            )));
+            return Err(ended(path, found + n as i64, "it returned without error"));
         }
     }
     // What the steps leave must still be an image: the rules of the blocks are in
@@ -566,14 +581,14 @@ fn run_steps(
         return Err(unchanged(
             path,
             wanted,
-            format!("a row of table {table} references nothing"),
+            format!("the steps leave a row of table {table} that references nothing"),
         ));
     }
     tx.pragma_update(None, "user_version", wanted)
         .map_err(|e| unchanged(path, wanted, e))?;
     tx.commit().map_err(|e| {
         Error::Image(format!(
-            "{}: the commit of the upgrade to format {wanted} failed ({e}): the image is upgraded only if the commit reached the disk. Run {} to see its format",
+            "{}: the commit of the upgrade to format {wanted} failed ({e}): the image is upgraded only if the commit reached the disk. Run {} again: it reports the format, or upgrades the image if the commit did not reach the disk",
             path.display(),
             upgrade_command(path)
         ))
@@ -584,6 +599,15 @@ fn run_steps(
 fn unchanged(path: &Path, wanted: i64, why: impl Display) -> Error {
     Error::Image(format!(
         "{}: the upgrade to format {wanted} failed, and the image is unchanged: {why}",
+        path.display()
+    ))
+}
+
+/// A step that ended the transaction itself: its commit or rollback is not undone, so
+/// the image may have changed. Only a step that does not do this keeps the image as it was.
+fn ended(path: &Path, from: i64, why: impl Display) -> Error {
+    Error::Image(format!(
+        "{} was not upgraded: the step from format {from} ended the transaction, so what it committed may stay ({why}). A step must neither commit nor roll back",
         path.display()
     ))
 }
