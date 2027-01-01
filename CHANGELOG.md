@@ -57,6 +57,11 @@
   `sqlite3 COPY 'pragma journal_mode = wal'` on the copy before mounting it, as the [backups](docs/durability.md#backups) section
   says. A copy made with the 0.2.0 instructions is image format 2, which this version does not read: run the command on it before
   mounting it with 0.2.0. Any other image in rollback mode, such as one another SQLite tool wrote, is refused the same way.
+- **A failed sync of the image keeps its log:** the log gets a second name, `IMAGE-wal.failed`, beside the image, a hard link
+  to the same file (a copy where there are no hard links). A reader that closes last, or a start beside a reader, can no
+  longer lose the commits that the failed sync left only in the log. The image is refused while that name exists, and is
+  recovered from a copy as [after a failed flush](docs/durability.md#after-a-failed-flush) says. A stop that only waits for a
+  reader, and a copy that fails for space, keep nothing new.
 
 ## 0.2.0 (2026-12-28)
 

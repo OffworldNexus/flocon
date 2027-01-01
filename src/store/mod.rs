@@ -399,6 +399,20 @@ fn take(path: &Path, write: bool) -> Result<Locked> {
     }
     // Wrapped first: a refusal below then unlocks through `Drop`, like any other exit.
     let image = Locked(image);
+    // A failed sync of the image kept the log under another name, see `Store::keep_log`.
+    // The log and the image may then disagree about what the image holds, so the image
+    // is not opened again until someone has recovered from a copy of both.
+    let kept = kept_log(path);
+    if kept.symlink_metadata().is_ok() {
+        return Err(Error::Image(format!(
+            "{} is not opened: a failed sync of the image kept its log as {}. Do not start Flocon on \
+             this image, and do not remove {} or the -wal beside the image. Copy both to new names, \
+             check the copy and read the files back from it: docs/troubleshooting.md says how.",
+            path.display(),
+            kept.display(),
+            kept.display()
+        )));
+    }
     // Each name of the image would keep its own `-wal`. Opened under another name,
     // the changes a crash left in one log are not seen, and can be lost or replayed
     // over newer ones. Read from the descriptor that holds the lock, so nothing else
@@ -415,6 +429,51 @@ fn take(path: &Path, write: bool) -> Result<Locked> {
         )));
     }
     Ok(image)
+}
+
+/// The name a failed sync of the image keeps its log under, beside the image. SQLite
+/// never opens a file with this name, so only `take` sees it, and refuses the image.
+const KEPT_LOG: &str = "-wal.failed";
+
+/// The name of the log that a failed sync of the image kept, beside `path`, the image.
+pub(crate) fn kept_log(path: &Path) -> PathBuf {
+    let mut kept = path.as_os_str().to_owned();
+    kept.push(KEPT_LOG);
+    PathBuf::from(kept)
+}
+
+/// Whether an error is a failed sync of the image: the copy of the log into it. SQLite
+/// counts the pages of a copy as copied once they are written, before a sync makes
+/// them durable, and the log is then the only copy of the commits the image lacks
+/// (`a_restart_beside_a_reader_after_a_failed_image_sync_is_refused_and_keeps_the_log`).
+fn is_image_sync_failure(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::Sqlite(rusqlite::Error::SqliteFailure(f, _))
+            if f.extended_code.get() == rusqlite::ffi::SQLITE_IOERR_FSYNC
+    )
+}
+
+/// Copies a log to a name that does not exist yet. For a file system without hard links.
+/// A name that exists is never overwritten: it is a log kept before, and the error says so.
+fn keep_copy(log: &Path, kept: &Path) -> std::io::Result<()> {
+    let mut from = File::open(log)?;
+    let mut to = OpenOptions::new().write(true).create_new(true).open(kept)?;
+    let copied = std::io::copy(&mut from, &mut to).and_then(|_| to.sync_all());
+    if copied.is_err() {
+        drop(to);
+        let _ = std::fs::remove_file(kept);
+    }
+    copied
+}
+
+/// Syncs the directory of a file, so that a name made in it survives a crash.
+fn sync_dir_of(path: &Path) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    File::open(parent)?.sync_all()
 }
 
 /// The image as the file it really is. SQLite follows a symbolic link and keeps
@@ -709,18 +768,62 @@ impl Store {
     /// committed state. A damaged image is one of them: a change that was half done
     /// when its row turned out wrong must never be committed.
     fn watch<T>(&self, r: Result<T>) -> Result<T> {
-        if let Err(e @ (Error::Sqlite(_) | Error::Io(_) | Error::Image(_))) = &r
-            && self
+        if let Err(e @ (Error::Sqlite(_) | Error::Io(_) | Error::Image(_))) = &r {
+            // Before anything can delete the log: see `keep_log`.
+            if is_image_sync_failure(e) {
+                self.keep_log();
+            }
+            if self
                 .failed
                 .compare_exchange(0, e.errno(), Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
-        {
-            error!(
-                "the filesystem stops after an error on {}: {e}",
-                self.path.display()
-            );
+            {
+                error!(
+                    "the filesystem stops after an error on {}: {e}",
+                    self.path.display()
+                );
+            }
         }
         r
+    }
+
+    /// Gives the log a second name, `KEPT_LOG`, when the sync of the image failed. The
+    /// pages of that copy are counted as copied, but the kernel dropped them with the
+    /// failed sync, so the log is the only copy of the commits the image lacks. Two
+    /// things then lose them: SQLite deletes the log when the last connection closes, and
+    /// that connection's own copy can succeed with no reader attached (the test
+    /// `a_stop_after_a_failed_image_sync_with_no_reader_keeps_the_confirmed_commit`), and a
+    /// start beside a reader finds the wal-index that says the copy was made, and copies nothing. The name is a hard link,
+    /// which costs no room, so it works on a full disk; `take` refuses the image while
+    /// the name exists, and nothing replays it. Removing the log's name does not remove
+    /// the data: the kept name holds the same file.
+    ///
+    /// Stops only for a failed sync of the image. A stop for a reader still using the log
+    /// keeps nothing, and neither does a failed flush of the log itself, or a copy that
+    /// failed for space, which a start still opens (`copy_for_space_at_a_clean_stop_keeps_the_log`).
+    fn keep_log(&self) {
+        let log = self.log_path();
+        let kept = kept_log(&self.path);
+        let r = match std::fs::hard_link(&log, &kept) {
+            Ok(()) => Ok(()),
+            // Kept by an earlier sync of this store: the name is the one to use.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return,
+            // A file system without hard links gets a copy, which needs room.
+            Err(_) => keep_copy(&log, &kept),
+        }
+        .and_then(|()| sync_dir_of(&self.path));
+        match r {
+            Ok(()) => error!(
+                "the log {} is kept as {}: the image is not opened again until it is recovered from a copy",
+                log.display(),
+                kept.display()
+            ),
+            Err(e) => error!(
+                "cannot keep the log {} as {}: {e}. Copy the image and its log as a pair before anything else",
+                log.display(),
+                kept.display()
+            ),
+        }
     }
 
     /// Runs a query that involves `ino` and nothing else that can change.
@@ -1305,6 +1408,10 @@ mod tests {
             let copies = tempfile::tempdir().unwrap();
             let copy = copies.path().join("image");
             std::fs::copy(&path, &copy).unwrap();
+            assert!(
+                !kept_log(&path).exists(),
+                "a stop that only waited for a reader kept its log: it is not a failed sync"
+            );
             match closed {
                 Ok(()) => {
                     let wal =
@@ -1477,22 +1584,45 @@ mod tests {
         );
     }
 
-    /// Risk named in docs/durability.md, not a guarantee. After a failed sync of the
-    /// image, a program that reads it and opened it after the failure closes last. It
-    /// copies what the log still holds, and its sync succeeds, since the failure was
-    /// not reported to it. The log is then deleted while the pages of `a` are only in
-    /// it, though `a` was confirmed. This test pins that risk so the doc stays true.
-    /// When Flocon can prevent it, change this test and the doc together.
+    /// Fails the next sync of the image as the disk would: the image is left as it was
+    /// before the copy, and the sync reports `EIO`.
+    fn fail_image_sync(store: &Store, on_disk: Vec<u8>) {
+        let image = store.path.clone();
+        lock(&vfs::FAIL_NEXT_IMAGE_SYNC).push((
+            image.clone(),
+            Box::new(move || std::fs::write(&image, &on_disk).unwrap()),
+        ));
+    }
+
+    /// Opening an image whose sync failed is refused, and the refusal names the kept log.
+    fn refused_with_kept_log(path: &Path) {
+        match Store::open(path, Options::default()) {
+            Ok(_) => panic!("an image whose log was kept opened"),
+            Err(Error::Image(msg)) => assert!(msg.contains(KEPT_LOG), "{msg}"),
+            Err(e) => panic!("the refusal is not an image error: {e}"),
+        }
+    }
+
+    /// Copies the image and its kept log to a new place as a pair, the way the docs say
+    /// to recover. The copy has the log under its own `-wal` name. The directory is
+    /// returned so that it lives as long as the copy.
+    fn copy_of_the_pair(path: &Path) -> (tempfile::TempDir, PathBuf) {
+        let copies = tempfile::tempdir().unwrap();
+        let copy = copies.path().join("image");
+        std::fs::copy(path, &copy).unwrap();
+        std::fs::copy(kept_log(path), format!("{}-wal", copy.display())).unwrap();
+        (copies, copy)
+    }
+
+    /// A reader that closes last after a failed sync of the image deletes the log, and
+    /// the image it leaves lacks the confirmed data of `a`. The log that the failed sync
+    /// kept still holds it: the image is refused, and a copy of the pair has the data.
+    /// Before, the data was lost silently: docs/durability.md, "after a failed flush".
     #[test]
-    fn a_reader_that_closes_last_after_a_failed_image_sync_takes_a_confirmed_commit() {
+    fn a_reader_that_closes_last_after_a_failed_image_sync_keeps_the_confirmed_commit() {
         let (_dir, path, store, reader, on_disk) = partly_copied_image();
         drop(reader);
-        let image = store.path.clone();
-        let restore = image.clone();
-        lock(&vfs::FAIL_NEXT_IMAGE_SYNC).push((
-            image,
-            Box::new(move || std::fs::write(&restore, &on_disk).unwrap()),
-        ));
+        fail_image_sync(&store, on_disk);
         assert!(
             checkpoint(&store).is_err(),
             "the sync of the image must fail"
@@ -1501,51 +1631,88 @@ mod tests {
         let last = rusqlite::Connection::open(&path).unwrap();
         drop(store);
         drop(last);
-        let reopened = Store::open(&path, Options::default()).unwrap();
         assert!(
-            !holds_data_of_a(&reopened),
-            "the confirmed data of a survived: the risk of docs/durability.md is gone, so change that doc and this test"
+            !Path::new(&format!("{}-wal", path.display())).exists(),
+            "the closing reader did not delete the log: the case is not reproduced"
+        );
+        refused_with_kept_log(&path);
+        let (_copies, copy) = copy_of_the_pair(&path);
+        let recovered = Store::open(&copy, Options::default()).unwrap();
+        assert!(
+            holds_data_of_a(&recovered),
+            "the kept log does not hold the confirmed data of a"
         );
     }
 
-    /// Risk named in docs/durability.md, not a guarantee. After the same failed sync,
-    /// Flocon starts again while the reader is still attached. The index that the two
-    /// share still says that the copy was made, so the new start copies only what is
-    /// after it, and its sync succeeds. The next change then starts the log over, and
-    /// the frames of `a` are gone from the log and never reached the image. This test
-    /// pins that risk; see the test above.
+    /// A start beside a reader after a failed sync of the image. The reader is still
+    /// attached, and the wal-index it shares says that the copy was made, so a start
+    /// would copy nothing of the log and the frames of `a` would be lost. The start is
+    /// refused instead, and the copy of the pair has the data.
     #[test]
-    fn a_restart_beside_a_reader_after_a_failed_image_sync_loses_a_confirmed_commit() {
+    fn a_restart_beside_a_reader_after_a_failed_image_sync_is_refused_and_keeps_the_log() {
         let (_dir, path, store, reader, on_disk) = partly_copied_image();
-        let image = store.path.clone();
-        let restore = image.clone();
-        lock(&vfs::FAIL_NEXT_IMAGE_SYNC).push((
-            image,
-            Box::new(move || std::fs::write(&restore, &on_disk).unwrap()),
-        ));
+        fail_image_sync(&store, on_disk);
         assert!(
             checkpoint(&store).is_err(),
             "the sync of the image must fail"
         );
         assert!(store.close().is_err(), "a stop after a failure must fail");
         drop(store);
-        let store = Store::open(&path, Options::default()).unwrap();
-        let new = New {
-            mode: libc::S_IFREG | 0o644,
-            ..New::default()
-        };
-        store.create(ROOT, b"c", &new).unwrap();
-        store.sync().unwrap();
-        checkpoint(&store).unwrap();
-        store.create(ROOT, b"d", &new).unwrap();
-        store.sync().unwrap();
-        store.close().unwrap();
-        drop(store);
-        drop(reader);
-        let reopened = Store::open(&path, Options::default()).unwrap();
+        refused_with_kept_log(&path);
+        let (_copies, copy) = copy_of_the_pair(&path);
+        let recovered = Store::open(&copy, Options::default()).unwrap();
         assert!(
-            !holds_data_of_a(&reopened),
-            "the confirmed data of a survived a restart: the risk of docs/durability.md is gone, so change that doc and this test"
+            holds_data_of_a(&recovered),
+            "the kept log does not hold the confirmed data of a"
+        );
+        drop(reader);
+    }
+
+    /// The same failure with no reader at all. Closing the last connection of Flocon
+    /// deletes the log, as SQLite does when nothing else is attached, and the image
+    /// lacks the confirmed data of `a`. The kept log holds it.
+    #[test]
+    fn a_stop_after_a_failed_image_sync_with_no_reader_keeps_the_confirmed_commit() {
+        let (_dir, path, store, reader, on_disk) = partly_copied_image();
+        drop(reader);
+        fail_image_sync(&store, on_disk);
+        assert!(
+            checkpoint(&store).is_err(),
+            "the sync of the image must fail"
+        );
+        assert!(store.close().is_err(), "a stop after a failure must fail");
+        drop(store);
+        assert!(
+            !Path::new(&format!("{}-wal", path.display())).exists(),
+            "the last connection did not delete the log: the case is not reproduced"
+        );
+        refused_with_kept_log(&path);
+        let (_copies, copy) = copy_of_the_pair(&path);
+        let recovered = Store::open(&copy, Options::default()).unwrap();
+        assert!(
+            holds_data_of_a(&recovered),
+            "the kept log does not hold the confirmed data of a"
+        );
+    }
+
+    /// `keep_copy` is what a file system without hard links gets instead of the link. A
+    /// name that exists is never overwritten: it holds a log kept before.
+    #[test]
+    fn a_kept_copy_of_the_log_never_overwrites_a_name_that_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, kept) = (dir.path().join("log"), dir.path().join("kept"));
+        std::fs::write(&log, b"the log").unwrap();
+        keep_copy(&log, &kept).unwrap();
+        assert_eq!(std::fs::read(&kept).unwrap(), b"the log");
+        std::fs::write(&log, b"a newer log").unwrap();
+        assert!(
+            keep_copy(&log, &kept).is_err(),
+            "an existing name was reused"
+        );
+        assert_eq!(
+            std::fs::read(&kept).unwrap(),
+            b"the log",
+            "the kept log was overwritten"
         );
     }
 

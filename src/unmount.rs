@@ -98,6 +98,17 @@ pub fn unmount(mount_point: &Path) -> Result<(), String> {
     // A store holds the lock until its stop has ended, so this waits for the stop, clean or not.
     lock_file(&served, libc::LOCK_EX)
         .map_err(|e| format!("cannot wait for {}: {e}", image.display()))?;
+    // A failed sync of the image keeps its log under another name (see `store::keep_log`). The image
+    // is then not complete, even when the log beside it has been deleted, as a last close may do.
+    let kept = crate::store::kept_log(&image);
+    if fs::symlink_metadata(&kept).is_ok() {
+        return Err(format!(
+            "unmounted {}, but {} is not complete: a failed sync of the image kept its log as {}. Do not copy the image without that file, and recover from a copy of the image and that file, as docs/troubleshooting.md says",
+            mount_point.display(),
+            image.display(),
+            kept.display()
+        ));
+    }
     match fs::metadata(&log) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             info!(
