@@ -288,11 +288,22 @@ impl VhostUserBackend for Device {
             return self.drain(vring);
         }
         // Notifications are off while the queue is being emptied. Something may
-        // arrive just before they are on again, hence the loop.
+        // arrive just before they are on again, hence the loop. A stopped queue takes
+        // nothing, so it never empties: the loop must leave it, and not enable
+        // notifications, which write into the queue's memory. After a reset that memory
+        // is another boot's. The check of `ready` and the enabling are one step under the
+        // lock of the queue, which a stop (`GET_VRING_BASE`) takes too.
         loop {
             vring.disable_notification().map_err(io::Error::other)?;
             self.drain(vring)?;
-            if !vring.enable_notification().map_err(io::Error::other)? {
+            let more = {
+                let mut ring = vring.get_mut();
+                if !ring.get_queue().ready() {
+                    return Ok(());
+                }
+                ring.enable_notification().map_err(io::Error::other)?
+            };
+            if !more {
                 return Ok(());
             }
         }
@@ -592,11 +603,105 @@ fn other(e: &vhost_user_backend::Error) -> io::Error {
 #[cfg(test)]
 mod tests {
     use std::os::unix::net::UnixStream;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, RwLock, mpsc};
     use std::time::{Duration, Instant};
 
+    use fuse_backend_rs::api::server::Server;
+    use vhost_user_backend::{VhostUserBackend, VringMutex, VringT};
+    use vm_memory::{Bytes, GuestAddress, GuestAddressSpace, GuestMemoryAtomic, GuestMemoryMmap};
+    use vmm_sys_util::epoll::EventSet;
+
+    use crate::fuse::Fuse;
     use crate::store::{New, Options, ROOT, Store, create};
 
-    use super::serve;
+    use super::{Device, ExitEvents, Pool, REQUEST_QUEUES, Shared, Vring, serve};
+
+    const SIZE: u16 = 16;
+    const DESC: u64 = 0x0;
+    const AVAIL: u64 = 0x1000;
+    const USED: u64 = 0x2000;
+    const BUFFER: u64 = 0x3000;
+    const MEMORY: u64 = 0x4000;
+
+    /// A device over a new image, and its queue as a machine leaves it: ready, with
+    /// `EVENT_IDX` on, and one request in the available ring that nothing has taken.
+    fn device_with_a_request(
+        dir: &std::path::Path,
+    ) -> (Device, Vring, GuestMemoryAtomic<GuestMemoryMmap>) {
+        let image = dir.join("image");
+        create(&image, 0o755, 0, 0).unwrap();
+        let store = Store::open(&image, Options::default()).unwrap();
+        let memory = GuestMemoryAtomic::new(
+            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), MEMORY as usize)]).unwrap(),
+        );
+        let shared = Arc::new(Shared {
+            server: Server::new(Fuse(store)),
+            event_idx: AtomicBool::new(false),
+        });
+        let device = Device {
+            pool: Pool::new(1, &shared).unwrap(),
+            shared,
+            memory: RwLock::new(memory.clone()),
+            exits: ExitEvents::new(1 + REQUEST_QUEUES).unwrap(),
+        };
+        device.set_event_idx(true);
+        let vring = VringMutex::new(memory.clone(), SIZE).unwrap();
+        vring.set_queue_size(SIZE);
+        vring.set_queue_info(DESC, AVAIL, USED).unwrap();
+        vring.set_queue_next_avail(0);
+        vring.set_queue_event_idx(true);
+        vring.set_queue_ready(true);
+        {
+            let guest = memory.memory();
+            // One descriptor of 16 bytes at BUFFER, and one entry in the available ring.
+            guest.write_obj(BUFFER, GuestAddress(DESC)).unwrap();
+            guest.write_obj(16u32, GuestAddress(DESC + 8)).unwrap();
+            guest.write_obj(1u16, GuestAddress(AVAIL + 2)).unwrap();
+            // The `avail_event` after the used ring's entries: a loop that writes into it
+            // would change this marker, where zeroed memory would not show the write.
+            guest
+                .write_obj(0xABCDu16, GuestAddress(USED + 4 + 8 * SIZE as u64))
+                .unwrap();
+        }
+        (device, vring, memory)
+    }
+
+    fn guest_bytes(memory: &GuestMemoryAtomic<GuestMemoryMmap>) -> Vec<u8> {
+        let mut bytes = vec![0u8; MEMORY as usize];
+        memory
+            .memory()
+            .read_slice(&mut bytes, GuestAddress(0))
+            .unwrap();
+        bytes
+    }
+
+    /// A machine stops its queue while a request is in it, and nothing takes the request.
+    /// The queue loop must return. It used to spin: a stopped queue takes nothing, so the
+    /// loop went on, and each turn wrote into the queue's memory (the `avail_event` of the
+    /// used ring, which after a reset is the new boot's memory). A thread that spins there
+    /// hangs the daemon's join when the machine leaves, and no next machine is served.
+    #[test]
+    fn a_stopped_queue_with_requests_not_taken_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (device, vring, memory) = device_with_a_request(dir.path());
+        vring.set_queue_ready(false);
+        let before = guest_bytes(&memory);
+        let device = Arc::new(device);
+        let (worker, queue) = (device.clone(), vring.clone());
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(worker.handle_event(0, EventSet::IN, &[queue], 0));
+        });
+        let result = finished
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the queue loop did not return: it spins on a queue that is stopped");
+        result.expect("the queue loop failed");
+        assert!(
+            guest_bytes(&memory) == before,
+            "a stopped queue's memory was written"
+        );
+    }
 
     /// A machine leaves, and the sync that follows fails while the store is still
     /// open. Nothing has closed the store, so nothing says the image is consistent:
