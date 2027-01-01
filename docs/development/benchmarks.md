@@ -104,6 +104,65 @@ and the two are timed apart. The copies of that layer are forced to a real copy
 with `--reflink=never`; the disk is read after a sync, so a block that a copy
 shares adds nothing.
 
+## The slow disk
+
+`bench/run slow-disk` shows what writers see when the disk is slower than the cache: the writes per second over time,
+and the longest wait. It runs five scenarios, each in a VM of its own, with Flocon mounted by FUSE in the guest:
+
+| Scenario         | What runs                                                                                      |
+| ---------------- | ---------------------------------------------------------------------------------------------- |
+| `steady`         | 32 writers of 4 KiB at random offsets over 128 MiB                                             |
+| `light-heavy`    | 8 writers of 1 MiB beside one writer of 4 KiB every 50 ms                                      |
+| `reads-creates`  | 32 random writers beside reads that bypass the cache, file creations, lookups and read-ahead   |
+| `outside-reader` | 32 random writers; another program holds a read transaction on the image for a third of the run |
+| `tiny-creates`   | 16 threads: 1-byte writes, file creations and attribute changes                                |
+
+The disk is made in the guest, where the suite is root, so it needs no privilege on the host:
+
+-   **Speed.** Flocon runs in a cgroup whose `io.max` limits what it writes to 50 MB/s (`--write-mb-s`), the writeback
+    of its log and of its image included. Reads are not limited.
+-   **Flushes.** The disk is a dm-delay device that holds each flush for 4 ms (`--flush-ms`). The initramfs needs
+    `dm_delay` for it: run `bench/run image` once if your images are older than this command.
+-   **The host's disk is not in the figures.** QEMU ignores the flushes that reach the host file (`cache=unsafe`).
+
+Each VM first measures its disk from inside the cgroup, and the report gives the result beside the figures. The files
+are written without the limit and the image is complete before each window (`--seconds`, 60 by default) starts.
+`slow-disk.md` gives, per scenario: the operations per second (minimum, median, maximum), the latency (p50, p99,
+maximum), the longest wait of a change, the longest stretch in which no change completed, the largest size of the log
+file, the time the image took to be complete after the window, and the `flocon check` verdict. Then, second by second,
+the changes completed and the size of the log file, which SQLite does not shrink when it starts the log over. Above it
+all, the machine before and after the run, the commit (`FLOCON_COMMIT`) and the digest of the binary.
+
+The one-byte writes of `tiny-creates` are not direct: they land in the kernel's cache, which the mount writes back, so
+they rarely wait while the creations beside them do.
+
+```bash
+bin/heavy bash -c 'cargo build --release && FLOCON_COMMIT=$(git rev-parse HEAD) FLOCON_BIN=$CARGO_TARGET_DIR/release/flocon bench/run slow-disk'
+```
+
+It is a model of a disk, not a disk: no seek, no cost per write request, and no slow reads. One window per scenario is
+one sample: run it again before comparing two commits, and compare figures of the same machine only.
+
+### The freeze today
+
+Commit `7dc4a89`, 1 January 2027, one 60 s window per scenario. Intel i7-8700, 8 processors visible, host Linux 6.12.123,
+guest Linux 6.12.124, KVM. Each disk measured 47.9 to 49.1 MB/s and 4 ms for a write and its flush. The machine was
+busy: load from 15 to 40, and 24 to 34 containers of other work.
+
+| Scenario         | Longest wait of a change | Longest gap with no change | Log file at its largest | In the image after |
+| ---------------- | -----------------------: | -------------------------: | ----------------------: | -----------------: |
+| `steady`         |                   10.1 s |                     10.1 s |               2,521 MiB |             16.1 s |
+| `light-heavy`    |                    1.4 s |                      1.0 s |               3,407 MiB |             26.5 s |
+| `reads-creates`  |                    2.4 s |                      2.4 s |               3,254 MiB |             16.1 s |
+| `outside-reader` |                    0.4 s |                      0.4 s |               3,213 MiB |             17.6 s |
+| `tiny-creates`   |                    8.7 s |                      8.7 s |                 638 MiB |              0.4 s |
+
+-   In `steady`, no write completed for 10 s; in `tiny-creates`, nothing changed for stretches of 4 to 9 s.
+-   In `reads-creates`, a read waited 2.4 s too.
+-   In `light-heavy`, the light writer asks for about 20 writes a second and got a median of 4, each after 0.2 s.
+-   Where no long wait shows, the log ran away instead, and the stop paid for it. Whether a window holds a long wait
+    depends on when the background copy of the log ends, so it varies from run to run.
+
 ## Options
 
 | Option                         | Default | Meaning                                              |
