@@ -15,7 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
-from floconbench.guest import osbuild  # noqa: E402
+from floconbench.guest import osbuild, slowdisk  # noqa: E402
 from floconbench.guest.channel import Channel  # noqa: E402
 from floconbench.guest.context import Context  # noqa: E402
 from floconbench.guest.workloads import WORKLOADS  # noqa: E402
@@ -57,6 +57,8 @@ def main() -> int:
     params = parameters()
     in_vm = "socket" not in params
     channel = Channel.open_guest() if in_vm else Channel.open_socket(params["socket"])
+    if params["workload"] == "slow-disk":
+        return slowdisk.run(channel, params)  # it makes the disk and mounts Flocon itself
     try:
         if in_vm:
             mount_test(params)

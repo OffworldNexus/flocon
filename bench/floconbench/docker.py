@@ -71,7 +71,7 @@ def run_spec(spec: dict[str, Any], out: Path, suite: Path, limits: Limits) -> in
         command += ["--cap-add", "SYS_PTRACE"]
     if spec.get("pids_limit"):
         command += ["--pids-limit", str(spec["pids_limit"])]
-    if backend in FLOCON_BACKENDS:
+    if backend in FLOCON_BACKENDS or spec["kind"] == "slow-disk":
         command += ["-v", f"{flocon_binary()}:/opt/flocon:ro"]
     command += [image, "python3", "/suite/floconbench/inner/main.py"]
     try:
