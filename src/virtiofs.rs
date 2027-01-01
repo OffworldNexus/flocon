@@ -482,10 +482,11 @@ impl VhostUserBackend for Device {
         vrings: &[Vring],
         thread: usize,
     ) -> io::Result<()> {
-        // Each thread has one queue, whatever its number in the device.
-        let _ = thread;
+        // `queues_per_thread` gives thread `i` the queue `i` alone, so the thread's number is
+        // the queue's number in the device. The first argument is the queue's place among
+        // the thread's queues, which is always 0 here, and it does not name the queue.
         if let Err(e) = self.serve_queue(events, vrings) {
-            warn!("could not serve a queue: {e}");
+            warn!("could not serve queue {thread}: {e}");
         }
         Ok(())
     }

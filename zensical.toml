@@ -32,6 +32,7 @@ nav = [
   { "How it works" = "how-it-works.md" },
   { "Contributing" = [
     "contributing.md",
+    { "Architecture" = "development/architecture.md" },
     { "VM tests and benchmarks" = "development/benchmarks.md" },
     { "Stacked images" = "development/stacked-images.md" },
     { "Agentic harness" = "development/harness.md" },
