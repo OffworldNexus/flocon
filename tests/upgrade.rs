@@ -128,6 +128,22 @@ fn rolling_back(conn: &Connection) -> store::Result<()> {
     Ok(())
 }
 
+/// Format 5 to 6: rolls the transaction back, then writes outside one.
+fn rolling_back_then_writing(conn: &Connection) -> store::Result<()> {
+    conn.execute_batch(
+        "create table upgraded (what text); rollback; create table after_rollback (what text);",
+    )?;
+    Ok(())
+}
+
+/// Format 5 to 6: rolls the transaction back, then begins another one and writes.
+fn rolling_back_and_beginning(conn: &Connection) -> store::Result<()> {
+    conn.execute_batch(
+        "create table upgraded (what text); rollback; begin; create table after_rollback (what text);",
+    )?;
+    Ok(())
+}
+
 /// Format 5 to 6: fills the image up to its current size, then writes more than fits.
 fn filling_the_image(conn: &Connection) -> store::Result<()> {
     conn.execute_batch("create table upgraded (what blob);")?;
@@ -605,15 +621,53 @@ fn a_step_that_ignores_a_refused_commit_is_still_refused() {
 }
 
 #[test]
-fn a_step_that_rolls_back_is_refused_as_possibly_changing_the_image() {
+fn a_step_that_rolls_back_is_refused_and_leaves_no_trace() {
     let image = populated();
+    let before = bytes(&image.path);
     let Err(Error::Image(message)) = store::upgrade(&image.path, &[rolling_back as Step]) else {
         panic!("the upgrade went through")
     };
-    assert!(message.contains("ended the transaction"), "{message}");
-    assert!(message.contains("may have changed"), "{message}");
+    assert!(message.contains("unchanged"), "{message}");
+    assert!(message.contains("rolled back the transaction"), "{message}");
     assert_eq!(format_on_disk(&image.path), 5);
     assert!(!table_exists(&image.path, "upgraded"));
+    assert_eq!(bytes(&image.path), before);
+}
+
+/// A write after the rollback is outside any transaction, so its commit is refused,
+/// and the image stays byte for byte the same.
+#[test]
+fn a_step_that_writes_after_its_rollback_leaves_no_trace() {
+    let image = populated();
+    let before = bytes(&image.path);
+    let Err(Error::Image(message)) =
+        store::upgrade(&image.path, &[rolling_back_then_writing as Step])
+    else {
+        panic!("the upgrade went through")
+    };
+    assert!(message.contains("unchanged"), "{message}");
+    assert_eq!(format_on_disk(&image.path), 5);
+    assert!(!table_exists(&image.path, "upgraded"));
+    assert!(!table_exists(&image.path, "after_rollback"));
+    assert_eq!(bytes(&image.path), before);
+}
+
+/// A step that rolls back and then begins a transaction of its own is still refused:
+/// the upgrade must not commit that transaction.
+#[test]
+fn a_step_that_rolls_back_and_begins_again_is_refused() {
+    let image = populated();
+    let before = bytes(&image.path);
+    let Err(Error::Image(message)) =
+        store::upgrade(&image.path, &[rolling_back_and_beginning as Step])
+    else {
+        panic!("the upgrade went through")
+    };
+    assert!(message.contains("rolled back the transaction"), "{message}");
+    assert_eq!(format_on_disk(&image.path), 5);
+    assert!(!table_exists(&image.path, "upgraded"));
+    assert!(!table_exists(&image.path, "after_rollback"));
+    assert_eq!(bytes(&image.path), before);
 }
 
 #[test]

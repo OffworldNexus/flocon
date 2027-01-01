@@ -33,9 +33,10 @@ const APPLICATION_ID: i64 = 0x464c_434e;
 /// One change of the format, run by `upgrade` on an image of the format before
 /// it. All the steps of an upgrade run in one transaction: when one fails, or the
 /// process dies, all of their changes are rolled back. A step must neither commit
-/// nor roll back. While the steps run, a commit is refused, so a step that commits
-/// leaves no trace; a rollback ends the upgrade, and the image may have changed.
-/// It must depend on nothing but the image.
+/// nor roll back. While the steps run, every commit is refused, the implicit commit
+/// of a statement run outside a transaction too, so a step that commits or writes
+/// outside one leaves no trace. A rollback is refused as well, and the image is
+/// unchanged. It must depend on nothing but the image.
 pub type Step = fn(&Connection) -> Result<()>;
 /// The oldest format that `upgrade` starts from. Older images are refused: there
 /// is no compatibility with them.
@@ -532,10 +533,9 @@ pub fn upgrade(path: &Path, steps: &[Step]) -> Result<Upgrade> {
 }
 
 /// Runs the steps that the image lacks, and commits the upgrade, in one transaction.
-/// A failure before the commit leaves the image as it was. The exception is a step
-/// that rolls the transaction back itself: what it runs after that is in no
-/// transaction, so the image may have changed, and that is said. The commit itself
-/// may fail after the image was written, and then says that the image may be upgraded.
+/// A failure before the commit leaves the image as it was, and so does a step that
+/// rolls the transaction back: the upgrade refuses it. The commit itself may fail
+/// after the image was written, and then says that the image may be upgraded.
 fn run_steps(
     conn: &mut Connection,
     path: &Path,
@@ -544,11 +544,15 @@ fn run_steps(
     wanted: i64,
 ) -> Result<()> {
     // While the steps run, every commit is refused, so a step that commits leaves no
-    // trace. The hook is set before the transaction and stays in place: it lets the
-    // upgrade's own commit through once `commits_allowed` is set. Removing it instead
-    // would need `&mut Connection`, which a transaction does not hand out.
+    // trace; the implicit commit of a statement run outside a transaction is refused
+    // the same way. The hook is set before the transaction and stays in place: it lets
+    // the upgrade's own commit through once `commits_allowed` is set. Removing it
+    // instead would need `&mut Connection`, which a transaction does not hand out.
+    // A rollback by a step is seen by the rollback hook: the transaction is then not
+    // the upgrade's any more, and a later statement could commit outside it.
     let commits_allowed = Arc::new(AtomicBool::new(false));
     let refused = Arc::new(AtomicBool::new(false));
+    let rolled_back = Arc::new(AtomicBool::new(false));
     {
         let (allowed, refused) = (Arc::clone(&commits_allowed), Arc::clone(&refused));
         conn.commit_hook(Some(move || {
@@ -560,6 +564,9 @@ fn run_steps(
             !allow
         }))
         .map_err(|e| unchanged(path, wanted, e))?;
+        let rolled_back = Arc::clone(&rolled_back);
+        conn.rollback_hook(Some(move || rolled_back.store(true, Ordering::SeqCst)))
+            .map_err(|e| unchanged(path, wanted, e))?;
     }
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -575,7 +582,7 @@ fn run_steps(
             ),
         ));
     }
-    for (n, step) in steps.iter().enumerate() {
+    for step in steps {
         let result = step(&tx);
         // A step that ignores its refused commit may have begun another transaction,
         // which the upgrade would then commit: the refusal is decisive.
@@ -589,10 +596,14 @@ fn run_steps(
         // An error leaves the image as it was. SQLite rolls back some errors by itself,
         // such as a full disk, and that is no change of the image either.
         result.map_err(|e| unchanged(path, wanted, e))?;
-        // A step that rolled back has ended the transaction: what it runs after that
-        // is outside any transaction, so the upgrade stops here.
-        if tx.is_autocommit() {
-            return Err(ended(path, found + n as i64, "it returned without error"));
+        // A rollback by the step ends the upgrade's transaction, even when the step then
+        // begins another one: the upgrade must not commit that one.
+        if rolled_back.load(Ordering::SeqCst) {
+            return Err(unchanged(
+                path,
+                wanted,
+                "the step rolled back the transaction",
+            ));
         }
     }
     // What the steps leave must still be an image: the rules of the blocks are in
@@ -628,15 +639,6 @@ fn run_steps(
 fn unchanged(path: &Path, wanted: i64, why: impl Display) -> Error {
     Error::Image(format!(
         "{}: the upgrade to format {wanted} failed, and the image is unchanged: {why}",
-        path.display()
-    ))
-}
-
-/// A step that rolled the transaction back itself: what it runs after that is outside
-/// any transaction, so the image may have changed, and the upgrade stops.
-fn ended(path: &Path, from: i64, why: impl Display) -> Error {
-    Error::Image(format!(
-        "{} was not upgraded: the step from format {from} ended the transaction itself, so the image may have changed outside the upgrade ({why}). A step must neither commit nor roll back",
         path.display()
     ))
 }

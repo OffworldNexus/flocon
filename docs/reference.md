@@ -226,8 +226,8 @@ This version has no step, so it never upgrades an image. Where a version has a s
 one transaction: the image is either as it was, or fully upgraded, and the commit is the moment it is upgraded. A process
 that is killed, or a power cut, before the commit leaves the image as it was. After the commit, a power cut may still undo
 the upgrade, or lose the recent changes in the image's log, if the directory of the image could not be synced: the command
-then says so. If a power cut undid the upgrade, you run the command again. A step cannot commit: its commit is refused, and a
-step that rolls back stops the upgrade. See [troubleshooting](troubleshooting.md#upgrade-stops).
+then says so. If a power cut undid the upgrade, you run the command again. A step cannot commit or roll back: its commit is
+refused, and a rollback is refused too, so the image is as it was. See [troubleshooting](troubleshooting.md#upgrade-stops).
 
 In such a version, a row that references nothing is refused before any change is made. The check of the version that reads
 the image, `flocon check`, lists that row. No Flocon command repairs it: copy the files to a new image. After the steps, the

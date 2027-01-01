@@ -262,20 +262,21 @@ A damaged image that a failing disk or a badly made copy does not explain is a b
 
 This version of Flocon prints none of the messages below. It has no step for any format, so its `flocon upgrade` never
 changes an image's format: it only reports that an image is already in format 5, and refuses the other formats. If a crash
-left a log beside a format 5 image, it folds the log in, as `mount` does. The messages that this version does print are under
-[The image is refused](#the-image-is-refused), and in [upgrade](reference.md#upgrade).
+left a log beside a format 5 image, it folds the log into the image as `mount` does: apart from that fold, it changes no file
+or attribute. The messages that this version does print are under [The image is refused](#the-image-is-refused), and in
+[upgrade](reference.md#upgrade).
 
 Each message below needs a step, so it appears only in a later version that has one. A step runs in one transaction, and
 these messages come from that transaction, or from the directory sync after its commit. The reason is the part after the
 colon. In the headings, N is the format that the upgrade makes. F is the format that the image had before the upgrade: an
-upgrade that fails before its commit leaves the image in F, and the version that reads format F checks it with `flocon check`. S is the format
-that a step starts from, which is not F for a step after the first.
+upgrade that fails before its commit leaves the image in F, and the version that reads format F checks it with
+`flocon check`.
 
 ### `IMAGE: the upgrade to format N failed, and the image is unchanged: ...`
 
-The image is as it was, in format F. The reason is one of these: a step failed; a step tried to commit, and the commit was
-refused; the steps would leave the image without the triggers of its blocks, or with a row that references nothing; or the
-database failed before the commit, on a full or failing disk, or on a damaged image. Running `flocon upgrade 'IMAGE'` again
+The image is as it was, in format F. The reason is one of these: a step failed; a step tried to commit, or rolled back the
+transaction, and the upgrade refused it; the steps would leave the image without the triggers of its blocks, or with a row
+that references nothing; or the database failed before the commit, on a full or failing disk, or on a damaged image. Running `flocon upgrade 'IMAGE'` again
 gives the same result until the cause is gone. A step is part of the version that runs it, so if a step is at fault,
 report it.
 
@@ -284,14 +285,6 @@ report it.
 The image was damaged before the upgrade, and it is still in format F. The upgrade does not repair it, and no Flocon
 command does. `flocon check` with the version that reads format F prints the table and the row. The image stays refused
 until the row is gone, and the remedy is to copy the files to a new image with that version.
-
-### `IMAGE was not upgraded: the step from format S ended the transaction itself, so the image may have changed outside the upgrade (...)`
-
-A step of the upgrade rolled the transaction back, and then returned. What it ran after that was in no transaction, so each
-statement took effect at once, and may be in the image. The format is still F, so the image is not upgraded. A step must
-neither commit nor roll back: that is a fault of the version that runs the step, not of the image. Do not use the image
-until `flocon check` of the version that reads format F shows it consistent, and report the fault. A consistent image does
-not show that what the step changed is right.
 
 ### `IMAGE: the commit of the upgrade to format N failed (...): the image is upgraded only if the commit reached the disk. Run flocon upgrade 'IMAGE' again: ...`
 
@@ -302,8 +295,8 @@ The commit failed, for example on a full disk. Whether the change reached the di
 
 The upgrade is committed, and the image is in format N. Until the directory is synced, a power cut may still undo the
 upgrade, or lose the recent changes in the image's log. Running `flocon upgrade 'IMAGE'` does not sync the directory: when
-the image is already in format N, it only says so. If a power cut did undo the upgrade, the image is in format F again,
-and the same command upgrades it to format N.
+the image is already in format N, it only says so, and folds a leftover log into the image, as `mount` does. If a power cut
+did undo the upgrade, the image is in format F again, and the same command upgrades it to format N.
 
 ## Recent files are missing from a copied image
 

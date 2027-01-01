@@ -37,7 +37,8 @@
   check` reports a file where it differs from the blocks. A format 5 image made before these triggers existed has none,
   and is refused too.
 - **`flocon upgrade IMAGE`:** brings an image of format 5 or later to the current format, in one transaction, and says
-  what it did. No change of format exists yet, so an image of format 5 is already current, and the command only says so.
+  what it did. No change of format exists yet, so an image of format 5 is already current: the command says so, and folds a
+  leftover log into the image, as `mount` does, and changes no other file or attribute.
   Mount, `virtiofs` and `check` refuse an image of another format, and change nothing in it. See
   [upgrade](docs/reference.md#upgrade).
 - **Logging:** messages go to standard error in a terminal, to the journal (or to syslog where there is no journal) with
