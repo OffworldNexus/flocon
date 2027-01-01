@@ -51,6 +51,9 @@
 - **Performance figures:** the speed picture, the [performance](docs/performance.md) page and the
   [stacked images](docs/development/stacked-images.md) page are measured again on this version, in one session on one
   machine, with the commit of each figure on its page. These are early benchmarks: take them with a grain of salt.
+- **Backups made with `vacuum into` need one more command:** that copy is in rollback-journal mode, and Flocon refuses to open
+  it, since its flushes are made on the log. Run `sqlite3 COPY 'pragma journal_mode = wal'` on it, as the
+  [backups](docs/durability.md#backups) section now says. A copy made as 0.2.0 documented is refused until you do.
 
 ## 0.2.0 (2026-12-28)
 

@@ -433,6 +433,19 @@ impl Store {
         let cache = options.cache_mib.max(4) * 1024;
         let readers = options.readers.max(1);
         let mut conn = schema::open(path, cache / 2)?;
+        // The store commits and flushes the log, and the flush of `fsync` is the
+        // durability point only in WAL mode. `vacuum into` writes its copy in
+        // rollback mode, whatever the image was, and a writer waits for every reader
+        // of such an image; the docs say how to make the copy a log image.
+        let mode: String = conn.query_row("pragma journal_mode", [], |r| r.get(0))?;
+        if mode != "wal" {
+            return Err(Error::Image(format!(
+                "{} is not in WAL mode (its journal_mode is {mode}): a copy made with `vacuum into` is not. \
+                 Run `sqlite3 '{}' 'pragma journal_mode = wal'`, then open it again: docs/durability.md says how.",
+                path.display(),
+                path.display()
+            )));
+        }
         let wal_pages = Arc::new(AtomicI32::new(0));
         let counter = wal_pages.clone();
         conn.wal_hook(Some(move |_: &mut rusqlite::hooks::Wal, pages| {

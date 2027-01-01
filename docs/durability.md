@@ -118,7 +118,12 @@ To back up without stopping, let SQLite do it. It sees everything up to the last
 
 ```bash
 sqlite3 disk.flocon "vacuum into 'backup.flocon'"
+sqlite3 backup.flocon "pragma journal_mode = wal"
 ```
+
+`vacuum into` writes its copy in rollback-journal mode, whatever the image was. Flocon refuses such a copy, and its message names
+the second command. Run that command before the copy is mounted; a copy made by an earlier version of these instructions needs
+it too. Then the copy is a log image, like the original, and it opens.
 
 !!! warning "Not on a network share"
 

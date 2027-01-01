@@ -847,6 +847,42 @@ fn opening_an_image_changes_nothing_in_it() {
     );
 }
 
+/// The backup that docs/durability.md documents is a `vacuum into`, which writes its copy
+/// in rollback-journal mode, whatever the image was. Committed in that mode, a write
+/// waits for every reader of the image, and after ten seconds the store stops. So the
+/// store refuses such a copy, and says how to make it a log image; the copy then opens,
+/// and its flushes go to the log, where they are made.
+#[test]
+fn a_copy_made_by_vacuum_into_opens_only_in_wal_mode() {
+    let image = image();
+    let store = open(&image);
+    store.create(ROOT, b"a", &file(0o644)).unwrap();
+    close(&image, &store);
+    let copy = image.path.with_file_name("copy");
+    rusqlite::Connection::open(&image.path)
+        .unwrap()
+        .execute("vacuum into ?1", [copy.to_str().unwrap()])
+        .unwrap();
+    match Store::open(&copy, Options::default()) {
+        Err(Error::Image(message)) => {
+            assert!(message.contains("WAL mode"), "{message}");
+            assert!(message.contains("journal_mode"), "{message}");
+        }
+        other => panic!("a copy in rollback mode was opened: {:?}", other.err()),
+    }
+    let mode: String = rusqlite::Connection::open(&copy)
+        .unwrap()
+        .query_row("pragma journal_mode = wal", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    let store = Store::open(&copy, Options::default()).unwrap();
+    let b = store.create(ROOT, b"b", &file(0o644)).unwrap().ino;
+    store.write_file(b, 0, &[7; 1000], false).unwrap();
+    store.sync().unwrap();
+    store.close().unwrap();
+    assert_eq!(check(&copy).unwrap(), Vec::<String>::new());
+}
+
 /// A format number that this version does not read is refused, and the message says
 /// which number the image has.
 #[test]
