@@ -1853,12 +1853,25 @@ mod tests {
     #[test]
     fn a_reader_that_closes_last_keeps_a_confirmed_commit_when_the_image_sync_succeeds() {
         let (_dir, path, store, reader, _on_disk) = partly_copied_image();
+        let log = format!("{}-wal", path.display());
+        // A reader that runs a query is attached to the image: until then SQLite has not opened
+        // the log for it, so it does not keep the log from the store's own connections.
         let last = rusqlite::Connection::open(&path).unwrap();
+        last.execute_batch("begin; select count(*) from inode; commit")
+            .unwrap();
         drop(reader);
         checkpoint(&store).unwrap();
         store.close().unwrap();
         drop(store);
+        assert!(
+            Path::new(&log).exists(),
+            "the store's connections deleted the log while a reader was attached: the reader was not attached"
+        );
         drop(last);
+        assert!(
+            !Path::new(&log).exists(),
+            "the last reader did not delete the log: it was not the last to close"
+        );
         let reopened = Store::open(&path, Options::default()).unwrap();
         assert!(
             holds_data_of_a(&reopened),
