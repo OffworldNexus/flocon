@@ -112,9 +112,9 @@ used to remove it, without any error:
 
 - **The last connection closes.** SQLite deletes the log when no connection is left. Flocon's own connections never fold
   the log, nor delete it, after a failed flush or after a failed sync that SQLite reports, and its background copy stops
-  too. A program that reads the image and closes last can still delete the `-wal`. The kept name then holds the log, and
-  the image stays refused. Without a kept name, the log is the only copy.
-  Its copy of the log into the image is skipped, as the index says it was made, and the confirmed commits are gone.
+  too. A program that reads the image and closes last can still delete the `-wal`: its copy of the log into the image is then
+  skipped, as the index says it was made, so the confirmed commits that the image lacks are lost unless the kept name holds
+  them. The kept name then holds the log, and the image stays refused. Without a kept name, the log is the only copy.
 - **Flocon starts again while another program is still attached.** The index that the two share still says that the copy
   was made. The new start copies only what came after it, and the next change starts the log over.
 - **Flocon starts again after a failed flush of the log.** The kernel dropped the pages of the log that the flush could not

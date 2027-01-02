@@ -1884,9 +1884,8 @@ mod tests {
             "the sync of the image must fail"
         );
         assert!(store.close().is_err(), "a stop after a failure must fail");
-        // Before the process lets go of the image. Dropping the store closes its last
-        // connections: in this simulation the last one copies the log and deletes it,
-        // which the kernel may or may not allow (docs/durability.md says so).
+        // Taken before the process lets go of the image. Dropping the store does not copy the
+        // log into the image or delete it: its connections keep it, as `retain` says.
         let copies = tempfile::tempdir().unwrap();
         let copy = copies.path().join("image");
         std::fs::copy(&path, &copy).unwrap();
@@ -1951,10 +1950,17 @@ mod tests {
             "the sync of the image must fail"
         );
         assert!(store.close().is_err(), "a stop after a failure must fail");
+        // A reader of the image, attached while the store lets go of it, and the last connection
+        // to close: SQLite's own close then copies the log and deletes it.
+        let last = rusqlite::Connection::open(&path).unwrap();
+        last.execute_batch("begin; select count(*) from inode; commit")
+            .unwrap();
         drop(store);
-        // A program that closes the image last deletes its log, as SQLite does when it is the
-        // last connection. Flocon's connections do not stop that, so the name is removed here.
-        std::fs::remove_file(format!("{}-wal", path.display())).unwrap();
+        drop(last);
+        assert!(
+            !Path::new(&format!("{}-wal", path.display())).exists(),
+            "the closing reader did not delete the log: the case is not reproduced"
+        );
         refused_with_kept_log(&path);
         let (_copies, copy) = copy_of_the_pair(&path);
         let recovered = Store::open(&copy, Options::default()).unwrap();
@@ -2100,8 +2106,9 @@ mod tests {
 
     /// A close that returns the error of a failed flush has the kept name made first, also when
     /// the flush could not link it: the copy is then the only way to the name, and `close` makes
-    /// it. The failure is set directly, with no flush to race: the link is refused, and without
-    /// `keep_pending` the close returns its error with no name beside the image.
+    /// it. The failure is set directly, with no flush to race. The name is a copy here, the way
+    /// `keep_pending` makes it: without `keep_pending` the close returns its error with no name
+    /// beside the image.
     #[test]
     fn a_close_after_a_failed_flush_without_hard_links_makes_the_kept_name() {
         let dir = tempfile::tempdir().unwrap();
@@ -2114,7 +2121,6 @@ mod tests {
         };
         store.create(ROOT, b"f", &new).unwrap();
         store.sync().unwrap();
-        lock(&FAIL_NEXT_LINK).push(kept_log(&store.path));
         // What a failed flush sets, in the order it sets it, but without its link.
         store.must_keep.store(true, Ordering::Release);
         store.retain.store(true, Ordering::Relaxed);
@@ -2152,7 +2158,14 @@ mod tests {
             store.commit(&mut w).unwrap();
         }
         store.mark_failed(&Error::Errno(libc::EIO));
-        lock(&store.signals).checkpoint = true;
+        // The checkpointer of `open` would take the request: it ends first, and the request is
+        // then made to a checkpointer of this test alone.
+        store.join_threads();
+        {
+            let mut signals = lock(&store.signals);
+            signals.closing = false;
+            signals.checkpoint = true;
+        }
         let shared = &store;
         std::thread::scope(|s| {
             let (done, finished) = std::sync::mpsc::channel();
