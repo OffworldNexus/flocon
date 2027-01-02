@@ -283,6 +283,28 @@ Give the container enough memory to keep it there (`--memory 8g`), and check tha
 uv run --no-project python bench/write-cost.py bench/results/NAME/results.json
 ```
 
+**Which pages a flushed write writes.** `bench/flush-pages.py` mounts a new image with
+the binary under test, makes 4 KiB writes each followed by `fdatasync`, and names every
+page the commit writes by the table or index that owns it. It reads the frames of the
+log (`<image>-wal`), whose headers give the page numbers, and maps each page with the
+`dbstat` virtual table. Copy-back is the distinct pages of each log generation, which a
+checkpoint writes into the image once. It needs no VM, and it runs in a scratch directory
+under `/tmp/opencode`:
+
+```bash
+bin/heavy bash -c 'cargo build --release && FLOCON_BIN=$CARGO_TARGET_DIR/release/flocon uv run --no-project python bench/flush-pages.py --scenario filled --ops 6000 --out bench/results/NAME-filled.json'
+```
+
+`--scenario filled` is the workload of `small-writes`: the 1 GiB file is filled with 1 MiB
+writes and synced, then 4 KiB writes at random offsets each take an `fdatasync`.
+`--scenario sparse` writes 4 KiB into a sparse file, where each write adds a block, and
+`--scenario overwrite` replaces 4 KiB blocks that were already written. `--direct` sends
+the exact `--size` to the daemon (buffered writes that do not extend the file reach it as
+whole pages), so a size below 4 KiB needs it. The script prints, per object, the log images,
+the copy-back and the pages written per operation. The copy-back of the last log generation
+is written by the unmount, after the last operation: it is in the per-operation table, and
+not in the bytes measured during the operations.
+
 **Verdicts.** `compare` calls a change real when all of this is true:
 
 1.  both sides have at least 3 good runs;
