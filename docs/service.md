@@ -35,9 +35,10 @@ sudo systemctl enable --now flocon-mount@data.service
 The service is ready once the filesystem is mounted, so a unit that depends on it starts after the mount. `enable --now`
 returns at that point. A start that takes longer than the default 90 seconds is waited for, up to ten minutes
 (`TimeoutStartSec` in the units). At boot the image is mounted again, and at a shutdown the unit stops it. If the last stop
-failed on a failed flush, that boot starts on the original. If a failed sync of the image kept its log as `IMAGE-wal.failed`,
-the unit refuses the image instead, and fails with the reason: recover from a copy of the image and its log, as
-[after a failed flush](durability.md#after-a-failed-flush) says, and do not remove the kept name to make the unit start.
+failed on a failed flush, and no link or copy of its log could be made, that boot starts on the original: see
+[what a start still opens](durability.md#what-a-start-still-opens). If a failed flush or sync of the image kept its log as
+`IMAGE-wal.failed`, the unit refuses the image instead, and fails with the reason: recover from a copy of the image and its
+log, as [after a failed flush](durability.md#after-a-failed-flush) says, and do not remove the kept name to make the unit start.
 Otherwise, stop the unit before it starts, or disable it, and do the same.
 
 ## Set up a server for virtual machines
@@ -128,10 +129,10 @@ What is left after a failed stop depends on the cause:
 
 - **The log cannot be folded into the image.** A reader still holds the image, or a full disk stops the store. The mount
   is then gone: the stop unmounts first, and only then fails to complete the image. The changes are in the log, and the
-  message names the file: the `-wal` beside the image, or `IMAGE-wal.failed` when a failed sync kept it. Do not copy the
-  image without that file. If a flush failed, stop here: copy the image and that file as a pair, and recover from the copy,
+  message names the file: the `-wal` beside the image, or `IMAGE-wal.failed` when a failed flush or sync kept it. Do not copy
+  the image without that file. If a flush failed, stop here: copy the image and that file as a pair, and recover from the copy,
   as [after a failed flush](durability.md#after-a-failed-flush) says. Do not start the unit on the original. A reader that
-  closes last can delete the `-wal` after a failed flush, which is why a failed sync of the image keeps the log as
+  closes last can delete the `-wal` after a failed sync of the image, which is why that failure keeps the log as
   `IMAGE-wal.failed`, and the unit refuses the image while that name exists.
 
   Otherwise, when the reader has ended, or the disk has room again, start the unit, which reads the log, and then stop it

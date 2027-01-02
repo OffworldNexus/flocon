@@ -64,12 +64,19 @@
   the kept name or the partial copy exists, and it is recovered from a copy as
   [after a failed flush](docs/durability.md#after-a-failed-flush) says. A stop that only waits for a reader, and a copy that
   fails for space, keep nothing new.
-- **A failure that keeps no synced second name keeps the log beside the image:** after a failed flush of the log, a failed
-  first sync of the log at a start, a failed sync of the image whose name cannot be kept, or a failed sync of the directory
-  after the name was made, no connection of Flocon deletes the `-wal` when the store closes. Flocon's own last close no
-  longer folds it into the image either. A program that reads the image and closes last can still delete it. Without a
-  kept name or a partial copy, nothing refuses the image in a start: recover from a copy of the image and its log as a pair,
-  and do not start on the original: see [after a failed flush](docs/durability.md#after-a-failed-flush).
+- **A failed flush of the log keeps its log, and a start after it is refused:** after a failed flush of the log, the log gets
+  the same second name, `IMAGE-wal.failed`, and the next start refuses the image and says how to recover. A start appends
+  after the pages that the failed flush could not write, and its sync would succeed without writing them again, so the start
+  is refused as a failed sync of the image is. The first sync of a start that fails is kept the same way. Where no second
+  name can be made, nothing refuses the start: the `-wal` beside the image is then the only copy, and
+  [what a start still opens](docs/durability.md#what-a-start-still-opens) lists that case and the others.
+- **A failure that keeps no synced second name keeps the log beside the image:** a failed sync of the directory after the
+  name was made, or a failed sync of the image whose name cannot be kept, and every failed flush of the log or sync that
+  SQLite reports, leave the `-wal` beside the image: no connection of Flocon deletes it or folds it into the image when the
+  store closes, and the kept name, once made, is never removed by Flocon. A program
+  that reads the image and closes last can still delete it. Without a kept name or a partial copy, nothing refuses the image
+  in a start: recover from a copy of the image and its log as a pair, and do not start on the original: see
+  [after a failed flush](docs/durability.md#after-a-failed-flush).
 
 ## 0.2.0 (2026-12-28)
 
