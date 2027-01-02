@@ -1931,6 +1931,49 @@ fn umount_does_not_call_an_image_complete_while_its_kept_log_exists() {
     );
 }
 
+/// A copy of the log that was interrupted leaves its partial name beside the image, and `flocon
+/// umount` does not call the image complete while that name exists: it fails, and names the
+/// partial copy. Here the name is made as half of the log, while the image is mounted, which is
+/// the state an interrupted copy leaves behind. The image then stays refused.
+#[test]
+#[ignore = "needs /dev/fuse and the right to mount: run by tests/conformance/run"]
+fn umount_does_not_call_an_image_complete_while_a_copy_of_its_log_is_interrupted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mount = Mount::new(dir.path());
+    let file = create(&mount.file());
+    assert!(write_blocks(&file, 0, 16).is_empty());
+    file.sync_all().expect("fsync before the stop");
+    drop(file);
+    let image = fs::canonicalize(&mount.image).unwrap();
+    let log = log_of(&image);
+    let partial = PathBuf::from(format!("{}-wal.failed.partial", image.display()));
+    let whole = fs::read(&log).unwrap();
+    assert!(!whole.is_empty(), "the log holds the synced blocks");
+    fs::write(&partial, &whole[..whole.len() / 2]).unwrap();
+    let pids = mount.daemons();
+    let out = flocon(&["umount", path(&mount.mnt)]);
+    report(&out);
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        !out.status.success(),
+        "umount called the image complete while a copy of its log is interrupted: {said}"
+    );
+    assert!(
+        said.contains(&partial.display().to_string()),
+        "the message does not name the partial copy {}: {said}",
+        partial.display()
+    );
+    wait_gone(&pids);
+    assert!(!is_mounted(&mount.mnt), "the failed umount left a mount");
+    let check = flocon(&["check", path(&image)]);
+    report(&check);
+    let refused = String::from_utf8_lossy(&check.stderr).into_owned();
+    assert!(
+        !check.status.success() && refused.contains("was interrupted"),
+        "check opened the image while a copy of its log is interrupted: {refused}"
+    );
+}
+
 /// A program that still has a file open keeps its mount: `flocon umount` fails, leaves the mount
 /// in place with its daemon serving it. Once the program lets go, `flocon umount` succeeds.
 #[test]

@@ -58,11 +58,17 @@
   says. A copy made with the 0.2.0 instructions is image format 2, which this version does not read: run the command on it before
   mounting it with 0.2.0. Any other image in rollback mode, such as one another SQLite tool wrote, is refused the same way.
 - **A failed sync of the image keeps its log:** the log gets a second name, `IMAGE-wal.failed`, beside the image, a hard link
-  to the same file (a copy where there are no hard links, made under `IMAGE-wal.failed.partial` and renamed once whole). A
-  reader that closes last, or a start beside a reader, can no longer lose the commits that the failed sync left only in the
-  log. The image is refused while either name exists, `flocon umount` does not report it complete while the kept name exists,
-  and it is recovered from a copy as [after a failed flush](docs/durability.md#after-a-failed-flush) says. A stop that only
-  waits for a reader, and a copy that fails for space, keep nothing new.
+  to the same file (a copy where there are no hard links, made under `IMAGE-wal.failed.partial` and renamed once whole). When
+  that name is kept, a reader that closes last, or a start beside a reader, can no longer lose the commits that the failed
+  sync left only in the log. The image is refused while either name exists, `flocon umount` does not report it complete while
+  the kept name or the partial copy exists, and it is recovered from a copy as
+  [after a failed flush](docs/durability.md#after-a-failed-flush) says. A stop that only waits for a reader, and a copy that
+  fails for space, keep nothing new.
+- **A failure without a second name keeps the log beside the image:** after a failed flush of the log, or a failed sync of
+  the image whose name cannot be kept, no connection of Flocon deletes the `-wal` when the store closes. Flocon's own last
+  close no longer folds it into the image either. A program that reads the image and closes last can still delete it. After
+  a failed flush of the log nothing refuses the image in a start, so recover from a copy of the image and its log as a pair,
+  and do not start on the original: see [after a failed flush](docs/durability.md#after-a-failed-flush).
 
 ## 0.2.0 (2026-12-28)
 

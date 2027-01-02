@@ -120,8 +120,8 @@ copies while no Flocon process uses the image (see [backups](durability.md#backu
 
 The message is `IMAGE is not opened: a failed sync of the image kept its log as IMAGE-wal.failed. ...`, or, when a copy of
 the log was interrupted, `IMAGE is not opened: a copy of its log was interrupted ... IMAGE-wal.failed.partial ...`. `mount`,
-`virtiofs` and `check` all refuse the image this way, and `umount` fails while the kept name exists, even when the `-wal` has
-gone. Each message names the file to recover from.
+`virtiofs` and `check` all refuse the image this way, and `umount` fails while the kept name or the partial copy exists, even when
+the `-wal` has gone. Each message names the file to recover from.
 
 A sync of the image failed while Flocon was running, after the log was copied into the image. The messages of that run say
 so: `the log ... is kept as IMAGE-wal.failed`, `cannot keep the log ...`, or an error from the disk. The image alone may lack
