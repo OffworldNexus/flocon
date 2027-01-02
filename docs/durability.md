@@ -109,7 +109,9 @@ durable, and the kernel drops them with the failed sync. The log is then the onl
 used to remove it, without any error:
 
 - **The last connection closes.** SQLite deletes the log when no connection is left. Flocon's own connections do not do
-  this once a failure has stopped the store (see below), but a program that reads the image and closes last still can.
+  this once a failure has stopped the store without keeping the log under a second name (see below). When the log was kept
+  under one, a close may delete the `-wal`, and the kept name holds the log. A program that reads the image and closes last
+  can delete it in either case.
   Its copy of the log into the image is then skipped, as the index says it was made, and the confirmed commits are gone.
 - **Flocon starts again while another program is still attached.** The index that the two share still says that the copy
   was made. The new start copies only what came after it, and the next change starts the log over.
@@ -123,11 +125,12 @@ Flocon then refuses the image while it exists. A death before the link or the co
 the image is then the only copy.
 
 A failure that does not keep the log under a second name, or keeps it under one whose directory entry is not synced, does not
-remove the log either. That is a failed flush of the log itself, a failed sync of the image where the kept name cannot be
-made, or a failed sync of the directory after the name was made. Then the connections of the stopped store are told not to fold the log into the image or to delete it
-when they close, so the `-wal` beside the image stays, and it is the log to recover from. A start refuses the image only while
-the kept name or a partial copy exists. Without either, a start opens the image and replays the `-wal`, which is why the
-steps below say not to start on the original.
+remove the log either. That is a failed flush of the log itself, a failed first sync of the log at a start, a failed sync of
+the image where the kept name cannot be made, or a failed sync of the directory after the name was made. Then the
+connections of the stopped store are told not to fold the log into the image or to delete it when they close, so the `-wal`
+beside the image stays, and it is the log to recover from. A start refuses the image only while the kept name or a partial
+copy exists. Without either, a start opens the image and replays the `-wal`. With another program still attached, that can
+lose data, as described above, so the steps below say not to start on the original.
 
 While the kept name exists, `mount`, `virtiofs` and `check` refuse the image, and `umount` does not report it complete, even
 when the `-wal` has been deleted. The same holds while a partial copy exists. Each refusal names the file to recover from.

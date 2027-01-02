@@ -511,6 +511,10 @@ static FAIL_NEXT_COPY: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 /// loses power before the directory is synced would report.
 #[cfg(test)]
 static FAIL_NEXT_DIR_SYNC: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// Test seam: the sync of the log that a start makes, for the image armed here, fails with `EIO`.
+/// Keyed on the path: the descriptor of the log does not exist before the start opens it.
+#[cfg(test)]
+static FAIL_NEXT_OPEN_SYNC: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 /// Whether `name` is armed in one of the seams above, and disarms it.
 #[cfg(test)]
@@ -728,8 +732,27 @@ impl Store {
             threads: Mutex::default(),
             image: Mutex::new(Some(image)),
         });
-        fdatasync(&store.wal)
-            .map_err(|e| Error::Image(format!("cannot sync {}: {e}", wal_path.display())))?;
+        let synced = {
+            // Test seam: a refusal of the first sync of the log, for the image armed here.
+            #[cfg(test)]
+            let refused = armed(&FAIL_NEXT_OPEN_SYNC, path);
+            #[cfg(not(test))]
+            let refused = false;
+            if refused {
+                Err(std::io::Error::from_raw_os_error(libc::EIO).into())
+            } else {
+                fdatasync(&store.wal)
+            }
+        };
+        if let Err(e) = synced {
+            // The store is dropped on this return, with all its connections. No second name
+            // holds the log, so the store must be marked as keeping it: see `Drop for Store`.
+            store.fail(&e);
+            return Err(Error::Image(format!(
+                "cannot sync {}: {e}",
+                wal_path.display()
+            )));
+        }
         let spawn = |name: &'static str, run: fn(&Store)| {
             #[cfg(test)]
             {
@@ -2269,6 +2292,27 @@ mod tests {
         let store = Store::open(&path, Options::default())
             .expect("a failed open leaves no lock on the image");
         store.close().unwrap();
+    }
+
+    /// The sync of the log that a start makes fails. The open fails, and the store it drops
+    /// must not let its last connection fold the log into the image and delete it: no second
+    /// name holds that log, so the `-wal` beside the image is the only copy left.
+    #[test]
+    fn a_start_whose_log_sync_fails_does_not_delete_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image");
+        create(&path, 0o755, 0, 0).unwrap();
+        let canonical = path.canonicalize().unwrap();
+        lock(&FAIL_NEXT_OPEN_SYNC).push(canonical.clone());
+        assert!(
+            Store::open(&path, Options::default()).is_err(),
+            "the sync of the log failed, so the start fails"
+        );
+        assert!(
+            beside(&canonical, "-wal").exists(),
+            "the last connection of a failed start deleted the log"
+        );
+        assert!(!kept_log(&path).exists(), "a failed start kept a name");
     }
 
     /// A batch of an erasure takes its bytes out of the allocation that readers see,

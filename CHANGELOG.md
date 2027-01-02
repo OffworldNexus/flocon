@@ -64,10 +64,11 @@
   the kept name or the partial copy exists, and it is recovered from a copy as
   [after a failed flush](docs/durability.md#after-a-failed-flush) says. A stop that only waits for a reader, and a copy that
   fails for space, keep nothing new.
-- **A failure without a second name keeps the log beside the image:** after a failed flush of the log, or a failed sync of
-  the image whose name cannot be kept, no connection of Flocon deletes the `-wal` when the store closes. Flocon's own last
-  close no longer folds it into the image either. A program that reads the image and closes last can still delete it. After
-  a failed flush of the log nothing refuses the image in a start, so recover from a copy of the image and its log as a pair,
+- **A failure that keeps no synced second name keeps the log beside the image:** after a failed flush of the log, a failed
+  first sync of the log at a start, a failed sync of the image whose name cannot be kept, or a failed sync of the directory
+  after the name was made, no connection of Flocon deletes the `-wal` when the store closes. Flocon's own last close no
+  longer folds it into the image either. A program that reads the image and closes last can still delete it. Without a
+  kept name or a partial copy, nothing refuses the image in a start: recover from a copy of the image and its log as a pair,
   and do not start on the original: see [after a failed flush](docs/durability.md#after-a-failed-flush).
 
 ## 0.2.0 (2026-12-28)

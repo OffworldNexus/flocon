@@ -294,7 +294,8 @@ again when no other program has the image open: then the index that the connecti
 another program attached, the index keeps what SQLite noted, and the start does not copy what was already noted.
 
 Today's code sets the flag only for a store that failed without a second name for its log: a failed flush of the log, or a
-failed sync of the image whose kept name cannot be made or whose directory sync fails (#189). It is set on every connection
+failed sync of the image whose kept name cannot be made or whose directory sync fails, or a failed first sync of the log at a
+start (#189). It is set on every connection
 of the store when the store is dropped, so a close deletes nothing of that log. It does not open every connection with the
 flag, and it does not lift the flag in a clean stop, which is the rule above and still to come (#171). When a sync of the
 image fails and the kept name is made, the log is kept under a second name, and refused until recovered (#180). The kept name
