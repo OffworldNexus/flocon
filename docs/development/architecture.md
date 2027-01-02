@@ -292,8 +292,10 @@ opened with `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`, which forbids both the copy and 
 stop lifts it, on the last connection, once the image is flushed and no failure is recorded. The next start copies the whole log
 again when no other program has the image open: then the index that the connections share is rebuilt from the log. With
 another program attached, the index keeps what SQLite noted, and the start does not copy what was already noted. Today's code
-has neither `NO_CKPT_ON_CLOSE` nor this rule, and the loss that follows is measured in
-[after a failed flush](../durability.md#after-a-failed-flush-with-another-program-reading-the-image).
+has neither `NO_CKPT_ON_CLOSE` nor this rule. It keeps the log under a second name when a sync of the image fails, and refuses
+the image until that log is recovered (#180). The kept name is never deleted by a close and never replayed by a start; the
+`-wal` name may be deleted by a close, and the kept name then holds the log alone, or the same file as the `-wal` when both
+share one. The loss without it is described in [after a failed flush](../durability.md#after-a-failed-flush).
 
 ### Why nothing can wait for ever
 
@@ -455,10 +457,11 @@ What it decides:
 - **Reads of a file that is being written.** The column "Design" above does not include them: its reads were all of
   committed files. They go to the writer, so they cost one handoff, and they share one thread with the changes.
 - **A failure while another program reads the image.** If that program closes the image last, after Flocon is gone, its own
-  SQLite may delete the log in the way described above. Flocon cannot forbid it. Today's code has the same gap, and it is
-  reproduced: `a_reader_that_closes_last_after_a_failed_image_sync_takes_a_confirmed_commit` and
-  `a_restart_beside_a_reader_after_a_failed_image_sync_loses_a_confirmed_commit` in `src/store/mod.rs`. What a user does
-  about it is in [durability](../durability.md#after-a-failed-flush-with-another-program-reading-the-image).
+  SQLite may delete the log in the way described above. Flocon cannot forbid it. Today's code does not forbid it either,
+  and keeps the log under a second name when a sync of the image fails instead (#180): the tests
+  `a_reader_that_closes_last_after_a_failed_image_sync_keeps_the_confirmed_commit` and
+  `a_restart_beside_a_reader_after_a_failed_image_sync_is_refused_and_keeps_the_log` in `src/store/mod.rs` show the data
+  kept. What a user does about it is in [durability](../durability.md#after-a-failed-flush).
 - **One set of queues for data and names.** The prototype had a second one for names. Here a change of names waits in the
   queue of its directory. The second set comes back only if the benchmark shows that it is needed.
 - **Virtual machines:** the cost of a handoff was measured on a local mount only. Today a queue's thread runs one request

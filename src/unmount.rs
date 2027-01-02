@@ -76,10 +76,11 @@ pub fn unmount(mount_point: &Path) -> Result<(), String> {
         .map_err(|e| format!("cannot test the lock of {}: {e}", image.display()))?;
     if !held {
         return Err(format!(
-            "no process serves {}, so {} is not a mount of it: a crashed Flocon leaves its mount behind. Remove the mount with fusermount3 -u, then check {}, which holds the changes that are not in the image if it exists",
+            "no process serves {}, so {} is not a mount of it: a crashed Flocon leaves its mount behind. Remove the mount with fusermount3 -u, then check {}, which holds the changes that are not in the image if it exists, and {} too if a failed sync of the image kept its log there: docs/troubleshooting.md says how",
             image.display(),
             mount_point.display(),
-            log.display()
+            log.display(),
+            crate::store::kept_log(&image).display()
         ));
     }
     if let Err(why) = detach(&mount_point) {
@@ -98,6 +99,28 @@ pub fn unmount(mount_point: &Path) -> Result<(), String> {
     // A store holds the lock until its stop has ended, so this waits for the stop, clean or not.
     lock_file(&served, libc::LOCK_EX)
         .map_err(|e| format!("cannot wait for {}: {e}", image.display()))?;
+    // A failed sync of the image keeps its log under another name, or a copy of it was interrupted (see
+    // `store::keep_log`). The image is then not complete, even when the log beside it has been deleted,
+    // as a last close may do.
+    let kept = crate::store::kept_log(&image);
+    if fs::symlink_metadata(&kept).is_ok() {
+        return Err(format!(
+            "unmounted {}, but {} is not complete: a failed sync of the image kept its log as {}. Do not copy the image without that file, and recover from a copy of the image and that file, as docs/troubleshooting.md says",
+            mount_point.display(),
+            image.display(),
+            kept.display()
+        ));
+    }
+    let partial = crate::store::partial_log(&image);
+    if fs::symlink_metadata(&partial).is_ok() {
+        return Err(format!(
+            "unmounted {}, but {} is not complete: a copy of its log was interrupted, and {} is incomplete. Recover from the -wal beside the image, if it exists, and do not use {}, as docs/troubleshooting.md says",
+            mount_point.display(),
+            image.display(),
+            partial.display(),
+            partial.display()
+        ));
+    }
     match fs::metadata(&log) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             info!(
