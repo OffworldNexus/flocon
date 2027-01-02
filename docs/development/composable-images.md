@@ -3,7 +3,7 @@
 This page belongs to [issue #33](https://forge.offworld.nexus/OffworldNexus/flocon/issues/33), part of the epic
 [composable images (#9)](https://forge.offworld.nexus/OffworldNexus/flocon/issues/9). It names four ways to stack, fork
 and clone images, what each one costs and what it cannot do, what throwaway prototypes measured, and which one it
-recommends. **In short:** [approach 2](#recommendation), the base with references, if three things that are not designed
+recommends. **In short:** [approach 2](#recommendation), the base with references, if four things that are not designed
 or not measured yet turn out well. The choice is the owner's.
 
 Nothing in `src/` changes, and no format changes here.
@@ -73,10 +73,10 @@ front ends, with one whole pipeline per image. It stays here as the figure to be
   empty top. Freezing was not measured. Mounting an empty top alone took 1.8 ms with 10 images, 15 ms with 100 and
   76 ms with 500; with 1,000 and 5,379 it took 0.96 and 3.1 ms, but there the lower overlays were already mounted
   (measured). A fork is a second stack on the same lower layers. Each snapshot adds a layer.
-- **Stacking 100 to 10,000:** slow to start, and 10,000 did not mount. Usable in 0.98 s for 100 images and 9.9 s for
-  1,000. With 10,000 asked for, mounting stopped at 5,379 images, when the memory reached 90% of the container's
-  12 GiB: that stack was usable in 55 s and took 11.3 GiB, one process per image (all measured). One overlay takes 500
-  lower layers, so a longer stack needs two levels of overlay (measured).
+- **Stacking 100 to 10,000:** slow to start, and the run for 10,000 stopped for lack of memory. Usable in 0.98 s for 100
+  images and 9.9 s for 1,000. With 10,000 asked for, mounting stopped at 5,379 images, when the memory reached 90% of
+  the container's 12 GiB: that stack was usable in 55 s and took 11.3 GiB, one process per image (all measured). One
+  overlay takes 500 lower layers, so a longer stack needs two levels of overlay (measured).
 - **Clone in O(1):** by freezing, O(1) in files (not measured), and each clone adds one layer to both sides. Copying the
   top instead grows with the changes: 114 ms for 32.7 MiB (measured).
 - **Delete a fork at once:** yes. Renaming a top aside took 0.05 ms and removing it 23 ms for 32.7 MiB; unmounting a
@@ -159,6 +159,11 @@ connection of its own, and more than one if several readers read it at once.
   (source, inode, offset, length). One reference can cover the whole file until a change cuts it. A range with no row
   reads as zeros, so a cut or punched range never shows old bytes. One byte of a 1 GiB file: 5 pages. This part is not
   in #9.
+- **Writing in a folder that only one package has: not designed.** The index holds one reference for the whole folder,
+  so the base has no folder of its own to put a change in. A new name, a deletion or a rename there has nowhere to go,
+  and a change of permissions there is neither designed nor tried. Splitting the reference into one row per name at the
+  first such write, as for a shared folder, is the obvious answer. It is untried, also after a snapshot, when the
+  reference is in a frozen base. Every write the prototype made was in `usr/bin`.
 - **Forks and snapshots:** a snapshot freezes the base, and a new base takes the writes. A fork is a new base on the
   same frozen ones. A lookup that asks the bases one after the other slows down with each clone: 2 ms after 100. With
   the cache of approach 1 (merged directories kept in memory, and the changed files of every base read at mount) it
@@ -218,10 +223,10 @@ be shared that way.
   stored again. **This goes against "nothing is extracted": every package is read and written before its first use.**
   Measured: 80 to 83 s for 10,000 packages, then 0.7 s to merge the shared directories; 6 s for a single file of
   1 GiB.
-- **Change to a file below:** the block that holds the changed byte is written again whole. A block is what was written:
-  up to 1 MiB from Flocon, more if SQL wrote it so. One byte of a 1 GiB file: 271 to 275 pages (1.1 MiB). One byte in
-  each of 1,000 files of 2 to 64 KiB, after a fork: 44 MiB, against 0.3 MiB in approach 1. The list of a large file is
-  itself a small tree. A truncation or a hole makes a new list, and a shorter block where one is cut.
+- **Change to a file below:** the first change to a block that trees share writes the whole block again. A block is what
+  was written: up to 1 MiB from Flocon, more if SQL wrote it so. One byte of a 1 GiB file: 271 to 275 pages (1.1 MiB).
+  One byte in each of 1,000 files of 2 to 64 KiB, after a fork: 44 MiB, against 0.3 MiB in approach 1. The list of a
+  large file is itself a small tree. A truncation or a hole makes a new list, and a shorter block where one is cut.
 - **Forks and snapshots:** a snapshot is a row that names a root. A fork is a new root that points to the same nodes.
   Both are O(1), and by design reads cost the same as in the original.
 - **Stacking 100 to 10,000:** one process. A directory that one package has is that package's node. Shared directories
@@ -329,11 +334,11 @@ its times against the others. The figures of 1 to 3 compare prototypes: they are
 | Package arrives | Mounted as it is | **Read and written whole first** | Kept as it is, indexed | **Read and written whole first** |
 | Ready: 100 packages | 0.98 s | 0.2 s | 0.1 s | 0.4 s |
 | Ready: 1,000 | 9.9 s | 4.5 s | 0.7 s | 6.7 s |
-| Ready: 10,000 | Did not mount (55 s for 5,379) | 47 to 50 s | 7 s | 80 to 84 s |
+| Ready: 10,000 | Not reached: 5,379 in 12 GiB (55 s) | 47 to 50 s | 7 s | 80 to 84 s |
 | Memory | 11.3 GiB at 5,379 | small (11 MiB of names) | up to 1.8 GiB | not measured |
 | Clone in O(1) | By freezing (not measured) | 14 ms, copies the list of layers | 50 to 100 ms | Under 4 ms |
 | Delete a fork at once | Yes | Yes, cleaned later | Yes, cleaned later | Yes, cleaned later |
-| Large files: one byte of 1 GiB | Copies 1 GiB, 3.2 s | 5 pages | 5 pages | 271 to 275 pages |
+| Large files: one byte of 1 GiB | Copies 1 GiB, 3.2 s | 5 pages | 5 pages | 271 to 275 pages, the first time for a shared block |
 | Plain SQL | Unchanged | Moderate (not tried) | Hard (not tried) | Hardest (not tried) |
 | Model change | None | Two columns, three tables, an index; whiteouts to design | Packages unchanged; new base tables | Largest |
 
@@ -341,17 +346,18 @@ No approach is best in every row.
 
 - **2** is the only design that fits the pipeline and keeps packages as they are, and the quickest to get ready. It pays
   with one connection per package, a slow `ls -l` of a shared directory, a cache that must hold the changed files of
-  every base for clones to stay cheap, and an update that is not designed.
+  every base for clones to stay cheap, and neither an update nor writing in a folder of one package is designed.
 - **1** behaves like today's format once imported, and changes the model less than 3. It writes every package again, its
   clone copies the list of layers, and hiding a lower name is still to be designed.
 - **3** clones and snapshots without making later lookups slower (by design). It writes every package again, rewrites
-  whole blocks, needs split directories, and changes the model the most.
+  whole blocks, needs split directories, and changes the model the most. It lists the large folder fastest (0.13 to 0.16
+  s), with no cache.
 
 ## The open points of #9
 
-- **Hiding a lower file.** 0: a whiteout of overlayfs. 1: a marker in the top, to be designed (`link` alone cannot).
-  2: a hidden name in the index. 3: the new directory node lacks the name; a merge done again needs a marker. None of
-  1 to 3 was tried.
+- **Hiding a lower file.** 0: a whiteout of overlayfs. 1: a marker in the top, to be designed (`link` alone cannot). 2:
+  a hidden name in the index, which has no place yet in a folder of one package. 3: the new directory node lacks the
+  name; a merge done again needs a marker. None of 1 to 3 was tried.
 - **What a change to a large file copies.** 0: the whole file. 1 and 2: the range written, as a block of that length.
   3: the block that holds it. [#10](https://forge.offworld.nexus/OffworldNexus/flocon/issues/10) was written when files
   were cut into 64 KiB blocks. Today a write is a block of its own length, so #10 does not set the unit in 1 and 2. It
@@ -384,6 +390,7 @@ version has a new number. Keeping the local file, as 0 does, or showing the new 
 - **Plain SQL** in 1 to 3: no trigger was written.
 - **Extended attributes, hard links, link counts, renames, whiteouts, opaque directories, removing a package,** in 1
   to 3.
+- **Writing in a folder that only one package has** (approach 2): creating, deleting, renaming, changing permissions.
 - **A file created in a base and changed after a snapshot** (approach 2).
 - **Approach 2 with the attributes kept in the index,** so that `ls -l` opens no package.
 - **Approach 2's cache with many changed files:** its memory, and the time to read them at mount.
@@ -398,39 +405,48 @@ Why:
 
 - It is the only approach that fits the pipeline and uses a package as it was downloaded. 1 and 3 read and write every
   package before its first use, and 0 composes in front of the front ends.
-- It is the quickest to get ready of the three that fit: 0.7 s for 1,000 packages and 7 s for 10,000.
+- It is the quickest to get ready of the three that fit: 0.7 s for 1,000 packages and 7 s for 10,000, against 4.5 s and
+  47 to 50 s for 1, and 7 s and 80 to 84 s for 3.
 - A change to a large file writes the range changed (5 pages for one byte), and a fork is deleted by renaming a file.
 - Package tables stay as they are. The new tables are those of a base, and there is no base to convert.
 
 What it costs, as prototyped:
 
-- **Listing a shared directory with attributes opens every package in it.** The first `ls -l` of `usr/bin` takes
-  0.45 s and 184 MiB of connections at 1,000 packages, and 13 s and 1.8 GiB at 10,000. That is not a small cost on
-  ordinary use.
+- **Listing a shared directory with attributes opens every package in it.** The first `ls -l` of `usr/bin` takes 0.45 s
+  and 184 MiB of connections at 1,000 packages, and 13 s and 1.8 GiB at 10,000. That is not a small cost on ordinary
+  use, and it comes back after every start, at the first such listing.
 - Lookups stay as fast after 100 clones only with merged directories in memory, and with the changed files of every base
   read at mount. **With many changed files, the memory and the mount time of that cache are not measured.**
 
-To settle before building it, in this order:
+To settle before building it:
 
 1. **The attributes of shared files in the index,** so that `ls -l` opens no package: not tried. Packages whose contents
    are read still need a connection each; closing the idle ones is not tried either.
 2. **The update and the removal of a package:** not designed. The index must know every package that has a name, not
    only the one that wins it.
 3. **The cache with many changed files:** its memory and its mount time, measured.
+4. **Writing in a folder that only one package has:** creating, deleting, renaming and changing permissions there are
+   not designed. A split of the folder's reference at the first write is untried, also after a snapshot.
 
 The update also has to answer what happens to [a file changed
 locally](#a-file-changed-locally-when-its-package-is-updated). As sketched, in 1 and 2 alike, the change drops out of
 sight, also for a file that the update did not change, and for its mode and owner. A file first created in a base and
 changed after a snapshot needs its entry and its number keyed by (source, inode).
 
-**If one of the three goes badly, approach 1** is the next choice: ordinary use about as today and little memory, for
-4.5 s at 1,000 packages and 47 to 50 s at 10,000 before first use. It has its own gaps: whiteouts are not designed,
-layer numbers run out unless they are used again, and an `insert` into `inode` without an id lands in the highest layer.
+**If one of the four goes badly, approach 1** is the next choice: ordinary use about as today. It is ready in 4.5 s for
+1,000 packages and 47 to 50 s for 10,000, paid once, when the packages are added: a later start only merges names again
+(0.23 s at the first lookup in `usr/bin` of 10,000 packages). At 10,000, its first `ls -l` of `usr/bin` takes 0.47 s
+with 11 MiB of names, and a clone 14 ms (50 to 100 ms in approach 2). Images made today would be refused unless an
+import reads them, where approach 2 leaves packages as they are. It has its own gaps: whiteouts are not designed (and
+deleting a file of a package was not tried in approach 2 either), layer numbers run out unless they are used again, and
+an `insert` into `inode` without an id lands in the highest layer.
 
 **Not 3:** it is the slowest to get ready of the three, rewrites whole blocks and changes the model the most. What it
-gains is a clone of a few milliseconds instead of 50 to 100, and, by design, no cost that grows with the clones.
+gains: a clone of a few milliseconds, by design no cost that grows with the clones, and the fastest listing of the large
+folder (0.13 to 0.16 s), with no cache.
 
-**Not 0:** it does not fit the pipeline, and 10,000 images did not mount.
+**Not 0:** it does not fit the pipeline. Of 10,000 images, 5,379 mounted within the 12 GiB of memory of the test
+container. The limit was that machine's; the memory used, for one process per image, is the approach's.
 
 This recommends a direction, not a format. The tables of a base are the owner's data model, and are asked for on their
 own before any of them is built.
