@@ -291,11 +291,17 @@ So closing a connection must not do this, and that is not left to the code that 
 opened with `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`, which forbids both the copy and the deletion. Only the last step of a clean
 stop lifts it, on the last connection, once the image is flushed and no failure is recorded. The next start copies the whole log
 again when no other program has the image open: then the index that the connections share is rebuilt from the log. With
-another program attached, the index keeps what SQLite noted, and the start does not copy what was already noted. Today's code
-has neither `NO_CKPT_ON_CLOSE` nor this rule. It keeps the log under a second name when a sync of the image fails, and refuses
-the image until that log is recovered (#180). The kept name is never deleted by a close and never replayed by a start; the
-`-wal` name may be deleted by a close, and the kept name then holds the log alone, or the same file as the `-wal` when both
-share one. The loss without it is described in [after a failed flush](../durability.md#after-a-failed-flush).
+another program attached, the index keeps what SQLite noted, and the start does not copy what was already noted.
+
+Today's code sets the flag only for a store that failed without a second name for its log: a failed flush of the log, or a
+failed sync of the image whose kept name cannot be made or whose directory sync fails, or a failed first sync of the log at a
+start (#189). It is set on every connection
+of the store when the store is dropped, so a close deletes nothing of that log. It does not open every connection with the
+flag, and it does not lift the flag in a clean stop, which is the rule above and still to come (#171). When a sync of the
+image fails and the kept name is made, the log is kept under a second name, and refused until recovered (#180). The kept name
+is never deleted by a close and never replayed by a start; the `-wal` name may be deleted by a close, and the kept name then
+holds the log alone, or the same file as the `-wal` when both share one. The loss without it is described in
+[after a failed flush](../durability.md#after-a-failed-flush).
 
 ### Why nothing can wait for ever
 
@@ -457,8 +463,9 @@ What it decides:
 - **Reads of a file that is being written.** The column "Design" above does not include them: its reads were all of
   committed files. They go to the writer, so they cost one handoff, and they share one thread with the changes.
 - **A failure while another program reads the image.** If that program closes the image last, after Flocon is gone, its own
-  SQLite may delete the log in the way described above. Flocon cannot forbid it. Today's code does not forbid it either,
-  and keeps the log under a second name when a sync of the image fails instead (#180): the tests
+  SQLite may delete the log in the way described above. Flocon cannot forbid it. Its own connections are forbidden it after
+  a failure that leaves no second name (#189), and the other program's are not. Where a sync of the image fails and the
+  log is kept under a second name instead (#180), the tests
   `a_reader_that_closes_last_after_a_failed_image_sync_keeps_the_confirmed_commit` and
   `a_restart_beside_a_reader_after_a_failed_image_sync_is_refused_and_keeps_the_log` in `src/store/mod.rs` show the data
   kept. What a user does about it is in [durability](../durability.md#after-a-failed-flush).
