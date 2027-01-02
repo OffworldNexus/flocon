@@ -35,12 +35,13 @@ use std::ops::Deref;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
+use rusqlite::config::DbConfig;
 use tracing::{debug, error, info};
 
 pub use data::Seek;
@@ -297,6 +298,10 @@ pub struct Store {
     /// The errno of the error that stopped the store, 0 while it runs. Every
     /// operation then fails with it.
     failed: AtomicI32,
+    /// Set when a failure left the log without a second name (see `keep_log`). Then no
+    /// connection of this store may fold the log into the image or delete it when it closes:
+    /// see `Drop for Store`.
+    retain: AtomicBool,
     signals: Mutex<Signals>,
     wake: Condvar,
     threads: Mutex<Vec<JoinHandle<()>>>,
@@ -324,6 +329,36 @@ impl Drop for Locked {
     fn drop(&mut self) {
         // Nothing to do on failure: the lock then ends with the last descriptor.
         unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+/// When the store is dropped after a failure that left its log without a second name, every
+/// connection of the store is told not to fold the log into the image or delete it when it
+/// closes. SQLite does both when the last connection closes, unless
+/// `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` is set on it. The log may then be the only copy of commits
+/// that were answered, so it stays beside the image for recovery. The drop has the store to
+/// itself, so no connection is in use here.
+impl Drop for Store {
+    fn drop(&mut self) {
+        if !*self.retain.get_mut() {
+            return;
+        }
+        let writer = self
+            .writer
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        let readers = self
+            .readers
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        for conn in std::iter::once(&writer.conn).chain(readers.iter()) {
+            if let Err(e) = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true) {
+                error!(
+                    "cannot keep the log {} when the store closes: {e}",
+                    self.path.display()
+                );
+            }
+        }
     }
 }
 
@@ -472,6 +507,14 @@ fn beside(path: &Path, suffix: &str) -> PathBuf {
 static FAIL_NEXT_LINK: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 #[cfg(test)]
 static FAIL_NEXT_COPY: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// Test seam: the directory sync of the image that is armed here fails, as a disk that
+/// loses power before the directory is synced would report.
+#[cfg(test)]
+static FAIL_NEXT_DIR_SYNC: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// Test seam: the sync of the log that a start makes, for the image armed here, fails with `EIO`.
+/// Keyed on the path: the descriptor of the log does not exist before the start opens it.
+#[cfg(test)]
+static FAIL_NEXT_OPEN_SYNC: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 /// Whether `name` is armed in one of the seams above, and disarms it.
 #[cfg(test)]
@@ -540,6 +583,12 @@ fn keep_copy(log: &Path, partial: &Path, kept: &Path) -> std::io::Result<()> {
 
 /// Syncs the directory of a file, so that a name made in it survives a crash.
 fn sync_dir_of(path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    {
+        if armed(&FAIL_NEXT_DIR_SYNC, path) {
+            return Err(std::io::Error::from_raw_os_error(libc::EIO));
+        }
+    }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -674,6 +723,7 @@ impl Store {
             space: AtomicI64::new(0),
             files: AtomicI64::new(files),
             failed: AtomicI32::new(0),
+            retain: AtomicBool::new(false),
             signals: Mutex::new(Signals {
                 reap: orphans,
                 ..Signals::default()
@@ -682,8 +732,27 @@ impl Store {
             threads: Mutex::default(),
             image: Mutex::new(Some(image)),
         });
-        fdatasync(&store.wal)
-            .map_err(|e| Error::Image(format!("cannot sync {}: {e}", wal_path.display())))?;
+        let synced = {
+            // Test seam: a refusal of the first sync of the log, for the image armed here.
+            #[cfg(test)]
+            let refused = armed(&FAIL_NEXT_OPEN_SYNC, path);
+            #[cfg(not(test))]
+            let refused = false;
+            if refused {
+                Err(std::io::Error::from_raw_os_error(libc::EIO).into())
+            } else {
+                fdatasync(&store.wal)
+            }
+        };
+        if let Err(e) = synced {
+            // The store is dropped on this return, with all its connections. No second name
+            // holds the log, so the store must be marked as keeping it: see `Drop for Store`.
+            store.fail(&e);
+            return Err(Error::Image(format!(
+                "cannot sync {}: {e}",
+                wal_path.display()
+            )));
+        }
         let spawn = |name: &'static str, run: fn(&Store)| {
             #[cfg(test)]
             {
@@ -869,18 +938,28 @@ impl Store {
     }
 
     /// Sets `failed` with the errno of `e`, the first error only. From then on the writer
-    /// lock refuses every change, and flushes are refused too.
+    /// lock refuses every change, and flushes are refused too. No log is kept under a second
+    /// name for this failure, so the log beside the image is left to the connections: see `retain`.
     fn fail(&self, e: &Error) {
-        if self
+        if self.mark_failed(e) {
+            self.retain.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Sets `failed` with the errno of `e` if it is not set yet, and says so. Returns whether
+    /// this call set it.
+    fn mark_failed(&self, e: &Error) -> bool {
+        let first = self
             .failed
             .compare_exchange(0, e.errno(), Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
+            .is_ok();
+        if first {
             error!(
                 "the filesystem stops after an error on {}: {e}",
                 self.path.display()
             );
         }
+        first
     }
 
     /// Stops the store after a failed sync of the image, and keeps its log. `_w` is the
@@ -890,8 +969,10 @@ impl Store {
     /// starts either. A flush that was in progress only syncs the log, which the copy does
     /// not change, so it is not waited for.
     fn stop_and_keep(&self, _w: &Writer, e: &Error) {
-        self.fail(e);
-        self.keep_log();
+        self.mark_failed(e);
+        if !self.keep_log() {
+            self.retain.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Gives the log a second name, `KEPT_LOG`, when the sync of the image failed. The
@@ -916,30 +997,49 @@ impl Store {
     /// Stops only for a failed sync of the image. A stop for a reader still using the log
     /// keeps nothing, and neither does a failed flush of the log itself, or a copy that
     /// failed for space, which a start still opens (`copy_for_space_at_a_clean_stop_keeps_the_log`).
-    fn keep_log(&self) {
+    ///
+    /// Returns whether the log is kept: the name is whole, and the sync of its directory has
+    /// made it durable. When it is not, the caller leaves the `-wal` beside the image to the
+    /// connections (see `retain`). A name made while the directory sync fails is still there
+    /// until a power cut, and the `-wal` keeps the same changes.
+    fn keep_log(&self) -> bool {
         let log = self.log_path();
         let kept = kept_log(&self.path);
         let partial = partial_log(&self.path);
         let r = match link_log(&log, &kept) {
             Ok(()) => Ok(()),
             // Kept by an earlier failure of this store: the name already holds the log.
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return true,
             // A file system without hard links gets a copy, which needs room.
             Err(_) => keep_copy(&log, &partial, &kept),
-        }
-        .and_then(|()| sync_dir_of(&self.path));
-        match r {
-            Ok(()) => error!(
-                "the log {} is kept as {}: the image is not opened again until it is recovered from a copy",
-                log.display(),
-                kept.display()
-            ),
-            Err(e) => error!(
+        };
+        if let Err(e) = r {
+            error!(
                 "cannot keep the log {} as {}: {e}. The copy {} may be incomplete: recover from the -wal beside the image, if it exists",
                 log.display(),
                 kept.display(),
                 partial.display()
-            ),
+            );
+            return false;
+        }
+        // The name is whole from here on. Only the directory sync can fail now.
+        match sync_dir_of(&self.path) {
+            Ok(()) => {
+                error!(
+                    "the log {} is kept as {}: the image is not opened again until it is recovered from a copy",
+                    log.display(),
+                    kept.display()
+                );
+                true
+            }
+            Err(e) => {
+                error!(
+                    "the log {} is kept as {}, but the sync of its directory failed: {e}. The name may not survive a power cut, so the -wal beside the image is kept too. While the kept name exists, the image is refused, and it is recovered from a copy as docs/durability.md says after a failed flush",
+                    log.display(),
+                    kept.display()
+                );
+                false
+            }
         }
     }
 
@@ -1961,6 +2061,103 @@ mod tests {
         drop(reader);
     }
 
+    /// A failed flush of the log keeps no second name for it. The close that follows must not
+    /// fold the log into the image and delete it: the store does not trust what the failed flush
+    /// left in the log, and the log beside the image is what is left to recover from.
+    #[test]
+    fn a_failed_flush_of_the_log_is_not_folded_and_deleted_by_the_last_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image");
+        create(&path, 0o755, 0, 0).unwrap();
+        let store = Store::open(&path, Options::default()).unwrap();
+        let new = New {
+            mode: libc::S_IFREG | 0o644,
+            ..New::default()
+        };
+        store.create(ROOT, b"f", &new).unwrap();
+        let target = {
+            let mut w = store.writer().unwrap();
+            store.commit(&mut w).unwrap();
+            lock(&store.dirty).commits
+        };
+        store.fail_next_flush(|| {});
+        assert!(store.flush(target).is_err(), "the flush the disk refused");
+        assert!(
+            store.close().is_err(),
+            "a close after a failed flush must fail"
+        );
+        drop(store);
+        let wal = beside(&path.canonicalize().unwrap(), "-wal");
+        assert!(
+            wal.metadata().is_ok_and(|m| m.len() > 0),
+            "the last close deleted the log of a failed flush"
+        );
+        assert!(!kept_log(&path).exists(), "a failed flush kept a name");
+    }
+
+    /// A failed sync of the image whose log cannot be kept: the hard link is refused, and the
+    /// copy is interrupted, so only the partial name is left. Nothing is kept under the second
+    /// name, and the last close must not fold and delete the log: the log beside the image is
+    /// then the only whole copy of the confirmed commits, and the partial name refuses the image.
+    #[test]
+    fn a_failed_image_sync_whose_log_cannot_be_kept_is_not_deleted_by_the_last_close() {
+        let (_dir, path, store, reader, on_disk) = partly_copied_image();
+        drop(reader);
+        fail_image_sync(&store, on_disk);
+        lock(&FAIL_NEXT_LINK).push(kept_log(&path));
+        lock(&FAIL_NEXT_COPY).push(kept_log(&path));
+        assert!(
+            checkpoint(&store).is_err(),
+            "the sync of the image must fail"
+        );
+        assert!(store.close().is_err(), "a stop after a failure must fail");
+        drop(store);
+        assert!(
+            !kept_log(&path).exists(),
+            "an interrupted copy made the kept name"
+        );
+        assert!(
+            partial_log(&path).exists(),
+            "an interrupted copy left no partial name"
+        );
+        assert!(
+            beside(&path, "-wal").metadata().is_ok_and(|m| m.len() > 0),
+            "the last close deleted the log that no whole copy of it holds"
+        );
+        let copies = tempfile::tempdir().unwrap();
+        let copy = copies.path().join("image");
+        std::fs::copy(&path, &copy).unwrap();
+        std::fs::copy(beside(&path, "-wal"), format!("{}-wal", copy.display())).unwrap();
+        let recovered = Store::open(&copy, Options::default()).unwrap();
+        assert!(
+            holds_data_of_a(&recovered),
+            "the log beside the image does not hold the confirmed data of a"
+        );
+    }
+
+    /// The kept name is made, but the sync of its directory fails after the name was made, so
+    /// the name may not survive a power cut. The log beside the image is then not deleted by
+    /// the last close either, and the image is refused while the kept name exists.
+    #[test]
+    fn a_failed_directory_sync_after_the_kept_name_keeps_the_log_beside_the_image() {
+        let (_dir, path, store, reader, on_disk) = partly_copied_image();
+        drop(reader);
+        fail_image_sync(&store, on_disk);
+        lock(&FAIL_NEXT_DIR_SYNC).push(store.path.clone());
+        assert!(
+            checkpoint(&store).is_err(),
+            "the sync of the image must fail"
+        );
+        assert!(store.close().is_err(), "a stop after a failure must fail");
+        drop(store);
+        assert!(kept_log(&path).exists(), "the kept name was not made");
+        assert!(
+            beside(&path, "-wal").metadata().is_ok_and(|m| m.len() > 0),
+            "the last close deleted the log while the kept name may not be durable"
+        );
+        refused_with_kept_log(&path);
+    }
+
     /// Two reads wait for the only connection, and the store then stops through a
     /// failed sync, which wakes nobody. The connection comes back: each waiter must
     /// be refused. A waiter that is refused takes no connection, so it must wake the
@@ -2095,6 +2292,27 @@ mod tests {
         let store = Store::open(&path, Options::default())
             .expect("a failed open leaves no lock on the image");
         store.close().unwrap();
+    }
+
+    /// The sync of the log that a start makes fails. The open fails, and the store it drops
+    /// must not let its last connection fold the log into the image and delete it: no second
+    /// name holds that log, so the `-wal` beside the image is the only copy left.
+    #[test]
+    fn a_start_whose_log_sync_fails_does_not_delete_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image");
+        create(&path, 0o755, 0, 0).unwrap();
+        let canonical = path.canonicalize().unwrap();
+        lock(&FAIL_NEXT_OPEN_SYNC).push(canonical.clone());
+        assert!(
+            Store::open(&path, Options::default()).is_err(),
+            "the sync of the log failed, so the start fails"
+        );
+        assert!(
+            beside(&canonical, "-wal").exists(),
+            "the last connection of a failed start deleted the log"
+        );
+        assert!(!kept_log(&path).exists(), "a failed start kept a name");
     }
 
     /// A batch of an erasure takes its bytes out of the allocation that readers see,
