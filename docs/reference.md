@@ -122,19 +122,22 @@ Otherwise it exits with `1`, and prints why:
   again.
 - The stop failed. Flocon left the image without folding its log into it. The message names the log, `IMAGE-wal`, which
   keeps the recent changes, and says not to copy the image without it. If a flush failed, stop here: copy the image and its
-  log as a pair, and recover from the copy, as [after a failed flush](durability.md#after-a-failed-flush-with-another-program-reading-the-image)
+  log as a pair, and recover from the copy, as [after a failed flush](durability.md#after-a-failed-flush)
   says. Do not mount the original again. Otherwise, close the other programs that read the image, mount it again, and run
-  `flocon umount` once more.
+  `flocon umount` once more. If a sync of the image failed, the log is also kept as `IMAGE-wal.failed`, beside the image.
+  Then `mount`, `virtiofs` and `check` refuse the image, and `umount` fails even when the `-wal` has been deleted, until that
+  log is recovered, as [a failed sync of the image kept its log](troubleshooting.md#a-failed-sync-of-the-image-kept-its-log)
+  says.
 - The log is empty, and still there. A clean stop removes the log, so this is not one. Either another program still has the
   image open, or the stop failed before it logged anything, and the command cannot tell which. The message names the log.
   If a flush failed, stop here: copy the image and its log as a pair, and recover from the copy, as
-  [after a failed flush](durability.md#after-a-failed-flush-with-another-program-reading-the-image) says. Do not mount the
+  [after a failed flush](durability.md#after-a-failed-flush) says. Do not mount the
   original again. Otherwise, close the other programs, read the messages of the mount, mount the image again, and run
   `flocon umount` once more. Do not copy the image without its log while the log is there.
 - No Flocon process serves the image: its process was killed, and left the mount behind. The command does not remove
   such a mount. Remove it with `fusermount3 -u MOUNT_POINT`. If the messages of the mount, or the system log, show a failed flush
   before the process died, stop here and recover from a copy of the image and its log, as
-  [after a failed flush](durability.md#after-a-failed-flush-with-another-program-reading-the-image) says. Otherwise mount the
+  [after a failed flush](durability.md#after-a-failed-flush) says. Otherwise mount the
   image again, and run `flocon umount`.
 
 - The same filesystem is also bound at another place. Its daemon would keep serving it there, so the command refuses it,
@@ -167,7 +170,9 @@ write to, such as `/run/user/$UID`.
 A signal (`SIGINT`, `SIGTERM` or `SIGHUP`) stops Flocon. It removes the socket only after a clean stop, once the image is closed.
 It removes only the socket it made: when another process has bound `SOCKET` since, that socket is left as it is. After a
 failed stop the socket stays where it is, and the last message says so, with the reason and the `IMAGE-wal` file that keeps
-the changes (beside the file the image's name leads to). The next `flocon virtiofs` on that path replaces the socket, as it
+the changes (beside the file the image's name leads to). After a failed sync of the image the changes are also kept as
+`IMAGE-wal.failed`, and `flocon virtiofs` refuses the image until they are recovered: see
+[a failed sync of the image kept its log](troubleshooting.md#a-failed-sync-of-the-image-kept-its-log). The next `flocon virtiofs` on that path replaces the socket, as it
 replaces any socket that no program listens on.
 
 Flocon takes a lock on the path with a file beside the socket, `SOCKET.lock`. It creates that file with mode `0600`, never
