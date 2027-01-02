@@ -103,15 +103,16 @@ write.
 
 ### After a failed flush
 
-A flush that fails stops Flocon, as above. The data at risk is in the log beside the image: a commit that an `fsync`
-confirmed is there until the copy of the log into the image has been synced. A failed sync of the image, after a copy, is
+A flush that fails stops Flocon, as above. The data at risk is in the log beside the image. A commit that an `fsync`
+confirmed is in the log, and also in the image once a copy of the log into the image has been synced. The log then holds
+the commits that the image lacks. A failed sync of the image, after a copy, is
 the dangerous case. SQLite counts the pages of a copy as copied once they are written, before the sync that would make them
 durable, and the kernel drops them with the failed sync. The log is then the only copy of those commits, and two things
 used to remove it, without any error:
 
 - **The last connection closes.** SQLite deletes the log when no connection is left. Flocon's own connections never fold
-  the log after a failed flush. After a failed sync of the image they may, when the log was kept under a second name, which
-  then holds it; see below. A program that reads the image and closes last can delete the `-wal` in any case.
+  the log after a failed flush, and its background copy stops too. After a failed sync of the image they may, when the log
+  was kept under a second name, which then holds it; see below. A program that reads the image and closes last can delete the `-wal` in any case.
   Its copy of the log into the image is then skipped, as the index says it was made, and the confirmed commits are gone.
 - **Flocon starts again while another program is still attached.** The index that the two share still says that the copy
   was made. The new start copies only what came after it, and the next change starts the log over.
@@ -145,7 +146,9 @@ copy, as below.
 The kept name is made for a failed `fsync` that Flocon makes itself on the log: a flush at a commit, a sync, a stop, or the
 first sync of a start. It is also made for a failed sync that SQLite reports from a commit or a checkpoint
 (`SQLITE_IOERR_FSYNC`): the copy of the log into the image, and a sync of the log that SQLite runs itself inside such a commit
-or checkpoint. It is not made for a stop that only waits for a reader still using the log (that is not a failure: see
+or checkpoint. SQLite does not say which file failed, so a failed sync of the log inside a commit is treated as a failed sync of
+the image, not as a failed flush: when the name was kept, a close may fold the log, as in the first bullet above, and the
+name stays while the fold does not complete. It is not made for a stop that only waits for a reader still using the log (that is not a failure: see
 [backups](#backups)), or for a copy that fails for space (see
 [when the disk of the host is full](#when-the-disk-of-the-host-is-full)). A failure that another program sees first, such as a
 failed sync of its own copy of the image, is not seen by Flocon, so nothing is kept for it.
@@ -153,8 +156,9 @@ failed sync of its own copy of the image, is not seen by Flocon, so nothing is k
 ### What the kept log holds after a failed flush
 
 After a failed flush of the log, the kept name holds the log as the failure left it: it is the same file as the `-wal`,
-or a copy of it where no link can be made. Every commit that an `fsync` returned for successfully is in it, and on the
-disk: a later flush that fails does not undo an earlier success. Nothing after that success was confirmed. The commits of
+or a copy of it where no link can be made. Every commit that an `fsync` returned for successfully is on the disk: in the log,
+or in the image where a copy had already moved it. A later flush that fails does not undo an earlier success, so the kept
+name holds every confirmed commit that the image lacks. Nothing after that success was confirmed. The commits of
 the failed flush, and any written after it, are in the log in full, in part, or not at all. The kernel may still return
 the pages that could not be written from its cache, so a read or a copy can show them, but they are not on the disk.
 
@@ -181,6 +185,11 @@ A start refuses the image only while the kept name or a partial copy exists. The
   start, and the start replays the `-wal`, then appends after it. This is the case the refusal cannot cover. The `-wal`
   beside the image is then the only copy of the log: do not start on the original. Copy the image and its `-wal` as a pair,
   and recover from the copy, as the steps below say.
+- **A death or a power cut before the kept name exists.** The flush had failed, but the process was killed, crashed, or lost
+  power before the name was made, so nothing refuses the start, and it replays the `-wal`. A link is made at once, while
+  the failed flush holds the lock on its sync, so this window is short. A copy, where no link can be made, takes longer:
+  a death during it leaves the partial copy, which refuses the image, and a death before it leaves neither name. Then the
+  `-wal` beside the image is the only copy of the log: do not start on the original.
 - **A failed sync of the directory after the kept name was made.** The name may not survive a power cut. While it exists, the
   start is refused. If a power cut lost it, the start replays the `-wal`, which was kept beside the image too: do not start
   on it before the steps below are done.

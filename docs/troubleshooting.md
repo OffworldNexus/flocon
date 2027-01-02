@@ -124,9 +124,9 @@ or, when a copy of the log was interrupted, `IMAGE is not opened: a copy of its 
 even when the `-wal` has gone. Each message names the file to recover from.
 
 A flush of the log or a sync of the image failed while Flocon was running. The messages of that run say so: `the log ... is kept as
-IMAGE-wal.failed`, `cannot keep the log ...`, `stop failed`, or an error from the disk. The log holds every change that a flush
-confirmed, and the changes that a failed flush could not write are in it too, in part or not at all, and were never confirmed.
-So the image alone may lack confirmed changes. Do not open the image with Flocon or with another program, and do not remove
+IMAGE-wal.failed`, `cannot keep the log ...`, `stop failed`, or an error from the disk. Every change that a flush confirmed is in the log, or in the
+image where a copy already moved it. The log holds the changes the image lacks. The changes that a failed flush could not
+write are in the log in part or not at all, and were never confirmed. So the image alone may lack confirmed changes. Do not open the image with Flocon or with another program, and do not remove
 `IMAGE-wal.failed`, `IMAGE-wal.failed.partial` or the `-wal` beside the image: the refusal goes away only when the log has been
 recovered. To recover:
 
