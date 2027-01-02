@@ -292,13 +292,18 @@ checkpoint writes into the image once. It needs no VM, and it runs in a scratch 
 under `/tmp/opencode`:
 
 ```bash
-bin/heavy bash -c 'cargo build --release && FLOCON_BIN=$CARGO_TARGET_DIR/release/flocon uv run --no-project python bench/flush-pages.py --scenario new --ops 6000 --out bench/results/NAME-new.json'
+bin/heavy bash -c 'cargo build --release && FLOCON_BIN=$CARGO_TARGET_DIR/release/flocon uv run --no-project python bench/flush-pages.py --scenario filled --ops 6000 --out bench/results/NAME-filled.json'
 ```
 
-`--scenario new` writes into a sparse file, as `small-writes` does; `--scenario overwrite`
-replaces 4 KiB blocks that were already written. The script prints a table of pages per
-operation by object, and the bytes the daemon wrote beside the bytes attributed. The copy-back
-of the log still open at the end is not counted, so the two differ by that much.
+`--scenario filled` is the workload of `small-writes`: the 1 GiB file is filled with 1 MiB
+writes and synced, then 4 KiB writes at random offsets each take an `fdatasync`.
+`--scenario sparse` writes 4 KiB into a sparse file, where each write adds a block, and
+`--scenario overwrite` replaces 4 KiB blocks that were already written. `--direct` sends
+the exact `--size` to the daemon (buffered writes that do not extend the file reach it as
+whole pages), so a size below 4 KiB needs it. The script prints, per object, the log images,
+the copy-back and the pages written per operation. The copy-back of the last log generation
+is written by the unmount, after the last operation: it is in the per-operation table, and
+not in the bytes measured during the operations.
 
 **Verdicts.** `compare` calls a change real when all of this is true:
 
