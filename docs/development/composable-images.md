@@ -2,8 +2,9 @@
 
 This page belongs to [issue #33](https://forge.offworld.nexus/OffworldNexus/flocon/issues/33), part of the epic
 [composable images (#9)](https://forge.offworld.nexus/OffworldNexus/flocon/issues/9). It names four ways to stack, fork
-and clone images, what each one costs and what it cannot do (step S1), and what throwaway prototypes measured (step S2).
-It does not choose. The choice, and the question for the owner, come in S3.
+and clone images, what each one costs and what it cannot do, what throwaway prototypes measured, and which one it
+recommends. **In short:** [approach 2](#recommendation), the base with references, if three things that are not designed
+or not measured yet turn out well. The choice is the owner's.
 
 Nothing in `src/` changes, and no format changes here.
 
@@ -128,9 +129,10 @@ removed and made again also needs an "opaque" mark, or the merge shows the old n
 - **Numbers and hard links:** the kernel is given the number of the origin, so a copy-up does not change the number.
   Every name still leads to the origin, and the highest copy of it in the stack is used, so all hard links see the
   change. How the link count is kept across layers is open. With 48 bits left for the id, there is room for 32,767
-  layers, and every snapshot and every update takes one. **An `insert` into `inode` without an id lands in the highest
-  layer of the store,** not in the writer's top, since SQLite takes the highest id plus one. Today Flocon
-  (`src/store/inode.rs`) and SQL writers leave the id to SQLite: here both would have to choose it.
+  layers, and every snapshot and every update takes one: they run out unless the numbers of removed layers are used
+  again, which is not designed. **An `insert` into `inode` without an id lands in the highest layer of the store,** not
+  in the writer's top, since SQLite takes the highest id plus one. Today Flocon (`src/store/inode.rs`) and SQL writers
+  leave the id to SQLite: here both would have to choose it.
 
 ## Approach 2: a base with references (the owner's idea)
 
@@ -161,7 +163,8 @@ connection of its own, and more than one if several readers read it at once.
   same frozen ones. A lookup that asks the bases one after the other slows down with each clone: 2 ms after 100. With
   the cache of approach 1 (merged directories kept in memory, and the changed files of every base read at mount) it
   takes 16 µs after 1, 10 and 100 clones (measured). The first lookup after a mount then takes 16 to 19 ms at 10,000
-  packages. Each clone here changed one file: what the cache costs with many changed files is not measured.
+  packages. Each clone here changed the same file: what the cache costs with many changed files (its memory, and the
+  time to read them at mount) is not measured.
 - **Stacking 100 to 10,000:** one process. A package is opened when first used. **Listing `usr/bin` with the attributes
   (`ls -l`) opens every package:** at 10,000, that took 13 s the first time, and 10,000 connections use 1.8 GiB and
   30,000 open files (the run raised the limit on open files to allow it). A connection cannot attach that many
@@ -178,7 +181,9 @@ connection of its own, and more than one if several readers read it at once.
   read is the owner's decision.
 - **Numbers and hard links:** the number is made from (source, inode). The entry for a changed file is kept under the
   same pair, so the number does not change, and every name of the file, in the package or in the base, finds the entry.
-  How the link count is added up across base and package is open.
+  The same must hold for a file first created in a base: after a snapshot, a change to it goes into a newer base. So
+  its entry there is kept under (older base, inode), and its number must be made from (source, inode) from the start.
+  Not tried. How the link count is added up across base and package is open.
 
 ## Approach 3: a copy-on-write tree shared by all images
 
@@ -312,18 +317,23 @@ priority of `bin/heavy` makes the times meaningless.
 
 ## Comparison
 
-At 10,000 packages. Approach 0 was measured as real mounts on another machine: do not read its times against the others.
+At 10,000 packages, unless a row says otherwise. Approach 0 was measured as real mounts on another machine: do not read
+its times against the others. The figures of 1 to 3 compare prototypes: they are not the speed of Flocon.
 
 | | 0. overlayfs over mounts | 1. Layers in one store | 2. Base and references (#9) | 3. Copy-on-write tree |
 | --- | --- | --- | --- | --- |
 | Fits the pipeline | **No** | Yes | Yes, with a connection per package | Yes |
+| Copy-on-write | Whole files | Ranges of a file | Ranges of a file | Whole blocks |
+| Forks and snapshots | A layer each (not measured) | A layer each | A base each | A root each |
+| Cost on ordinary use | First `stat` up to 190 ms at 5,379 | About as today | Opens packages; first `ls -l` of `usr/bin` 13 s | Writing a file again: 3 pages (today 2); more the first time |
 | Package arrives | Mounted as it is | **Read and written whole first** | Kept as it is, indexed | **Read and written whole first** |
-| Get ready, 10,000 | Did not mount (55 s for 5,379) | 47 to 50 s | 7 s | 81 to 84 s |
+| Ready: 100 packages | 0.98 s | 0.2 s | 0.1 s | 0.4 s |
+| Ready: 1,000 | 9.9 s | 4.5 s | 0.7 s | 6.7 s |
+| Ready: 10,000 | Did not mount (55 s for 5,379) | 47 to 50 s | 7 s | 80 to 84 s |
 | Memory | 11.3 GiB at 5,379 | small (11 MiB of names) | up to 1.8 GiB | not measured |
-| Ordinary use | `stat` slow the first time | About as today | Opens packages; `ls -l` of `usr/bin` takes 13 s at first | 3 pages a write; dearer after a clone |
-| Copy-up of a large file | Whole file | 5 pages | 5 pages | The whole block |
-| Clone | Freeze (not measured); one more layer | 14 ms; one more layer | 50 to 100 ms; one more base | Under 4 ms |
-| Delete a fork | At once | At once, then background | At once, then background | At once, then background |
+| Clone in O(1) | By freezing (not measured) | 14 ms, copies the list of layers | 50 to 100 ms | Under 4 ms |
+| Delete a fork at once | Yes | Yes, cleaned later | Yes, cleaned later | Yes, cleaned later |
+| Large files: one byte of 1 GiB | Copies 1 GiB, 3.2 s | 5 pages | 5 pages | 271 to 275 pages |
 | Plain SQL | Unchanged | Moderate (not tried) | Hard (not tried) | Hardest (not tried) |
 | Model change | None | Two columns, three tables, an index; whiteouts to design | Packages unchanged; new base tables | Largest |
 
@@ -379,6 +389,51 @@ version has a new number. Keeping the local file, as 0 does, or showing the new 
 - **Approach 2's cache with many changed files:** its memory, and the time to read them at mount.
 - **Approach 3 with a cache, or after many clones,** its memory, its map for hard links, and how it finds a path from a
   number.
+
+## Recommendation
+
+**Approach 2, the base with references,** the owner's own idea, on the conditions below.
+
+Why:
+
+- It is the only approach that fits the pipeline and uses a package as it was downloaded. 1 and 3 read and write every
+  package before its first use, and 0 composes in front of the front ends.
+- It is the quickest to get ready of the three that fit: 0.7 s for 1,000 packages and 7 s for 10,000.
+- A change to a large file writes the range changed (5 pages for one byte), and a fork is deleted by renaming a file.
+- Package tables stay as they are. The new tables are those of a base, and there is no base to convert.
+
+What it costs, as prototyped:
+
+- **Listing a shared directory with attributes opens every package in it.** The first `ls -l` of `usr/bin` takes
+  0.45 s and 184 MiB of connections at 1,000 packages, and 13 s and 1.8 GiB at 10,000. That is not a small cost on
+  ordinary use.
+- Lookups stay as fast after 100 clones only with merged directories in memory, and with the changed files of every base
+  read at mount. **With many changed files, the memory and the mount time of that cache are not measured.**
+
+To settle before building it, in this order:
+
+1. **The attributes of shared files in the index,** so that `ls -l` opens no package: not tried. Packages whose contents
+   are read still need a connection each; closing the idle ones is not tried either.
+2. **The update and the removal of a package:** not designed. The index must know every package that has a name, not
+   only the one that wins it.
+3. **The cache with many changed files:** its memory and its mount time, measured.
+
+The update also has to answer what happens to [a file changed
+locally](#a-file-changed-locally-when-its-package-is-updated). As sketched, in 1 and 2 alike, the change drops out of
+sight, also for a file that the update did not change, and for its mode and owner. A file first created in a base and
+changed after a snapshot needs its entry and its number keyed by (source, inode).
+
+**If one of the three goes badly, approach 1** is the next choice: ordinary use about as today and little memory, for
+4.5 s at 1,000 packages and 47 to 50 s at 10,000 before first use. It has its own gaps: whiteouts are not designed,
+layer numbers run out unless they are used again, and an `insert` into `inode` without an id lands in the highest layer.
+
+**Not 3:** it is the slowest to get ready of the three, rewrites whole blocks and changes the model the most. What it
+gains is a clone of a few milliseconds instead of 50 to 100, and, by design, no cost that grows with the clones.
+
+**Not 0:** it does not fit the pipeline, and 10,000 images did not mount.
+
+This recommends a direction, not a format. The tables of a base are the owner's data model, and are asked for on their
+own before any of them is built.
 
 ## Sources
 
