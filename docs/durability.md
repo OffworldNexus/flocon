@@ -111,9 +111,10 @@ durable, and the kernel drops them with the failed sync. The log is then the onl
 used to remove it, without any error:
 
 - **The last connection closes.** SQLite deletes the log when no connection is left. Flocon's own connections never fold
-  the log after a failed flush, and its background copy stops too. After a failed sync of the image they may, when the log
-  was kept under a second name, which then holds it; see below. A program that reads the image and closes last can delete the `-wal` in any case.
-  Its copy of the log into the image is then skipped, as the index says it was made, and the confirmed commits are gone.
+  the log, nor delete it, after a failed flush or after a failed sync that SQLite reports, and its background copy stops
+  too. A program that reads the image and closes last can still delete the `-wal`. The kept name then holds the log, and
+  the image stays refused. Without a kept name, the log is the only copy.
+  Its copy of the log into the image is skipped, as the index says it was made, and the confirmed commits are gone.
 - **Flocon starts again while another program is still attached.** The index that the two share still says that the copy
   was made. The new start copies only what came after it, and the next change starts the log over.
 - **Flocon starts again after a failed flush of the log.** The kernel dropped the pages of the log that the flush could not
@@ -132,9 +133,9 @@ the image is then the only copy.
 
 A failure that keeps no second name, or keeps one whose directory entry is not synced, does not remove the log either. That
 is a failed sync of the image where no link and no copy of the log can be made, or a failed sync of the directory after the
-name was made. After a failed flush of the log, the connections of the stopped store are always told not to fold the log
-into the image or to delete it when they close, whether or not a name was made. So the `-wal` beside the image stays, and it
-is the log to recover from. A start refuses the image only while the kept name or a partial copy exists. Without either, a
+name was made. After a failed flush of the log, or a failed sync that SQLite reports, the connections of the stopped store are
+always told not to fold the log into the image or to delete it when they close, whether or not a name was made. So the
+`-wal` beside the image stays, and it is the log to recover from. A start refuses the image only while the kept name or a partial copy exists. Without either, a
 start opens the image and replays the `-wal`. With another program still attached, that can lose data, as described above,
 so the steps below say not to start on the original. [What a start still opens](#what-a-start-still-opens) lists the cases.
 
@@ -147,8 +148,9 @@ The kept name is made for a failed `fsync` that Flocon makes itself on the log: 
 first sync of a start. It is also made for a failed sync that SQLite reports from a commit or a checkpoint
 (`SQLITE_IOERR_FSYNC`): the copy of the log into the image, and a sync of the log that SQLite runs itself inside such a commit
 or checkpoint. SQLite does not say which file failed, so a failed sync of the log inside a commit is treated as a failed sync of
-the image, not as a failed flush: when the name was kept, a close may fold the log, as in the first bullet above, and the
-name stays while the fold does not complete. It is not made for a stop that only waits for a reader still using the log (that is not a failure: see
+the image, not as a failed flush. Either way Flocon's connections never fold or delete the log afterwards, as in the first
+bullet above. Nothing removes the kept name: it stays until someone recovers from a copy, and while it exists the image is
+refused. It is not made for a stop that only waits for a reader still using the log (that is not a failure: see
 [backups](#backups)), or for a copy that fails for space (see
 [when the disk of the host is full](#when-the-disk-of-the-host-is-full)). A failure that another program sees first, such as a
 failed sync of its own copy of the image, is not seen by Flocon, so nothing is kept for it.
@@ -185,10 +187,11 @@ A start refuses the image only while the kept name or a partial copy exists. The
   start, and the start replays the `-wal`, then appends after it. This is the case the refusal cannot cover. The `-wal`
   beside the image is then the only copy of the log: do not start on the original. Copy the image and its `-wal` as a pair,
   and recover from the copy, as the steps below say.
-- **A death or a power cut before the kept name exists.** The flush had failed, but the process was killed, crashed, or lost
-  power before the name was made, so nothing refuses the start, and it replays the `-wal`. A link is made at once, while
-  the failed flush holds the lock on its sync, so this window is short. A copy, where no link can be made, takes longer:
-  a death during it leaves the partial copy, which refuses the image, and a death before it leaves neither name. Then the
+- **A death, or a power cut, before the kept name is on disk.** The flush had failed, but the process was killed, crashed,
+  or lost power before the name was made, so nothing refuses the start, and it replays the `-wal`. A link is made at once,
+  while the failed flush holds the lock on its sync, so this window is short. A copy, where no link can be made, takes
+  longer: a death during it leaves the partial copy, which refuses the image, and a death before it leaves neither name.
+  A power cut can also lose a link whose directory entry was not yet synced: see the directory bullet below. Then the
   `-wal` beside the image is the only copy of the log: do not start on the original.
 - **A failed sync of the directory after the kept name was made.** The name may not survive a power cut. While it exists, the
   start is refused. If a power cut lost it, the start replays the `-wal`, which was kept beside the image too: do not start

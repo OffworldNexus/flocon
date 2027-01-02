@@ -70,9 +70,10 @@
   is refused as a failed sync of the image is. The first sync of a start that fails is kept the same way. Where no second
   name can be made, nothing refuses the start: the `-wal` beside the image is then the only copy, and
   [what a start still opens](docs/durability.md#what-a-start-still-opens) lists that case and the others.
-- **A failure that keeps no synced second name keeps the log beside the image:** a failed sync of the image whose name cannot
-  be kept, or a failed sync of the directory after the name was made, and every failed flush of the log, leave the `-wal`
-  beside the image: no connection of Flocon deletes it or folds it into the image when the store closes. A program
+- **A failure that keeps no synced second name keeps the log beside the image:** a failed sync of the directory after the
+  name was made, or a failed sync of the image whose name cannot be kept, and every failed flush of the log or sync that
+  SQLite reports, leave the `-wal` beside the image: no connection of Flocon deletes it or folds it into the image when the
+  store closes, and the kept name, once made, is never removed by Flocon. A program
   that reads the image and closes last can still delete it. Without a kept name or a partial copy, nothing refuses the image
   in a start: recover from a copy of the image and its log as a pair, and do not start on the original: see
   [after a failed flush](docs/durability.md#after-a-failed-flush).
