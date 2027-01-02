@@ -16,6 +16,7 @@ sys.path.insert(0, "/suite")
 
 from floconbench.inner.ostest import run_os_test  # noqa: E402
 from floconbench.inner.runner import run_bench  # noqa: E402
+from floconbench.inner.slowdisk import run_slow_disk  # noqa: E402
 from floconbench.inner.stack import run_stack  # noqa: E402
 
 
@@ -37,16 +38,18 @@ def versions() -> dict[str, str | None]:
     }
 
 
-def agent_disk() -> str:
+def agent_disk(kind: str) -> str:
     """The guest code as a tar, given to the VM as a raw read-only disk."""
     path = "/scratch/agent.tar"
     with tarfile.open(path, "w") as tar:
-        for name in ("floconbench/__init__.py", "floconbench/guest"):
+        for name in ("floconbench/__init__.py", "floconbench/stall.py", "floconbench/guest"):
             tar.add(
                 f"/suite/{name}",
                 arcname=name,
                 filter=lambda info: None if "__pycache__" in info.name else info,
             )
+        if kind == "slow-disk":  # Flocon runs in the guest, which has no binary of its own
+            tar.add("/opt/flocon", arcname="flocon")
     return path
 
 
@@ -64,9 +67,9 @@ def main() -> int:
     out = Path("/out")
     owner = (spec["uid"], spec["gid"])
     (out / "logs").mkdir(exist_ok=True)
-    spec["agent_disk"] = agent_disk()
+    spec["agent_disk"] = agent_disk(spec["kind"])
     os.environ["TMPDIR"] = "/scratch"  # writes of the read-only guest disk go there
-    runners = {"os-test": run_os_test, "stack": run_stack}
+    runners = {"os-test": run_os_test, "stack": run_stack, "slow-disk": run_slow_disk}
     result = runners.get(spec["kind"], run_bench)(spec, out)
     result["versions"] = versions()
     target = out / f"{spec['id']}.json"

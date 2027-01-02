@@ -10,13 +10,14 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import environment, image, stack_report
+from . import environment, image, slowdisk, stack_report, stall
 from .compare import REFUSED, compare, refusal
 from .config import (
     BACKENDS,
     FLOCON_BACKENDS,
     HOST_BACKENDS,
     PROBE,
+    SLOW_DISK_FREE_GIB,
     STACK_FREE_GIB,
     STACK_MAX_LAYERS,
     SUITE,
@@ -118,6 +119,24 @@ def parser() -> argparse.ArgumentParser:
         " threads: a host default that is low stops the mounts before the memory does",
     )  # fmt: skip
     stack.add_argument("--out", type=Path, help="directory of the results")
+
+    # Its own limits, not `limits`: the guest is bigger, to hold the dirty pages of a machine that is not short.
+    slow = commands.add_parser(
+        "slow-disk",
+        help="writes on a disk slower than the cache: writes per second and the longest wait, in five scenarios",
+    )  # fmt: skip
+    slow.add_argument("--cpus", type=float, default=4, help="CPUs of the container")
+    slow.add_argument("--memory", default="6g", help="memory of the container")
+    slow.add_argument("--guest-memory", type=int, default=4096, metavar="MIB")
+    slow.add_argument("--guest-cpus", type=int, default=4)
+    slow.add_argument(
+        "--scenarios", type=names(tuple(stall.SCENARIOS)), default=list(stall.SCENARIOS),
+        help="which of: " + ", ".join(stall.SCENARIOS),
+    )  # fmt: skip
+    slow.add_argument("--seconds", type=int, default=60, help="length of each window, after the files are written")
+    slow.add_argument("--write-mb-s", type=float, default=50, help="limit on what Flocon writes; 0: no limit")
+    slow.add_argument("--flush-ms", type=int, default=4, help="what each flush of the disk costs")
+    slow.add_argument("--out", type=Path, help="directory of the results")
     return root
 
 
@@ -147,6 +166,8 @@ def main() -> int:
         return run_compare(args)
     if args.command == "stack":
         return run_stack(args)
+    if args.command == "slow-disk":
+        return run_slow_disk(args)
 
     backends = [args.backend] if args.command == "os-test" else args.backends
     if any(name in FLOCON_BACKENDS for name in backends):
@@ -204,6 +225,23 @@ def run_stack(args: argparse.Namespace) -> int:
     (out / "stack.md").write_text(text + "\n")
     print(text)
     return 0 if result["status"] == "ok" else 1
+
+
+def run_slow_disk(args: argparse.Namespace) -> int:
+    """Writes on a slow disk, in five scenarios, one VM each: see slowdisk.py and guest/slowdisk.py."""
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    out = (args.out or SUITE / "results" / f"{stamp}-slow-disk").resolve()
+    image.require_built(needs_guest_disk=True)
+    flocon_binary()  # the binary under test goes into the guest
+    check_free(SLOW_DISK_FREE_GIB, "`bench/run slow-disk`")
+    if args.seconds < 6:
+        raise SystemExit("--seconds must be at least 6: the outside reader holds its transaction for a third of it")
+    warn_without_kvm(["guest-flocon"])
+    ok = slowdisk.run(
+        out, Limits(args.cpus, args.memory), args.scenarios, seconds=args.seconds, write_mb_s=args.write_mb_s,
+        flush_ms=args.flush_ms, guest_memory=args.guest_memory, guest_cpus=args.guest_cpus,
+    )  # fmt: skip
+    return 0 if ok else 1
 
 
 def run_compare(args: argparse.Namespace) -> int:

@@ -19,6 +19,8 @@
 //!   written, are not buffered.
 
 use std::ffi::{CStr, c_int, c_void};
+#[cfg(test)]
+use std::os::unix::ffi::OsStrExt;
 use std::ptr;
 use std::sync::OnceLock;
 
@@ -50,7 +52,21 @@ struct Log {
     /// The last write was a page. This is where its header goes, and where the
     /// page ends.
     page: Option<(i64, i64)>,
+    /// The name SQLite opened the file under: the test seam of the image's sync
+    /// finds the image by it.
+    #[cfg(test)]
+    name: std::path::PathBuf,
 }
+
+/// Test seam: the next `fsync` of the image at this path fails with `EIO`, once
+/// `hook` has run inside it. The hook stands for the disk: it leaves the image as
+/// the disk held it before the writes that the failed sync was to make durable.
+#[cfg(test)]
+pub(crate) type ImageHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+pub(crate) static FAIL_NEXT_IMAGE_SYNC: std::sync::Mutex<Vec<(std::path::PathBuf, ImageHook)>> =
+    std::sync::Mutex::new(Vec::new());
 
 static METHODS: sqlite3_io_methods = sqlite3_io_methods {
     // Later versions add shared memory and mapping, which are for the main file.
@@ -71,6 +87,34 @@ static METHODS: sqlite3_io_methods = sqlite3_io_methods {
     xShmLock: None,
     xShmBarrier: None,
     xShmUnmap: None,
+    xFetch: None,
+    xUnfetch: None,
+};
+
+/// The methods of the image, in tests only, so that its sync can be made to fail.
+/// Everything is passed on to the normal file, as it is in production, where the
+/// image is not wrapped at all. A write is not the log's append.
+#[cfg(test)]
+static IMAGE_METHODS: sqlite3_io_methods = sqlite3_io_methods {
+    // Without shared memory SQLite keeps the wal-index in its own memory, and no
+    // other connection sees it: the image must have the wal-index of the normal file.
+    iVersion: 2,
+    xClose: Some(close),
+    xRead: Some(read),
+    xWrite: Some(image_write),
+    xTruncate: Some(truncate),
+    xSync: Some(image_sync),
+    xFileSize: Some(file_size),
+    xLock: Some(lock),
+    xUnlock: Some(unlock),
+    xCheckReservedLock: Some(check_reserved_lock),
+    xFileControl: Some(file_control),
+    xSectorSize: Some(sector_size),
+    xDeviceCharacteristics: Some(device_characteristics),
+    xShmMap: Some(image_shm_map),
+    xShmLock: Some(image_shm_lock),
+    xShmBarrier: Some(image_shm_barrier),
+    xShmUnmap: Some(image_shm_unmap),
     xFetch: None,
     xUnfetch: None,
 };
@@ -132,17 +176,30 @@ unsafe extern "C" fn open(
         let Some(base_open) = (*base).xOpen else {
             return SQLITE_IOERR_WRITE;
         };
-        if flags & SQLITE_OPEN_WAL == 0 {
+        let wal = flags & SQLITE_OPEN_WAL != 0;
+        if !wal && !cfg!(test) {
             return base_open(base, name, file, flags, out_flags);
         }
         let status = base_open(base, name, base_of(file), flags, out_flags);
         if status == SQLITE_OK {
+            #[cfg(test)]
+            let methods = if wal { &METHODS } else { &IMAGE_METHODS };
+            #[cfg(not(test))]
+            let methods = &METHODS;
             let log = Log {
-                methods: &METHODS,
+                methods,
                 buffer: Vec::new(),
                 start: 0,
                 tail: None,
                 page: None,
+                #[cfg(test)]
+                name: if name.is_null() {
+                    std::path::PathBuf::new()
+                } else {
+                    std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
+                        CStr::from_ptr(name).to_bytes(),
+                    ))
+                },
             };
             file.cast::<Log>().write(log);
         } else {
@@ -243,7 +300,82 @@ unsafe extern "C" fn close(file: *mut sqlite3_file) -> c_int {
         let lost = empty(file);
         let status = base!(file, xClose);
         ptr::drop_in_place(&raw mut log(file).buffer);
+        #[cfg(test)]
+        {
+            ptr::drop_in_place(&raw mut log(file).name);
+        }
         if lost == SQLITE_OK { status } else { lost }
+    }
+}
+
+/// A write of the image, passed on as it is.
+#[cfg(test)]
+unsafe extern "C" fn image_write(
+    file: *mut sqlite3_file,
+    data: *const c_void,
+    len: c_int,
+    at: sqlite3_int64,
+) -> c_int {
+    unsafe { base!(file, xWrite, data, len, at) }
+}
+
+/// The shared memory of the image, passed on as it is: it is the wal-index that
+/// every connection to the image shares.
+#[cfg(test)]
+unsafe extern "C" fn image_shm_map(
+    file: *mut sqlite3_file,
+    page: c_int,
+    size: c_int,
+    extend: c_int,
+    out: *mut *mut c_void,
+) -> c_int {
+    unsafe { base!(file, xShmMap, page, size, extend, out) }
+}
+
+#[cfg(test)]
+unsafe extern "C" fn image_shm_lock(
+    file: *mut sqlite3_file,
+    offset: c_int,
+    n: c_int,
+    flags: c_int,
+) -> c_int {
+    unsafe { base!(file, xShmLock, offset, n, flags) }
+}
+
+#[cfg(test)]
+unsafe extern "C" fn image_shm_barrier(file: *mut sqlite3_file) {
+    unsafe {
+        let base = base_of(file);
+        if let Some(barrier) = (*(*base).pMethods).xShmBarrier {
+            barrier(base);
+        }
+    }
+}
+
+#[cfg(test)]
+unsafe extern "C" fn image_shm_unmap(file: *mut sqlite3_file, delete: c_int) -> c_int {
+    unsafe { base!(file, xShmUnmap, delete) }
+}
+
+/// The sync of the image. The test seam fails it, and the hook runs first.
+#[cfg(test)]
+unsafe extern "C" fn image_sync(file: *mut sqlite3_file, flags: c_int) -> c_int {
+    unsafe {
+        let armed = {
+            let mut hooks = FAIL_NEXT_IMAGE_SYNC
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let name = &log(file).name;
+            hooks
+                .iter()
+                .position(|(p, _)| p == name)
+                .map(|i| hooks.remove(i))
+        };
+        if let Some((_, hook)) = armed {
+            hook();
+            return rusqlite::ffi::SQLITE_IOERR_FSYNC;
+        }
+        emptied!(file, xSync, flags)
     }
 }
 

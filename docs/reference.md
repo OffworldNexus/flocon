@@ -121,14 +121,24 @@ Otherwise it exits with `1`, and prints why:
 - A program still uses the mount. The mount stays, and Flocon keeps serving it. Close the program, and run the command
   again.
 - The stop failed. Flocon left the image without folding its log into it. The message names the log, `IMAGE-wal`, which
-  keeps the recent changes, and says not to copy the image without it. Mount the image again, and run `flocon umount`
-  once more.
+  keeps the recent changes, and says not to copy the image without it. If a flush failed, stop here: copy the image and its
+  log as a pair, and recover from the copy, as [after a failed flush](durability.md#after-a-failed-flush)
+  says. Do not mount the original again. Otherwise, close the other programs that read the image, mount it again, and run
+  `flocon umount` once more. If a sync of the image failed, the log is also kept as `IMAGE-wal.failed`, beside the image.
+  Then `mount`, `virtiofs` and `check` refuse the image, and `umount` fails even when the `-wal` has been deleted, until that
+  log is recovered, as [a failed sync of the image kept its log](troubleshooting.md#a-failed-sync-of-the-image-kept-its-log)
+  says.
 - The log is empty, and still there. A clean stop removes the log, so this is not one. Either another program still has the
   image open, or the stop failed before it logged anything, and the command cannot tell which. The message names the log.
-  Close the other programs, and read the messages of the mount. Then mount the image again, and run `flocon umount` once
-  more. Do not copy the image while its log is there.
+  If a flush failed, stop here: copy the image and its log as a pair, and recover from the copy, as
+  [after a failed flush](durability.md#after-a-failed-flush) says. Do not mount the
+  original again. Otherwise, close the other programs, read the messages of the mount, mount the image again, and run
+  `flocon umount` once more. Do not copy the image without its log while the log is there.
 - No Flocon process serves the image: its process was killed, and left the mount behind. The command does not remove
-  such a mount. Remove it with `fusermount3 -u MOUNT_POINT`, then mount the image again, and run `flocon umount`.
+  such a mount. Remove it with `fusermount3 -u MOUNT_POINT`. If the messages of the mount, or the system log, show a failed flush
+  before the process died, stop here and recover from a copy of the image and its log, as
+  [after a failed flush](durability.md#after-a-failed-flush) says. Otherwise mount the
+  image again, and run `flocon umount`.
 
 - The same filesystem is also bound at another place. Its daemon would keep serving it there, so the command refuses it,
   and names that place: unmount it there first.
@@ -160,7 +170,9 @@ write to, such as `/run/user/$UID`.
 A signal (`SIGINT`, `SIGTERM` or `SIGHUP`) stops Flocon. It removes the socket only after a clean stop, once the image is closed.
 It removes only the socket it made: when another process has bound `SOCKET` since, that socket is left as it is. After a
 failed stop the socket stays where it is, and the last message says so, with the reason and the `IMAGE-wal` file that keeps
-the changes (beside the file the image's name leads to). The next `flocon virtiofs` on that path replaces the socket, as it
+the changes (beside the file the image's name leads to). After a failed sync of the image the changes are also kept as
+`IMAGE-wal.failed`, and `flocon virtiofs` refuses the image until they are recovered: see
+[a failed sync of the image kept its log](troubleshooting.md#a-failed-sync-of-the-image-kept-its-log). The next `flocon virtiofs` on that path replaces the socket, as it
 replaces any socket that no program listens on.
 
 Flocon takes a lock on the path with a file beside the socket, `SOCKET.lock`. It creates that file with mode `0600`, never
@@ -191,6 +203,9 @@ writes nothing to the image or to its `-wal` file, which it reads as it is. Besi
 an empty `-wal` file and a `-shm` file, write-protected ones if the image is write-protected: if you make the image
 writable again, do the same for these two files. `mount` and `virtiofs` refuse to start while one of them is
 write-protected, and name it.
+
+`check` also refuses an image that is in rollback-journal mode, as `mount` and `virtiofs` do: it prints that as a problem, and
+exits with `1`. See [backups](durability.md#backups).
 
 The image must not be mounted or served: `check` refuses an image that is in use. It prints one line per problem on
 standard output. With no problem, it prints nothing and exits with `0`. If it finds problems, it exits with `1`, and

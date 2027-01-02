@@ -18,14 +18,15 @@ ENV DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8
 
 # --- Guest kernels and initramfs ---------------------------------------------
 # The cloud kernel has no 9p (CONFIG_NET_9P is not set), so the 9p backend boots
-# the generic kernel of the same version. Only its virtio and 9p modules are kept.
+# the generic kernel of the same version. Only the modules of this initramfs are kept:
+# virtio, 9p, and dm_delay, which gives `slow-disk` its cost per flush.
 FROM base AS kernel
 RUN set -eu; apt-get update -qq; \
     nice -n19 apt-get install -y -qq --no-install-recommends \
         initramfs-tools busybox-static zstd kmod >/dev/null; \
     sed -i 's/^MODULES=.*/MODULES=list/; s/^BUSYBOX=.*/BUSYBOX=y/' /etc/initramfs-tools/initramfs.conf; \
     printf '%s\n' virtio_pci virtio_blk virtio_console virtio_rng ext4 overlay virtiofs \
-        9p 9pnet_virtio >/etc/initramfs-tools/modules; \
+        9p 9pnet_virtio dm_mod dm_delay >/etc/initramfs-tools/modules; \
     mkdir -p /out /tmp/k; cd /tmp/k; \
     for flavour in cloud generic; do \
         case $flavour in cloud) meta=linux-image-cloud-amd64;; *) meta=linux-image-amd64;; esac; \

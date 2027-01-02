@@ -66,6 +66,18 @@ class Context:
     def log(self, text: str) -> None:
         self.channel.send("log", text=text)
 
+    @contextmanager
+    def phase(self, name: str) -> Iterator[None]:
+        """Marks the storage process's counters before and after a step, so that its cost is
+        reported under `name` (see `phases` in the results). The step itself is not timed here."""
+        self.channel.request("mark", name=f"{name}:begin")
+        yield
+        self.channel.request("mark", name=f"{name}:end")
+
+    def warm(self) -> None:
+        """Have the host read the storage into its page cache, so that the next step finds it there."""
+        self.channel.request("warm")
+
     def drop_caches(self) -> None:
         """Make the next reads cold in the guest, and on the host where possible."""
         syncfs(self.root)

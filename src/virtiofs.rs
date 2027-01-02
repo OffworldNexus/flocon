@@ -26,7 +26,7 @@ use vhost_user_backend::{
     VhostUserBackend, VhostUserDaemon, VringMutex, VringStateGuard, VringStateMutGuard, VringT,
 };
 use virtio_queue::{DescriptorChain, Error as VirtQueError, QueueOwnedT, QueueT};
-use vm_memory::{Bytes, GuestAddressSpace, GuestMemoryAtomic, GuestMemoryMmap};
+use vm_memory::{Bytes, GuestAddress, GuestAddressSpace, GuestMemoryAtomic, GuestMemoryMmap};
 use vmm_sys_util::epoll::EventSet;
 use vmm_sys_util::event::{
     EventConsumer, EventFlag, EventNotifier, new_event_consumer_and_notifier,
@@ -470,6 +470,11 @@ impl VhostUserBackend for Device {
         self.exits.take(thread)
     }
 
+    /// Handles the kick of this thread's queue. A failure is logged here and not returned:
+    /// the library ends a queue thread that returns an error, and drops that error without
+    /// a word (its drop of `VhostUserHandler` logs only a panic). The queue would then be
+    /// dead for as long as the machine stays, with nothing in the log. Kept, the thread
+    /// serves the next kick, and a failure is logged each time it happens.
     fn handle_event(
         &self,
         _: u16,
@@ -477,8 +482,19 @@ impl VhostUserBackend for Device {
         vrings: &[Vring],
         thread: usize,
     ) -> io::Result<()> {
-        // Each thread has one queue, whatever its number in the device.
-        let _ = thread;
+        // `queues_per_thread` gives thread `i` the queue `i` alone, so the thread's number is
+        // the queue's number in the device. The first argument is the queue's place among
+        // the thread's queues, which is always 0 here, and it does not name the queue.
+        if let Err(e) = self.serve_queue(events, vrings) {
+            warn!("could not serve queue {thread}: {e}");
+        }
+        Ok(())
+    }
+}
+
+impl Device {
+    /// The queue loop of a kick. See `handle_event`, which logs what it returns.
+    fn serve_queue(&self, events: EventSet, vrings: &[Vring]) -> io::Result<()> {
         if !events.contains(EventSet::IN) {
             return Ok(());
         }
@@ -509,13 +525,37 @@ impl VhostUserBackend for Device {
                 // queue size ahead. Nothing can be taken then, and the loop would spin on it
                 // (see `AvailIter::new`). Such a queue is left alone: notifications are on, so
                 // the driver's next kick wakes the thread.
-                more && ring.get_queue_mut().iter(mem.clone()).is_ok()
+                let queue = ring.get_queue_mut();
+                let more = more && queue.iter(mem.clone()).is_ok();
+                more && next_entry_is_readable(queue, &mem)
             };
             if !more {
                 return Ok(());
             }
         }
     }
+}
+
+/// Says whether the entry of the next request can be read from the available ring. The
+/// library reads the ring's index to count the requests, and an entry only when it takes
+/// one. A ring whose entries run past the end of the guest memory has a readable index and
+/// no readable entry: nothing can be taken, yet `enable_notification` still says that a
+/// request is pending, so the queue loop would spin on it. The library checks only where a
+/// ring starts, so the entry is checked here.
+fn next_entry_is_readable(queue: &virtio_queue::Queue, mem: &Memory) -> bool {
+    // The available ring is its flags and its index, then one entry of two bytes per slot.
+    const ENTRIES_AT: u64 = 4;
+    const ENTRY_SIZE: u64 = 2;
+    let Some(slot) = queue.next_avail().checked_rem(queue.size()) else {
+        return false;
+    };
+    let Some(addr) = queue
+        .avail_ring()
+        .checked_add(ENTRIES_AT + ENTRY_SIZE * u64::from(slot))
+    else {
+        return false;
+    };
+    mem.read_obj::<u16>(GuestAddress(addr)).is_ok()
 }
 
 /// Says whether the socket path may be bound. Returns true when a stale socket is

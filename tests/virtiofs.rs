@@ -999,10 +999,30 @@ fn answered(memory: &fs::File) -> u16 {
     u16::from_le_bytes(idx)
 }
 
+/// Where the rings of a queue are, as addresses in the guest memory the machine maps. The
+/// descriptor table is always at `DESC`.
+#[derive(Clone, Copy)]
+struct Rings {
+    avail: u64,
+    used: u64,
+}
+
+/// Rings the server can write to: the ones a request is answered in.
+const GOOD_RINGS: Rings = Rings {
+    avail: AVAIL,
+    used: USED,
+};
+
 /// A machine sets its connection up as QEMU does, with the guest memory, and sets the
 /// queue up with its eventfds. The queue is not enabled: the caller enables it when it
 /// means the queue to run.
-fn start_queue(machine: &mut Frontend, memory: &fs::File, kick: &EventFd, call: &EventFd) {
+fn start_queue(
+    machine: &mut Frontend,
+    memory: &fs::File,
+    rings: Rings,
+    kick: &EventFd,
+    call: &EventFd,
+) {
     machine.set_owner().unwrap();
     let features = machine.get_features().unwrap();
     machine.set_features(features).unwrap();
@@ -1017,19 +1037,19 @@ fn start_queue(machine: &mut Frontend, memory: &fs::File, kick: &EventFd, call: 
         mmap_handle: memory.as_raw_fd(),
     };
     machine.set_mem_table(&[region]).unwrap();
-    start_vring(machine, kick, call);
+    start_vring(machine, rings, kick, call);
 }
 
 /// Sets the queue up on a connection that is set up already, as QEMU does on a reset. The
 /// queue's next request is at 0, where a stop left it. Not enabled: see `start_queue`.
-fn start_vring(machine: &mut Frontend, kick: &EventFd, call: &EventFd) {
+fn start_vring(machine: &mut Frontend, rings: Rings, kick: &EventFd, call: &EventFd) {
     let config = VringConfigData {
         queue_max_size: QUEUE_SIZE,
         queue_size: QUEUE_SIZE,
         flags: 0,
         desc_table_addr: MAPPED_AT + DESC,
-        used_ring_addr: MAPPED_AT + USED,
-        avail_ring_addr: MAPPED_AT + AVAIL,
+        used_ring_addr: MAPPED_AT + rings.used,
+        avail_ring_addr: MAPPED_AT + rings.avail,
         log_addr: None,
     };
     machine.set_vring_num(QUEUE, QUEUE_SIZE).unwrap();
@@ -1047,7 +1067,7 @@ fn machine_stops_its_queue_with_a_request_pending(socket: &Path, memory: &fs::Fi
     put_request(memory);
     let kick = EventFd::new(EFD_NONBLOCK).unwrap();
     let call = EventFd::new(EFD_NONBLOCK).unwrap();
-    start_queue(&mut machine, memory, &kick, &call);
+    start_queue(&mut machine, memory, GOOD_RINGS, &kick, &call);
     machine.set_vring_enable(QUEUE, true).unwrap();
     kick.write(1).unwrap();
     machine.get_vring_base(QUEUE).unwrap();
@@ -1061,6 +1081,12 @@ fn machine_stops_its_queue_with_a_request_pending(socket: &Path, memory: &fs::Fi
 #[test]
 fn a_machine_that_stops_its_queue_with_a_request_pending_does_not_stall_the_server() {
     const MACHINES: usize = 50;
+    // Each machine wakes its queue thread with two kicks, the device's own (`Queue::wake`)
+    // and the machine's: two passes at most. The pass that takes the request can say "not
+    // ready" twice, when the stop lands before the next take in `drain`, which looks once
+    // more after running the request. The other pass can say it once. Three per machine,
+    // then. A spin says it without end.
+    const PER_MACHINE: usize = 3;
     let scratch = scratch();
     let image = image_in(scratch.path());
     let socket = scratch.path().join("flocon.sock");
@@ -1096,7 +1122,7 @@ fn a_machine_that_stops_its_queue_with_a_request_pending_does_not_stall_the_serv
     stop(&mut serving);
     let not_ready = not_ready.join().unwrap();
     assert!(
-        not_ready <= MACHINES,
+        not_ready <= PER_MACHINE * MACHINES,
         "the server said {not_ready} times that a queue is not ready, for {MACHINES} machines"
     );
 }
@@ -1119,7 +1145,7 @@ fn a_request_left_in_a_stopped_queue_is_answered_when_the_queue_starts_again() {
     let call = EventFd::new(EFD_NONBLOCK).unwrap();
     // The first start is not enabled, so nothing runs the queue: a start that is enabled
     // wakes the queue thread by the device's own kick, and a stop could race that.
-    start_queue(&mut machine, &memory, &kick, &call);
+    start_queue(&mut machine, &memory, GOOD_RINGS, &kick, &call);
     // Stopped before anything kicked: the request is not taken.
     machine.get_vring_base(QUEUE).unwrap();
     assert_eq!(answered(&memory), 0, "a stopped queue answered its request");
@@ -1127,7 +1153,7 @@ fn a_request_left_in_a_stopped_queue_is_answered_when_the_queue_starts_again() {
     // device's wake, made when the queue starts, can run the queue.
     let kick = EventFd::new(EFD_NONBLOCK).unwrap();
     let call = EventFd::new(EFD_NONBLOCK).unwrap();
-    start_vring(&mut machine, &kick, &call);
+    start_vring(&mut machine, GOOD_RINGS, &kick, &call);
     machine.set_vring_enable(QUEUE, true).unwrap();
     let start = Instant::now();
     while answered(&memory) == 0 {
@@ -1201,6 +1227,35 @@ fn an_answer_given_before_its_call_is_still_interrupted() {
     stop(&mut serving);
 }
 
+/// The lines the server logs, sent as they come, so that a test can wait for one of them.
+/// Takes the server's stderr: a test that uses this does not read it otherwise.
+fn log_lines(serving: &mut Serving) -> std::sync::mpsc::Receiver<String> {
+    let stderr = serving.0.stderr.take().unwrap();
+    let (sent, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            let _ = sent.send(line);
+        }
+    });
+    lines
+}
+
+/// Reads the server's lines until one has `text`, and gives that line. When none has it
+/// within the patience, it gives the lines read meanwhile.
+fn wait_for_log(
+    lines: &std::sync::mpsc::Receiver<String>,
+    text: &str,
+) -> Result<String, Vec<String>> {
+    let mut seen = Vec::new();
+    loop {
+        match lines.recv_timeout(PATIENCE) {
+            Ok(line) if line.contains(text) => return Ok(line),
+            Ok(line) => seen.push(line),
+            Err(_) => return Err(seen),
+        }
+    }
+}
+
 /// Waits until the server has read the kick of a queue. The kick is polled, not read: a
 /// read would take the kick from the server.
 fn wait_until_kick_is_read(kick: &EventFd) {
@@ -1250,7 +1305,7 @@ fn a_wrong_available_index_leaves_the_queue_idle_and_the_next_machine_is_served(
         let mut machine = Frontend::connect(&socket, 2).unwrap();
         let kick = EventFd::new(EFD_NONBLOCK).unwrap();
         let call = EventFd::new(EFD_NONBLOCK).unwrap();
-        start_queue(&mut machine, &memory, &kick, &call);
+        start_queue(&mut machine, &memory, GOOD_RINGS, &kick, &call);
         // One more than the queue size ahead of the next request: nothing can be taken.
         memory
             .write_all_at(&(QUEUE_SIZE + 1).to_le_bytes(), AVAIL + 2)
@@ -1266,7 +1321,7 @@ fn a_wrong_available_index_leaves_the_queue_idle_and_the_next_machine_is_served(
     let mut machine = Frontend::connect(&socket, 2).unwrap();
     let kick = EventFd::new(EFD_NONBLOCK).unwrap();
     let call = EventFd::new(EFD_NONBLOCK).unwrap();
-    start_queue(&mut machine, &memory, &kick, &call);
+    start_queue(&mut machine, &memory, GOOD_RINGS, &kick, &call);
     machine.set_vring_enable(QUEUE, true).unwrap();
     kick.write(1).unwrap();
     let start = Instant::now();
@@ -1284,4 +1339,177 @@ fn a_wrong_available_index_leaves_the_queue_idle_and_the_next_machine_is_served(
         said <= 20,
         "the server said {said} lines while a queue held a wrong index"
     );
+}
+
+/// A driver's available ring starts in the last bytes of the guest memory: its index is
+/// readable, and the entry of the first request is past the end. The library checks only
+/// the start of a ring, so it takes this queue as it is. Nothing can be taken from it, and
+/// the queue loop must not spin on it: its thread stays idle, the server says little, and
+/// the next machine is served. Before the fix the index said that a request was pending, so
+/// notifications stayed on and the loop went on, with a message for every try.
+#[test]
+fn an_available_ring_past_the_end_of_memory_leaves_the_queue_idle_and_the_next_machine_is_served() {
+    // The index is the last two bytes of the memory, and the first entry starts after them.
+    const AVAIL_PAST_END: u64 = GUEST_MEMORY - 4;
+    let scratch = scratch();
+    let image = image_in(scratch.path());
+    let socket = scratch.path().join("flocon.sock");
+    let mut serving = Serving(spawn(&image, &socket));
+    let stderr = serving.0.stderr.take().unwrap();
+    let lines =
+        std::thread::spawn(move || BufReader::new(stderr).lines().map_while(Result::ok).count());
+    wait_until_serving(&mut serving, &socket);
+    {
+        let memory = guest_memory(scratch.path());
+        // The driver has offered one request, whose entry cannot be read.
+        memory
+            .write_all_at(&1u16.to_le_bytes(), AVAIL_PAST_END + 2)
+            .unwrap();
+        let mut machine = Frontend::connect(&socket, 2).unwrap();
+        let rings = Rings {
+            avail: AVAIL_PAST_END,
+            ..GOOD_RINGS
+        };
+        let kick = EventFd::new(EFD_NONBLOCK).unwrap();
+        let call = EventFd::new(EFD_NONBLOCK).unwrap();
+        start_queue(&mut machine, &memory, rings, &kick, &call);
+        machine.set_vring_enable(QUEUE, true).unwrap();
+        kick.write(1).unwrap();
+        wait_until_kick_is_read(&kick);
+    }
+    // The machine has left. The next one is served, and its request is answered.
+    drop(assert_serves(&socket));
+    let memory = guest_memory(scratch.path());
+    put_request(&memory);
+    let mut machine = Frontend::connect(&socket, 2).unwrap();
+    let kick = EventFd::new(EFD_NONBLOCK).unwrap();
+    let call = EventFd::new(EFD_NONBLOCK).unwrap();
+    start_queue(&mut machine, &memory, GOOD_RINGS, &kick, &call);
+    machine.set_vring_enable(QUEUE, true).unwrap();
+    kick.write(1).unwrap();
+    let start = Instant::now();
+    while answered(&memory) == 0 {
+        assert!(
+            start.elapsed() < PATIENCE,
+            "the next machine's request was not answered"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(machine);
+    stop(&mut serving);
+    let said = lines.join().unwrap();
+    assert!(
+        said <= 20,
+        "the server said {said} lines while a queue held an available ring past the end of memory"
+    );
+}
+
+/// A driver's used ring starts inside the guest memory, and its tail does not: its flags
+/// and index are the last four bytes of the memory. With event indices on, the server
+/// writes the `avail_event` after the ring's entries to answer a kick, and that write is
+/// past the end. The queue is kicked with nothing in it. The failure must be logged, and
+/// the next machine must be served. Before the fix the queue thread ended with an error,
+/// which the library drops without a word: no line was logged, and the queue was dead.
+#[test]
+fn a_used_ring_past_the_end_of_memory_is_logged_and_the_next_machine_is_served() {
+    // The used ring's flags and index are the last four bytes of the memory, and the
+    // `avail_event` after its entries is past the end.
+    const USED_PAST_END: u64 = GUEST_MEMORY - 4;
+    let scratch = scratch();
+    let image = image_in(scratch.path());
+    let socket = scratch.path().join("flocon.sock");
+    let mut serving = Serving(spawn(&image, &socket));
+    let lines = log_lines(&mut serving);
+    wait_until_serving(&mut serving, &socket);
+    {
+        let memory = guest_memory(scratch.path());
+        let mut machine = Frontend::connect(&socket, 2).unwrap();
+        let rings = Rings {
+            used: USED_PAST_END,
+            ..GOOD_RINGS
+        };
+        let kick = EventFd::new(EFD_NONBLOCK).unwrap();
+        let call = EventFd::new(EFD_NONBLOCK).unwrap();
+        start_queue(&mut machine, &memory, rings, &kick, &call);
+        machine.set_vring_enable(QUEUE, true).unwrap();
+        kick.write(1).unwrap();
+        wait_until_kick_is_read(&kick);
+    }
+    // The failure is logged, and the line names the queue. The server does not end its
+    // queue, so the failure is the only line it has to say.
+    let failure = format!("could not serve queue {QUEUE}: ");
+    if let Err(seen) = wait_for_log(&lines, &failure) {
+        panic!("the failure of the used ring was not logged as \"{failure}\": {seen:?}");
+    }
+    // The machine has left. The next one is served, and its request is answered.
+    drop(assert_serves(&socket));
+    let memory = guest_memory(scratch.path());
+    put_request(&memory);
+    let mut machine = Frontend::connect(&socket, 2).unwrap();
+    let kick = EventFd::new(EFD_NONBLOCK).unwrap();
+    let call = EventFd::new(EFD_NONBLOCK).unwrap();
+    start_queue(&mut machine, &memory, GOOD_RINGS, &kick, &call);
+    machine.set_vring_enable(QUEUE, true).unwrap();
+    kick.write(1).unwrap();
+    let start = Instant::now();
+    while answered(&memory) == 0 {
+        assert!(
+            start.elapsed() < PATIENCE,
+            "the next machine's request was not answered"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(machine);
+    stop(&mut serving);
+}
+
+/// A queue fails on its kick: its used ring is past the end of the memory, so the server
+/// cannot write the `avail_event` that answers the kick. The failure is logged, and the
+/// machine goes on over the same connection: as after a reset, it stops the queue, sets it
+/// up again with rings the server can write, and puts a request in. The server must answer
+/// it. A queue thread that ended with the failure never sees the new kick, and the request
+/// stays unanswered.
+#[test]
+fn a_queue_that_failed_is_served_again_on_the_same_connection() {
+    const USED_PAST_END: u64 = GUEST_MEMORY - 4;
+    let scratch = scratch();
+    let image = image_in(scratch.path());
+    let socket = scratch.path().join("flocon.sock");
+    let mut serving = Serving(spawn(&image, &socket));
+    let lines = log_lines(&mut serving);
+    wait_until_serving(&mut serving, &socket);
+    let memory = guest_memory(scratch.path());
+    let mut machine = Frontend::connect(&socket, 2).unwrap();
+    let rings = Rings {
+        used: USED_PAST_END,
+        ..GOOD_RINGS
+    };
+    let kick = EventFd::new(EFD_NONBLOCK).unwrap();
+    let call = EventFd::new(EFD_NONBLOCK).unwrap();
+    start_queue(&mut machine, &memory, rings, &kick, &call);
+    machine.set_vring_enable(QUEUE, true).unwrap();
+    kick.write(1).unwrap();
+    // The machine sets the queue up again only once the failure is logged: the failure has
+    // then been handled, and the next kick is the one that must be served. The line's
+    // wording is `used_ring_past_the_end_of_memory_is_logged`'s to check, not this test's.
+    if let Err(seen) = wait_for_log(&lines, "could not serve") {
+        panic!("the queue did not fail as a used ring past the end should: {seen:?}");
+    }
+    machine.get_vring_base(QUEUE).unwrap();
+    let kick = EventFd::new(EFD_NONBLOCK).unwrap();
+    let call = EventFd::new(EFD_NONBLOCK).unwrap();
+    start_vring(&mut machine, GOOD_RINGS, &kick, &call);
+    machine.set_vring_enable(QUEUE, true).unwrap();
+    put_request(&memory);
+    kick.write(1).unwrap();
+    let start = Instant::now();
+    while answered(&memory) == 0 {
+        assert!(
+            start.elapsed() < PATIENCE,
+            "the queue that failed did not answer its request after it was set up again"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(machine);
+    stop(&mut serving);
 }

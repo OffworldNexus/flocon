@@ -17,6 +17,7 @@ from . import (
     sourcetree,
     sqlite,
     truncate,
+    writecost,
 )  # fmt: skip
 
 WORKLOADS: dict[str, Callable[[Context], None]] = {
@@ -30,5 +31,8 @@ WORKLOADS: dict[str, Callable[[Context], None]] = {
     "appends": appends.run,
     "metadata": metadata.run,
     "truncate": truncate.run,
+    "large-writes": writecost.large,
+    "small-writes": writecost.small,
+    "small-writes-cached": writecost.small_cached,
     "fsync-probe": fsyncprobe.run,
 }

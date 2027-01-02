@@ -48,6 +48,21 @@
   the journal. See [services](docs/service.md).
 - **Readiness:** `flocon mount` and `flocon virtiofs` tell systemd when they are ready, through `NOTIFY_SOCKET`, once the
   filesystem is mounted or the socket listens. They send nothing when the start fails.
+- **Performance figures:** the speed picture, the [performance](docs/performance.md) page and the
+  [stacked images](docs/development/stacked-images.md) page are measured again on this version, in one session on one
+  machine, with the commit of each figure on its page. These are early benchmarks: take them with a grain of salt.
+- **Backups made with `vacuum into` need one more command:** that copy is in rollback-journal mode, and Flocon refuses to open an
+  image in that mode. `flocon check` reports such an image as a problem too. There a commit that `fsync` confirmed can be rolled
+  back after a power cut: at `synchronous = normal` SQLite does not sync the directory when it removes the journal. Run
+  `sqlite3 COPY 'pragma journal_mode = wal'` on the copy before mounting it, as the [backups](docs/durability.md#backups) section
+  says. A copy made with the 0.2.0 instructions is image format 2, which this version does not read: run the command on it before
+  mounting it with 0.2.0. Any other image in rollback mode, such as one another SQLite tool wrote, is refused the same way.
+- **A failed sync of the image keeps its log:** the log gets a second name, `IMAGE-wal.failed`, beside the image, a hard link
+  to the same file (a copy where there are no hard links, made under `IMAGE-wal.failed.partial` and renamed once whole). A
+  reader that closes last, or a start beside a reader, can no longer lose the commits that the failed sync left only in the
+  log. The image is refused while either name exists, `flocon umount` does not report it complete while the kept name exists,
+  and it is recovered from a copy as [after a failed flush](docs/durability.md#after-a-failed-flush) says. A stop that only
+  waits for a reader, and a copy that fails for space, keep nothing new.
 
 ## 0.2.0 (2026-12-28)
 
