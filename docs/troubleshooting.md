@@ -116,18 +116,19 @@ copies while no Flocon process uses the image (see [backups](durability.md#backu
    `rsync --link-dest` makes, shares the image, and removing a name there deletes that file from the backup. Leave those
    names as they are.
 
-### A failed sync of the image kept its log
+### A failed flush or sync kept its log
 
-The message is `IMAGE is not opened: a failed sync of the image kept its log as IMAGE-wal.failed. ...`, or, when a copy of
-the log was interrupted, `IMAGE is not opened: a copy of its log was interrupted ... IMAGE-wal.failed.partial ...`. `mount`,
-`virtiofs` and `check` all refuse the image this way, and `umount` fails while the kept name or the partial copy exists, even when
-the `-wal` has gone. Each message names the file to recover from.
+The message is `IMAGE is not opened: a failed flush of its log, or a failed sync of the image, kept its log as IMAGE-wal.failed. ...`,
+or, when a copy of the log was interrupted, `IMAGE is not opened: a copy of its log was interrupted ... IMAGE-wal.failed.partial ...`.
+`mount`, `virtiofs` and `check` all refuse the image this way, and `umount` fails while the kept name or the partial copy exists,
+even when the `-wal` has gone. Each message names the file to recover from.
 
-A sync of the image failed while Flocon was running, after the log was copied into the image. The messages of that run say
-so: `the log ... is kept as IMAGE-wal.failed`, `cannot keep the log ...`, or an error from the disk. The image alone may lack
-confirmed changes, and the changes are in the log. Do not open the image with Flocon or with another program, and do not
-remove `IMAGE-wal.failed`, `IMAGE-wal.failed.partial` or the `-wal` beside the image: the refusal goes away only when the log
-has been recovered. To recover:
+A flush of the log or a sync of the image failed while Flocon was running. The messages of that run say so: `the log ... is kept as
+IMAGE-wal.failed`, `cannot keep the log ...`, `stop failed`, or an error from the disk. The log holds every change that a flush
+confirmed, and the changes that a failed flush could not write are in it too, in part or not at all, and were never confirmed.
+So the image alone may lack confirmed changes. Do not open the image with Flocon or with another program, and do not remove
+`IMAGE-wal.failed`, `IMAGE-wal.failed.partial` or the `-wal` beside the image: the refusal goes away only when the log has been
+recovered. To recover:
 
 1. Close every other program that reads the image. Leave the image and all its `-wal` files as they are.
 2. Find the log, and copy it with the image as a pair. The log is `IMAGE-wal.failed` if it exists. Otherwise it is `IMAGE-wal`,
@@ -135,7 +136,8 @@ has been recovered. To recover:
    copy of the log is kept, and the confirmed changes after the image's last complete copy are lost. Then the image alone is
    all there is to recover. Copy the image and the log to new names, with the log named `-wal` after the new name:
    `cp IMAGE new-a` and `cp IMAGE-wal.failed new-a-wal`, or `cp IMAGE-wal new-a-wal`. The copy's log must be called
-   `new-a-wal`, not `new-a-wal.failed`: that name is refused as a log.
+   `new-a-wal`, not `new-a-wal.failed`: that name is refused as a log. Then run `sync`, so that the copy is on the disk. The
+   [what the kept log holds](durability.md#what-the-kept-log-holds-after-a-failed-flush) section says what the copy has.
 3. Free the room on the host, or repair the disk, as the messages of the failed run say. Then mount the copy with nothing
    else attached: `flocon mount --daemonize new-a MOUNT_POINT`. Read the files you need back from `MOUNT_POINT`: that is the
    real test of the data. Then run `flocon umount MOUNT_POINT`, which folds the log into the copy. Do not unmount before

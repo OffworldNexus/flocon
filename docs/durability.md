@@ -16,9 +16,10 @@ one version and the data of another. There is nothing to repair.
 ## What happens on errors
 
 If the disk of the host fails, Flocon stops: every operation returns an I/O error from then on. The image should keep its last
-consistent state. After a failed sync of the image, the log is kept under a second name and the image is refused until that
-log is recovered: see [after a failed flush](#after-a-failed-flush). When no second name can be made, the log stays beside the
-image, and no close of Flocon deletes it: see [after a failed flush](#after-a-failed-flush) too.
+consistent state. After a failed flush of the log, or a failed sync of the image, the log is kept under a second name and the
+image is refused until that log is recovered: see [after a failed flush](#after-a-failed-flush). When no second name can be
+made, the log stays beside the image, and no close of Flocon deletes it. Nothing then refuses a start on the image: see
+[what a start still opens](#what-a-start-still-opens), and [after a failed flush](#after-a-failed-flush) too.
 
 ### When the disk of the host is full
 
@@ -81,9 +82,9 @@ and with none the tests do not rule it out either: see
 
 The copy of the log into the image can fail for the same reason: it needs room in the image, and a full disk has none. The
 copy runs at a clean stop, and in the background once the log holds 64 MiB. A copy that fails for space keeps the log beside
-the image, and the log must not be deleted: it holds the synced data that is not in the image yet. This is a failed flush too:
-free space, then recover from a copy of the pair, as [after a failed flush](#after-a-failed-flush)
-says. Starting does not copy the log. The log stays needed until a clean stop has removed it: a background copy
+the image, and the log must not be deleted: it holds the synced data that is not in the image yet. It is not a failed flush of
+the log, and it keeps no second name: free space, then copy the image and its log as a pair and recover from the copy, as
+[after a failed flush](#after-a-failed-flush) says. Starting does not copy the log. The log stays needed until a clean stop has removed it: a background copy
 copies it into the image, but does not remove it. `copy_for_space_at_a_clean_stop_keeps_the_log` and
 `copy_for_space_in_the_background_keeps_the_log` test this. A copy that fails for space keeps no second name of the log:
 a start on the original still opens the image, and the tests check that it does.
@@ -108,15 +109,19 @@ the dangerous case. SQLite counts the pages of a copy as copied once they are wr
 durable, and the kernel drops them with the failed sync. The log is then the only copy of those commits, and two things
 used to remove it, without any error:
 
-- **The last connection closes.** SQLite deletes the log when no connection is left. Flocon's own connections do not do
-  this once a failure has stopped the store without keeping the log under a second name (see below). When the log was kept
-  under one, a close may delete the `-wal`, and the kept name holds the log. A program that reads the image and closes last
-  can delete it in either case.
+- **The last connection closes.** SQLite deletes the log when no connection is left. Flocon's own connections never fold
+  the log after a failed flush. After a failed sync of the image they may, when the log was kept under a second name, which
+  then holds it; see below. A program that reads the image and closes last can delete the `-wal` in any case.
   Its copy of the log into the image is then skipped, as the index says it was made, and the confirmed commits are gone.
 - **Flocon starts again while another program is still attached.** The index that the two share still says that the copy
   was made. The new start copies only what came after it, and the next change starts the log over.
+- **Flocon starts again after a failed flush of the log.** The kernel dropped the pages of the log that the flush could not
+  write, but a read of the log can still return them from its cache, until the kernel lets go of them. A start appends
+  after what the log holds, and its own sync succeeds without writing those pages again. A later power cut can then lose
+  commits that the new run confirmed. So a start after a failed flush is refused, as [after a failed flush](#after-a-failed-flush)
+  says, while the log is kept under its second name.
 
-So when a sync of the image fails, Flocon keeps the log under a second name, `IMAGE-wal.failed`, beside the image. That name
+So when a flush of the log fails, or a sync of the image fails, Flocon keeps the log under a second name, `IMAGE-wal.failed`, beside the image. That name
 is a hard link to the same file as the `-wal`, so it costs no room and works on a full disk. The two names then share one
 file: a program that writes the image, or that restarts or truncates the log, changes both, and the kept name is no
 snapshot. On a file system without hard links the log is copied instead, to `IMAGE-wal.failed.partial`, which is renamed to
@@ -124,25 +129,62 @@ snapshot. On a file system without hard links the log is copied instead, to `IMA
 Flocon then refuses the image while it exists. A death before the link or the copy is made keeps nothing: the `-wal` beside
 the image is then the only copy.
 
-A failure that does not keep the log under a second name, or keeps it under one whose directory entry is not synced, does not
-remove the log either. That is a failed flush of the log itself, a failed first sync of the log at a start, a failed sync of
-the image where the kept name cannot be made, or a failed sync of the directory after the name was made. Then the
-connections of the stopped store are told not to fold the log into the image or to delete it when they close, so the `-wal`
-beside the image stays, and it is the log to recover from. A start refuses the image only while the kept name or a partial
-copy exists. Without either, a start opens the image and replays the `-wal`. With another program still attached, that can
-lose data, as described above, so the steps below say not to start on the original.
+A failure that keeps no second name, or keeps one whose directory entry is not synced, does not remove the log either. That
+is a failed sync of the image where no link and no copy of the log can be made, or a failed sync of the directory after the
+name was made. After a failed flush of the log, the connections of the stopped store are always told not to fold the log
+into the image or to delete it when they close, whether or not a name was made. So the `-wal` beside the image stays, and it
+is the log to recover from. A start refuses the image only while the kept name or a partial copy exists. Without either, a
+start opens the image and replays the `-wal`. With another program still attached, that can lose data, as described above,
+so the steps below say not to start on the original. [What a start still opens](#what-a-start-still-opens) lists the cases.
 
 While the kept name exists, `mount`, `virtiofs` and `check` refuse the image, and `umount` does not report it complete, even
 when the `-wal` has been deleted. The same holds while a partial copy exists. Each refusal names the file to recover from.
 Nothing opens the kept name as a log, so Flocon never replays it over newer data. It is used only when you recover from a
 copy, as below.
 
-The kept name is made for a failed sync that SQLite reports from a commit or a checkpoint (`SQLITE_IOERR_FSYNC`). That is the
-copy of the log into the image, and also a sync of the log that SQLite runs itself inside such a commit or checkpoint. It is
-not made for a failed `fsync` that Flocon makes itself on the log (a failed flush), and not for a stop that only waits for a
-reader still using the log (that is not a failure: see [backups](#backups)), or for a copy that fails for space (see
+The kept name is made for a failed `fsync` that Flocon makes itself on the log: a flush at a commit, a sync, a stop, or the
+first sync of a start. It is also made for a failed sync that SQLite reports from a commit or a checkpoint
+(`SQLITE_IOERR_FSYNC`): the copy of the log into the image, and a sync of the log that SQLite runs itself inside such a commit
+or checkpoint. It is not made for a stop that only waits for a reader still using the log (that is not a failure: see
+[backups](#backups)), or for a copy that fails for space (see
 [when the disk of the host is full](#when-the-disk-of-the-host-is-full)). A failure that another program sees first, such as a
 failed sync of its own copy of the image, is not seen by Flocon, so nothing is kept for it.
+
+### What the kept log holds after a failed flush
+
+After a failed flush of the log, the kept name holds the log as the failure left it: it is the same file as the `-wal`,
+or a copy of it where no link can be made. Every commit that an `fsync` returned for successfully is in it, and on the
+disk: a later flush that fails does not undo an earlier success. Nothing after that success was confirmed. The commits of
+the failed flush, and any written after it, are in the log in full, in part, or not at all. The kernel may still return
+the pages that could not be written from its cache, so a read or a copy can show them, but they are not on the disk.
+
+Recovery replays the log only as far as its last whole commit. So the copy holds every confirmed commit, and it may also
+hold commits whose `fsync` returned an error, which were never confirmed: write those again. Following the steps below
+loses no confirmed commit, provided one of the two names holds the log. Where neither does, nothing is kept: see
+[what a start still opens](#what-a-start-still-opens).
+
+The tests show this. `a_start_after_a_failed_flush_of_the_log_is_refused_and_keeps_the_confirmed_commit` makes a flush fail
+after an earlier one succeeded, refuses the next start, and reads the confirmed file back from a copy of the pair.
+
+### What a start still opens
+
+A start refuses the image only while the kept name or a partial copy exists. These cases still open it:
+
+- **No failure.** A crash or a kill, with neither a failed flush nor a failed sync of the image, leaves a `-wal` that
+  replays as it always has: a torn frame is not replayed.
+- **A stop that waited for a reader.** The log was flushed, and it is not a failure: a start replays it, and the next clean
+  stop folds it into the image.
+- **A copy that failed for space at a clean stop.** Nothing was kept, and the log is whole beside the image; the tests
+  `copy_for_space_at_a_clean_stop_keeps_the_log` and `copy_for_space_in_the_background_keeps_the_log` check this.
+- **A failed flush, or a failed sync of the image, where no second name could be made.** A link is refused and a copy
+  cannot be made, for instance because a full disk has no room for a new name. Nothing was kept, so nothing refuses the
+  start, and the start replays the `-wal`, then appends after it. This is the case the refusal cannot cover. The `-wal`
+  beside the image is then the only copy of the log: do not start on the original. Copy the image and its `-wal` as a pair,
+  and recover from the copy, as the steps below say.
+- **A failed sync of the directory after the kept name was made.** The name may not survive a power cut. While it exists, the
+  start is refused. If a power cut lost it, the start replays the `-wal`, which was kept beside the image too: do not start
+  on it before the steps below are done.
+- **A sync that fails in another program.** Flocon does not see it, so nothing is kept for it: see above.
 
 The tests in `src/store/mod.rs` reproduce the cases on a simulated disk, where a failed sync of the image puts back the
 image as it was before the copy. `a_reader_that_closes_last_after_a_failed_image_sync_keeps_the_confirmed_commit` and
@@ -151,9 +193,10 @@ confirmed data, and that the image is refused. `a_stop_after_a_failed_image_sync
 is the case with no reader at all. `a_reader_that_closes_last_keeps_a_confirmed_commit_when_the_image_sync_succeeds` is the
 control: the same reader loses nothing when the sync works. `a_log_without_hard_links_is_copied_whole_and_recovers_the_confirmed_commit`
 and `an_interrupted_copy_of_the_log_keeps_the_image_refused_and_the_log_beside_it` cover the copy path.
-`a_failed_flush_of_the_log_is_not_folded_and_deleted_by_the_last_close`, `a_failed_image_sync_whose_log_cannot_be_kept_is_not_deleted_by_the_last_close`
-and `a_failed_directory_sync_after_the_kept_name_keeps_the_log_beside_the_image` check that the log stays beside the image
-when no second name holds it. `umount_does_not_call_an_image_complete_while_a_copy_of_its_log_is_interrupted` in
+`a_failed_flush_of_the_log_is_kept_and_not_folded_by_the_last_close`, `a_failed_flush_whose_log_cannot_be_kept_is_not_deleted_by_the_last_close`,
+`a_failed_image_sync_whose_log_cannot_be_kept_is_not_deleted_by_the_last_close` and `a_failed_directory_sync_after_the_kept_name_keeps_the_log_beside_the_image`
+check that the log stays beside the image when no second name holds it. `a_start_whose_log_sync_fails_keeps_the_log_and_refuses_the_next_start`
+checks the first sync of a start the same way. `umount_does_not_call_an_image_complete_while_a_copy_of_its_log_is_interrupted` in
 `tests/full_disk.rs` checks that `flocon umount` refuses the image while a partial copy exists. These tests show the data
 kept; they do not show that a recovery from a copy is right, which the steps below have to make sure of.
 
@@ -175,7 +218,10 @@ process exit at once, so step 1 comes first, then:
    - If `IMAGE-wal.failed.partial` exists, it is an incomplete copy: do not use it as the log. If `IMAGE-wal` also exists,
      that is the complete log, and it is the one to copy. If neither name exists, no whole copy of the log is kept: the
      confirmed commits after the image's last complete copy are then lost, and the copy can only be the image alone.
-   The copy keeps the log, and with it the confirmed data.
+   The copy keeps the log, and with it the confirmed data. Run `sync` after the copy: a copy that is not on the disk can be
+   lost in a power cut, and the originals are then the only copy. Following these steps loses nothing that a flush confirmed,
+   as long as one of the two names holds the log and the disk of the host does what `fsync` reports: see
+   [what the kept log holds](#what-the-kept-log-holds-after-a-failed-flush).
 2. Close every other program that reads the image, and do not open the image with one until step 1 is done. Do not write to the
    image, and do not restart or truncate its log, with any program: a write to the image, or a checkpoint that restarts or
    truncates the log, changes the kept name too, since the two names share one file.
@@ -211,9 +257,10 @@ do not mount the original again. Otherwise, close the other programs that read t
 once more: the stop folds the log into the image.
 
 An image with a second hard link, under another name, is refused: each name would keep its own `-wal`. See
-[the image is refused](troubleshooting.md#the-image-is-refused). An image whose sync failed is refused too, while its kept log
+[the image is refused](troubleshooting.md#the-image-is-refused). An image whose flush or sync failed is refused too, while its kept log
 `IMAGE-wal.failed` exists: see [after a failed flush](#after-a-failed-flush) and
-[a failed sync of the image kept its log](troubleshooting.md#a-failed-sync-of-the-image-kept-its-log).
+[a failed flush or sync kept its log](troubleshooting.md#a-failed-flush-or-sync-kept-its-log). `flocon umount` fails in the same
+case, and names that file.
 
 To back up without stopping, let SQLite do it. It sees everything up to the last second:
 
